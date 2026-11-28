@@ -91,6 +91,12 @@ __global__ __launch_bounds__(TuningConfig::kNumThreads, TuningConfig::kNumCtasPe
       param_to_ptr(BZP), param_to_ptr(Bias), param_to_ptr(C), param_to_ptr(BS2),
       sorted_ids_ptr, expert_ids_ptr, num_tokens_padded_ptr, expert_layout_ptr, tensor_map_buffer, locks};
   Ctx ctx(smem, params);
+
+  constexpr bool kWaitPdlBeforeScheduler = Ctx::kUsePdl && (Ctx::kIsIndexedGemm || Ctx::kIsGroupedGemm);
+  if constexpr (kWaitPdlBeforeScheduler) {
+    griddepcontrol_wait();
+  }
+
   Scheduler<Ctx> scheduler(ctx);
 
   // An operand-ring wrap must retire the old stage before dequantization can
@@ -136,7 +142,7 @@ __global__ __launch_bounds__(TuningConfig::kNumThreads, TuningConfig::kNumCtasPe
 
   if (ctx.is_math_thread()) release_accumulator();
   if constexpr (Ctx::kUsePdl) {
-    griddepcontrol_wait();
+    if constexpr (!kWaitPdlBeforeScheduler) griddepcontrol_wait();
     if (threadIdx.x == 0) griddepcontrol_launch_dependents();
   }
 

@@ -613,3 +613,94 @@ def test_grouped_reuses_output_descriptors(use_pdl):
         torch.cuda.synchronize()
         runners[0]._assert_close(narrow_output, references[0], use_stream_k=False)
         runners[1]._assert_close(wide_output, references[1], use_stream_k=True)
+
+
+@pytest.mark.parametrize("use_warp_spec", [False, True])
+def test_indexed_pdl_waits_for_routing_metadata(use_warp_spec):
+    """Indexed MoE under PDL must wait before reading routing metadata in Scheduler."""
+    if current_device.sm_version < 90:
+        pytest.skip("PDL requires SM90+")
+    if use_warp_spec and current_device.sm_version != 120:
+        pytest.skip("Warp-specialized MMA indexed regression targets SM120")
+
+    shape_m = 256
+    layer = LayerConfig(
+        shape_n=1024,
+        shape_k=1024,
+        num_experts=8,
+        a_dtype=dtypes.bfloat16,
+        b_dtype=dtypes.uint4,
+        c_dtype=dtypes.bfloat16,
+        bs_dtype=dtypes.bfloat16,
+        weight_scale_group_size=128,
+    )
+    compute = ComputeConfig(gemm_type=GemmType.INDEXED)
+    test_case = KernelTestCase(
+        name="indexed-pdl-routing-metadata",
+        layer_config=layer,
+        compute_config=compute,
+        top_k=2,
+        seed=230,
+    )
+    runner = KernelTestRunner(test_case)
+    torch.manual_seed(test_case.seed + shape_m)
+    inputs = generate_random_tensor((shape_m, layer.shape_k), dtype=layer.param_dtype, device="cuda")
+    topk_ids = generate_random_topk_ids(shape_m, layer.num_experts, test_case.top_k, device="cuda")
+    routed, valid_routing, _ = runner._prepare_problem(shape_m, inputs, topk_ids, 64)
+    _, inputs, input_scale, input_scale_2 = runner.prepare_inputs(routed)
+
+    live_expert_ids = valid_routing["expert_ids"].clone()
+    live_sorted_ids = valid_routing["sorted_ids"].clone()
+    live_num_tokens_padded = valid_routing["num_tokens_padded"].clone()
+    outputs = torch.empty((shape_m * test_case.top_k, layer.shape_n), dtype=layer.param_dtype, device="cuda")
+    locks = torch.zeros(2048, dtype=torch.int32, device="cuda")
+
+    tuning = dict(
+        mma_type="mma",
+        block_shape=[64, 128, 128],
+        warp_shape=[64, 32, 64],
+        num_stages=3 if use_warp_spec else 2,
+        use_stream_k=False,
+        use_pdl=True,
+        use_tma=use_warp_spec,
+        use_tma_a=False,
+        use_tma_c=False,
+        use_tma_as=False,
+        use_tma_as2=False,
+        use_warp_spec=use_warp_spec,
+    )
+    launch_args = dict(
+        layer_config=runner.layer_config.to_str(),
+        compute_config=compute.to_str(),
+        tuning_config=json.dumps(tuning),
+        inputs=inputs,
+        input_scale=input_scale,
+        input_scale_2=input_scale_2,
+        outputs=outputs,
+        locks=locks,
+        top_k=test_case.top_k,
+        valid_shape_m=shape_m * test_case.top_k,
+        sorted_ids=live_sorted_ids,
+        expert_ids=live_expert_ids,
+        num_tokens_padded=live_num_tokens_padded,
+        **runner.kernel_tensors,
+    )
+
+    reference = ops.humming_gemm(**launch_args).clone()
+    torch.cuda.synchronize()
+
+    # Poison routing metadata with -1 (0xFFFFFFFF) then restore valid IDs in the
+    # same captured graph with no host sync before the PDL-enabled MoE launch.
+    graph = torch.cuda.CUDAGraph()
+    with torch.cuda.graph(graph):
+        live_expert_ids.fill_(-1)
+        live_num_tokens_padded.zero_()
+        live_expert_ids.copy_(valid_routing["expert_ids"])
+        live_sorted_ids.copy_(valid_routing["sorted_ids"])
+        live_num_tokens_padded.copy_(valid_routing["num_tokens_padded"])
+        ops.humming_gemm(**launch_args)
+
+    for _ in range(200):
+        graph.replay()
+    torch.cuda.synchronize()
+    runner._assert_close(outputs, reference, use_stream_k=False)

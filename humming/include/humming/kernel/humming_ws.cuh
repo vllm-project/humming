@@ -81,6 +81,11 @@ __global__ __launch_bounds__(TuningConfig::kNumThreads, TuningConfig::kNumCtasPe
       tensor_map_buffer, locks};
   auto ctx = Ctx(smem, params);
 
+  constexpr bool kWaitPdlBeforeScheduler = kUsePdl && (Ctx::kIsIndexedGemm || Ctx::kIsGroupedGemm);
+  if constexpr (kWaitPdlBeforeScheduler) {
+    griddepcontrol_wait();
+  }
+
   auto scheduler = Scheduler(ctx);
   if (ctx.is_load_thread()) ProducerPipeline::init_mbarrier(ctx);
 
@@ -116,7 +121,7 @@ __global__ __launch_bounds__(TuningConfig::kNumThreads, TuningConfig::kNumCtasPe
       }
       if constexpr (kUsePdl) {
         if (!pdl_waited) {
-          griddepcontrol_wait();
+          if constexpr (!kWaitPdlBeforeScheduler) griddepcontrol_wait();
           if (threadIdx.x == Ctx::kLoadThreadOffset) griddepcontrol_launch_dependents();
           pdl_waited = true;
         }
