@@ -665,9 +665,7 @@ def test_indexed_pdl_waits_for_routing_metadata(use_warp_spec):
         layer.to_str(), compute.to_str(), tuning, device=torch.device("cuda", 0)
     )
     torch.manual_seed(test_case.seed + shape_m)
-    inputs_orig = generate_random_tensor(
-        (shape_m, layer.shape_k), dtype=layer.param_dtype, device="cuda"
-    )
+    inputs_orig = generate_random_tensor((shape_m, layer.shape_k), dtype=layer.param_dtype, device="cuda")
     topk_ids = generate_random_topk_ids(shape_m, layer.num_experts, test_case.top_k, device="cuda")
     block_m = tuning["block_shape"][0]
     routed, routing, _ = runner._prepare_problem(shape_m, inputs_orig, topk_ids, block_m)
