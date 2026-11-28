@@ -366,7 +366,7 @@ class DeviceHeuristics:
                 stream_stages = min(num_stages, max_num_stages - 1) if block_shape_m >= 64 else num_stages
                 k_iters = layer_config.shape_k // block_shape_k
                 scale_group = max(layer_config.input_scale_group_size, layer_config.weight_scale_group_size)
-                alignment = math.lcm(max(1, scale_group // block_shape_k), stream_stages)
+                alignment = max(1, scale_group // block_shape_k)
                 slice_iters = math.ceil(num_output_tiles * k_iters / blocks_per_wave)
                 slice_iters = max(slice_iters, math.ceil((k_iters - 1) / 9))
                 slice_iters = round_up(slice_iters, alignment)

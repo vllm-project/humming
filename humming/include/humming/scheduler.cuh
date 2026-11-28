@@ -44,8 +44,6 @@ private:
   static constexpr bool kUseGroupedRaster = kIsGroupedGemm && kRasterGroupM > 1;
   static constexpr uint32_t kNumStages = Ctx::TuningConfig::kNumStages;
 
-  static constexpr int32_t ct_gcd(int32_t a, int32_t b) { return b == 0 ? a : ct_gcd(b, a % b); }
-
   uint32_t m_blocks;
   uint32_t mn_blocks;
   uint32_t mnk_blocks;
@@ -125,8 +123,9 @@ public:
       constexpr uint32_t kMinSliceIters = CEIL_DIV(kStreamKBlocks - 1, kMaxSlices - 1);
       streamk_mnk_total_iters = MAX(streamk_mnk_total_iters, kMinSliceIters);
 
-      constexpr int32_t bpg = kStreamKBlockAlignment;
-      constexpr int32_t align_iters = bpg / ct_gcd(bpg, kNumStages) * kNumStages;
+      // Slices only need to start on scale-group / input-scale-word boundaries;
+      // all kernel pipelines already handle arbitrary tail_stage_iters = slice_iters % kNumStages.
+      constexpr uint32_t align_iters = kStreamKBlockAlignment;
       if constexpr (align_iters > 1) {
         streamk_mnk_total_iters = align_iters * CEIL_DIV(streamk_mnk_total_iters, align_iters);
       };
