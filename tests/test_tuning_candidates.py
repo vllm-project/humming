@@ -77,15 +77,89 @@ def _candidate(**updates) -> ScheduleCandidate:
 
 
 @pytest.mark.parametrize("block_n", [32, 64, 128])
-def test_mma_group_scale_packing_limits_block_n(block_n):
-    layer = dataclasses.replace(
-        _layer(a_dtype=dtypes.float8e4m3, bs_dtype=dtypes.bfloat16, weight_scale_group_size=64),
+@pytest.mark.parametrize(
+    ("a_dtype", "b_dtype", "bs_dtype", "group_size", "warp_n", "warp_k"),
+    [
+        (dtypes.bfloat16, dtypes.uint4, dtypes.bfloat16, 128, 32, 32),
+        (dtypes.bfloat16, dtypes.uint4, dtypes.bfloat16, 0, 32, 32),
+        (dtypes.float16, dtypes.uint4, dtypes.float16, 128, 32, 32),
+        (dtypes.float8e4m3, dtypes.float4e2m1, dtypes.bfloat16, 64, 16, 128),
+        (dtypes.float8e4m3, dtypes.float8e4m3, dtypes.bfloat16, 0, 16, 64),
+        (dtypes.float8e4m3, dtypes.float4e2m1, dtypes.float8e8m0, 32, 16, 64),
+        (dtypes.int8, dtypes.int8, dtypes.bfloat16, 0, 16, 64),
+    ],
+    ids=[
+        "bf16-w4a16-group128",
+        "bf16-w4a16-channel",
+        "fp16-w4a16-group128",
+        "fp8-w4a8-group64",
+        "fp8-w8a8-channel",
+        "fp8-mxfp4-fused-e8m0",
+        "int8-w8a8-channel",
+    ],
+)
+def test_geometry_requires_block_n_at_least_64(
+    block_n, a_dtype, b_dtype, bs_dtype, group_size, warp_n, warp_k
+):
+    c_dtype = dtypes.float16 if a_dtype == dtypes.float16 else dtypes.bfloat16
+    layer = LayerConfig(
+        shape_n=512,
+        shape_k=256,
+        a_dtype=a_dtype,
+        b_dtype=b_dtype,
+        c_dtype=c_dtype,
+        bs_dtype=bs_dtype,
+        weight_scale_group_size=group_size,
         sm_version=89,
         use_packed_k_layout=False,
     )
-    reasons = get_geometry_rejection_reasons(layer, (64, block_n, 128), (64, 16, 128))
-    expected_rejection = block_n < 64 and not layer.should_apply_bs_on_c
-    assert ("MMA group scales require block_n >= 64" in reasons) == expected_rejection
+    reasons = get_geometry_rejection_reasons(layer, (16, block_n, 128), (16, warp_n, warp_k))
+    expected_msg = f"block_n={block_n} is smaller than minimum 64"
+    assert (expected_msg in reasons) == (block_n < 64)
+
+
+def test_humming_kernel_rejects_block_n_below_64(monkeypatch):
+    from humming.config import ComputeConfig, TuningConfig
+    from humming.device import DeviceInfo
+    from humming.kernel.humming import HummingKernel
+
+    monkeypatch.setattr(DeviceInfo, "sm_version", property(lambda self: 80))
+    monkeypatch.setattr(HummingKernel, "_instances", {})
+    prepared = []
+    monkeypatch.setattr(HummingKernel, "prepare", lambda self: prepared.append(self))
+    monkeypatch.setattr(HummingKernel, "register_kernel", lambda self: None)
+
+    layer = LayerConfig(
+        sm_version=80,
+        shape_n=1024,
+        shape_k=1024,
+        a_dtype=dtypes.bfloat16,
+        b_dtype=dtypes.uint4,
+        c_dtype=dtypes.bfloat16,
+        bs_dtype=dtypes.bfloat16,
+        weight_scale_group_size=128,
+    )
+    compute = ComputeConfig(gemm_type=GemmType.DENSE)
+    bad_tuning = TuningConfig(
+        mma_type="mma",
+        block_shape=(8, 32, 128),
+        warp_shape=(8, 32, 32),
+        num_stages=2,
+        use_stream_k=False,
+    )
+    with pytest.raises(AssertionError, match="block_n=32 is smaller than minimum 64"):
+        HummingKernel(**(layer.to_dict() | compute.to_dict() | bad_tuning.to_dict()))
+    assert not prepared
+
+    good_tuning = TuningConfig(
+        mma_type="mma",
+        block_shape=(8, 64, 128),
+        warp_shape=(8, 64, 32),
+        num_stages=2,
+        use_stream_k=False,
+    )
+    kernel = HummingKernel(**(layer.to_dict() | compute.to_dict() | good_tuning.to_dict()))
+    assert prepared == [kernel]
 
 
 def test_schedule_candidate_is_immutable_and_updates_config():

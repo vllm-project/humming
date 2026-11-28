@@ -369,6 +369,7 @@ class HummingKernel(KernelRuntime, LayerConfig, ComputeConfig, TuningConfig):
         assert self.block_shape[1] % self.warp_shape[1] == 0
         assert self.block_shape[2] % self.warp_shape[2] == 0
 
+        assert self.block_shape[1] >= 64, f"block_n={self.block_shape[1]} is smaller than minimum 64"
         assert self.warp_shape[1] % 16 == 0
         assert jit_utils.is_power_of_two(self.block_shape[1])
         assert jit_utils.is_power_of_two(self.block_shape[2])
@@ -515,10 +516,6 @@ class HummingKernel(KernelRuntime, LayerConfig, ComputeConfig, TuningConfig):
         )
         if register_error is not None:
             raise ValueError(register_error)
-        is_low_bit_mma = self.mma_type == MmaType.MMA and self.a_dtype.num_bits < 16
-        has_canonical_group_scales = self.is_group_weight_scale and not self.use_fused_e8m0_scale
-        if is_low_bit_mma and has_canonical_group_scales and not current_device.is_ppu:
-            assert self.block_shape[1] >= 64, "MMA group scales require block_n >= 64"
         if self.use_block_scaled_mma:
             assert not self.use_f16_accum, "block-scaled layers require FP32 accumulation"
             expected_mma = MmaType.MXMMA if self.sm_version // 10 == 12 else MmaType.UMMA
