@@ -613,3 +613,104 @@ def test_grouped_reuses_output_descriptors(use_pdl):
         torch.cuda.synchronize()
         runners[0]._assert_close(narrow_output, references[0], use_stream_k=False)
         runners[1]._assert_close(wide_output, references[1], use_stream_k=True)
+
+
+@pytest.mark.parametrize("use_warp_spec", [False, True])
+def test_indexed_pdl_waits_for_routing_metadata(use_warp_spec):
+    if current_device.sm_version < 90:
+        pytest.skip("PDL requires SM90+")
+    skip_if_unsupported(a_dtype=dtypes.bfloat16)
+
+    shape_m = 64
+    layer = LayerConfig(
+        shape_n=512,
+        shape_k=512,
+        num_experts=8,
+        a_dtype=dtypes.bfloat16,
+        b_dtype=dtypes.uint4,
+        c_dtype=dtypes.bfloat16,
+        bs_dtype=dtypes.bfloat16,
+        weight_scale_group_size=128,
+    )
+    compute = ComputeConfig(gemm_type=GemmType.INDEXED)
+    test_case = KernelTestCase(
+        name="indexed-pdl-routing-metadata",
+        layer_config=layer,
+        compute_config=compute,
+        top_k=2,
+        seed=230,
+    )
+    runner = KernelTestRunner(test_case)
+    if current_device.sm_version == 120:
+        tuning = dict(
+            mma_type="mma",
+            block_shape=[64, 128, 64],
+            warp_shape=[64, 32, 64],
+            num_stages=3,
+            num_ctas_per_sm=1,
+            use_stream_k=False,
+            use_pdl=True,
+            use_tma=True,
+            use_tma_a=False,
+            use_tma_c=False,
+            use_warp_spec=use_warp_spec,
+        )
+    else:
+        if use_warp_spec:
+            pytest.skip("Explicit warp-spec toggle is covered on SM120")
+        tuning = get_heuristics_config(layer, shape_m=shape_m, gemm_type=compute.gemm_type)
+        tuning["use_pdl"] = True
+
+    kernel = HummingKernel.prepare_kernels(
+        layer.to_str(), compute.to_str(), tuning, device=torch.device("cuda", 0)
+    )
+    torch.manual_seed(test_case.seed + shape_m)
+    inputs_orig = generate_random_tensor(
+        (shape_m, layer.shape_k), dtype=layer.param_dtype, device="cuda"
+    )
+    topk_ids = generate_random_topk_ids(shape_m, layer.num_experts, test_case.top_k, device="cuda")
+    block_m = tuning["block_shape"][0]
+    routed, routing, _ = runner._prepare_problem(shape_m, inputs_orig, topk_ids, block_m)
+    _, inputs, input_scale, input_scale_2 = runner.prepare_inputs(routed)
+    outputs = torch.empty((shape_m * test_case.top_k, layer.shape_n), dtype=layer.param_dtype, device="cuda")
+    locks = torch.zeros(2048, dtype=torch.int32, device="cuda")
+
+    valid_expert_ids = routing["expert_ids"].clone()
+    valid_num_tokens_padded = routing["num_tokens_padded"].clone()
+    live_routing = dict(routing)
+    live_routing["expert_ids"] = valid_expert_ids.clone()
+    live_routing["num_tokens_padded"] = valid_num_tokens_padded.clone()
+
+    def launch():
+        ops.launch_kernel(
+            configs=kernel,
+            inputs=inputs,
+            input_scale=input_scale,
+            input_scale_2=input_scale_2,
+            outputs=outputs,
+            locks=locks,
+            top_k=test_case.top_k,
+            valid_shape_m=shape_m * test_case.top_k,
+            **live_routing,
+            **runner.kernel_tensors,
+        )
+
+    launch()
+    torch.cuda.synchronize()
+    reference = outputs.clone()
+
+    # Overwrite routing metadata with sentinel values and restore them immediately
+    # before the PDL-enabled indexed MoE kernel inside a CUDA Graph. Reading
+    # expert_ids=-1 before griddepcontrol.wait triggers an illegal memory access.
+    graph = torch.cuda.CUDAGraph()
+    with torch.cuda.graph(graph):
+        live_routing["expert_ids"].fill_(-1)
+        live_routing["num_tokens_padded"].zero_()
+        live_routing["expert_ids"].copy_(valid_expert_ids)
+        live_routing["num_tokens_padded"].copy_(valid_num_tokens_padded)
+        launch()
+
+    for _ in range(500):
+        graph.replay()
+    torch.cuda.synchronize()
+    runner._assert_close(outputs, reference, use_stream_k=tuning.get("use_stream_k", False))

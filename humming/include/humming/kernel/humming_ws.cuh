@@ -81,10 +81,17 @@ __global__ __launch_bounds__(TuningConfig::kNumThreads, TuningConfig::kNumCtasPe
       tensor_map_buffer, locks};
   auto ctx = Ctx(smem, params);
 
-  auto scheduler = Scheduler(ctx);
   if (ctx.is_load_thread()) ProducerPipeline::init_mbarrier(ctx);
 
   mbarrier_init_sync<((TuningConfig::kMultiCastSizeA * TuningConfig::kMultiCastSizeB) > 1)>();
+
+  // Wait before constructing Scheduler so both producer and consumer warp groups
+  // observe routing metadata written by the preceding kernel.
+  constexpr bool kWaitPdlBeforeScheduler = kUsePdl && (Ctx::kIsIndexedGemm || Ctx::kIsGroupedGemm);
+  if constexpr (kWaitPdlBeforeScheduler) {
+    griddepcontrol_wait();
+  }
+  auto scheduler = Scheduler(ctx);
 
   bool pdl_waited = false;
 
@@ -116,7 +123,7 @@ __global__ __launch_bounds__(TuningConfig::kNumThreads, TuningConfig::kNumCtasPe
       }
       if constexpr (kUsePdl) {
         if (!pdl_waited) {
-          griddepcontrol_wait();
+          if constexpr (!kWaitPdlBeforeScheduler) griddepcontrol_wait();
           if (threadIdx.x == Ctx::kLoadThreadOffset) griddepcontrol_launch_dependents();
           pdl_waited = true;
         }

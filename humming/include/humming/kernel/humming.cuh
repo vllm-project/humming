@@ -81,7 +81,6 @@ __global__ __launch_bounds__(TuningConfig::kNumThreads, TuningConfig::kNumCtasPe
       tensor_map_buffer, locks};
   auto ctx = Ctx(smem, params);
 
-  auto scheduler = Scheduler(ctx);
   auto mainloop_arith = MainloopArithmetic();
   auto epilogue_arith = EpilogueArithmetic();
   auto mma = MMA(ctx, mainloop_arith);
@@ -92,6 +91,14 @@ __global__ __launch_bounds__(TuningConfig::kNumThreads, TuningConfig::kNumCtasPe
 
   producer.init_mbarrier();
   mbarrier_init_sync<((TuningConfig::kMultiCastSizeA * TuningConfig::kMultiCastSizeB) > 1)>();
+
+  // Indexed/grouped MoE schedulers read device-side routing metadata produced
+  // by the preceding kernel, so wait on PDL before constructing Scheduler.
+  constexpr bool kWaitPdlBeforeScheduler = kUsePdl && (Ctx::kIsIndexedGemm || Ctx::kIsGroupedGemm);
+  if constexpr (kWaitPdlBeforeScheduler) {
+    griddepcontrol_wait();
+  }
+  auto scheduler = Scheduler(ctx);
 
   bool pdl_waited = false;
   while (scheduler.template get_next_block<Ctx::kIsIndexedGemm>()) {
@@ -132,7 +139,7 @@ __global__ __launch_bounds__(TuningConfig::kNumThreads, TuningConfig::kNumCtasPe
     }
     if constexpr (kUsePdl) {
       if (!pdl_waited) {
-        griddepcontrol_wait();
+        if constexpr (!kWaitPdlBeforeScheduler) griddepcontrol_wait();
         if (threadIdx.x == 0) griddepcontrol_launch_dependents();
         pdl_waited = true;
       }
