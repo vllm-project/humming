@@ -102,6 +102,10 @@ class KernelRuntime:
         )
         self.kernel_filename = kernel_filename
 
+    @classmethod
+    def estimate_compile_cost(cls, kernel_args: dict) -> float:
+        return 0.0
+
     @staticmethod
     def compile_many(kernel_specs, device=None):
         device = torch.cuda.current_device() if device is None else device
@@ -111,14 +115,30 @@ class KernelRuntime:
             with torch.cuda.device(device):
                 return kernel_type(**kernel_args)
 
+        def get_compile_cost(spec) -> float:
+            kernel_type, kernel_args = spec
+            estimator = getattr(kernel_type, "estimate_compile_cost", None)
+            return float(estimator(kernel_args)) if estimator is not None else 0.0
+
         kernel_specs = list(kernel_specs)
         workers = min(len(kernel_specs), get_parallel_build_workers()) if kernel_specs else 0
         parallel = workers > 1
         if parallel:
+            # Schedule slower-compiling kernels first (LPT) so heavy compiles
+            # start immediately while fast kernels backfill the tail.
+            order = sorted(
+                range(len(kernel_specs)),
+                key=lambda index: get_compile_cost(kernel_specs[index]),
+                reverse=True,
+            )
+            ordered_specs = [kernel_specs[index] for index in order]
             with ThreadPoolExecutor(
                 max_workers=workers,
             ) as executor:
-                kernels = list(executor.map(compile_kernel, kernel_specs))
+                compiled = list(executor.map(compile_kernel, ordered_specs))
+            kernels = [None] * len(kernel_specs)
+            for index, kernel in zip(order, compiled, strict=True):
+                kernels[index] = kernel
         else:
             kernels = [compile_kernel(spec) for spec in kernel_specs]
         return kernels

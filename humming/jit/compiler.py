@@ -4,6 +4,8 @@ import glob
 import json
 import os
 import subprocess
+import threading
+import time
 from pathlib import Path
 from typing import Callable
 
@@ -13,6 +15,25 @@ import humming.utils.jit as jit_utils
 from humming.device import current_device
 from humming.utils.cuda import filter_cuda_paths
 from humming.utils.nvrtc import get_nvrtc_library_path, may_build_nvrtc_compile_binary
+
+_CUH_MTIME_TTL_SECONDS = 1.0
+_CUH_MTIME_LOCK = threading.Lock()
+_CUH_MTIME_CACHE: tuple[str, float, str] | None = None
+_FILE_HASH_LOCK = threading.Lock()
+_FILE_HASH_CACHE: dict[str, tuple[int, int, str]] = {}
+
+
+def _get_cached_file_hash(path: Path) -> str:
+    path_str = str(path)
+    stat_result = os.stat(path_str)
+    with _FILE_HASH_LOCK:
+        cached = _FILE_HASH_CACHE.get(path_str)
+        if cached is not None and cached[0] == stat_result.st_mtime_ns and cached[1] == stat_result.st_size:
+            return cached[2]
+    digest = jit_utils.hash_path_content(path_str, releative=True, text_only=True)
+    with _FILE_HASH_LOCK:
+        _FILE_HASH_CACHE[path_str] = (stat_result.st_mtime_ns, stat_result.st_size, digest)
+    return digest
 
 
 class Compiler:
@@ -47,11 +68,23 @@ class Compiler:
 
     @staticmethod
     def cuh_last_update_time():
+        global _CUH_MTIME_CACHE
         dirname = Compiler.humming_include_dir()
+        now = time.monotonic()
+        with _CUH_MTIME_LOCK:
+            if (
+                _CUH_MTIME_CACHE is not None
+                and _CUH_MTIME_CACHE[0] == dirname
+                and now - _CUH_MTIME_CACHE[1] < _CUH_MTIME_TTL_SECONDS
+            ):
+                return _CUH_MTIME_CACHE[2]
         data = {}
         for filename in sorted(glob.glob(f"{dirname}/**/*.cuh", recursive=True)):
             data[filename] = os.stat(filename).st_mtime
-        return json.dumps(data, ensure_ascii=False)
+        snapshot = json.dumps(data, ensure_ascii=False)
+        with _CUH_MTIME_LOCK:
+            _CUH_MTIME_CACHE = (dirname, now, snapshot)
+        return snapshot
 
     @classmethod
     def compile(
@@ -67,13 +100,17 @@ class Compiler:
         signature += "$$" + Compiler.cuh_last_update_time()
         if postprocess_cubin is not None:
             patcher = Path(__file__).parents[1] / "csrc/patch_cubin.cpp"
-            signature += "$$" + jit_utils.hash_path_content(str(patcher), releative=True, text_only=True)
+            signature += "$$" + _get_cached_file_hash(patcher)
         hash_hex = jit_utils.hash_to_hex(signature)
 
         cache_dirname = Path(os.path.join(jit_utils.get_humming_cache_dir(), hash_hex))
         cache_filename = cache_dirname / "kernel.cubin"
-        cache_dirname.mkdir(exist_ok=True, parents=True)
+        # Atomic os.replace publishes kernel.cubin only after compilation and
+        # postprocessing succeed, so warm hits can skip directory creation and locking.
+        if cache_filename.exists():
+            return cache_filename.as_posix()
 
+        cache_dirname.mkdir(exist_ok=True, parents=True)
         lock_filename = jit_utils.get_humming_lock_filename(hash_hex)
         with FileLock(lock_filename):
             if cache_filename.exists():

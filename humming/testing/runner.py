@@ -114,13 +114,14 @@ class KernelTestResult:
 
 
 class KernelTestRunner:
-    def __init__(self, test_case: KernelTestCase):
+    def __init__(self, test_case: KernelTestCase, *, prepare_reference: bool = True):
         self.test_case = test_case
         self.layer_config = test_case.layer_config
         self.compute_config = test_case.compute_config
         self.tuning_source = "heuristic"
         self.device = torch.cuda.current_device()
-        self.weight_ref: torch.Tensor
+        self.prepare_reference = prepare_reference
+        self.weight_ref: torch.Tensor | None = None
         self.bias_ref: torch.Tensor | None = None
         self.kernel_tensors: dict[str, torch.Tensor]
         self.prepare_weight()
@@ -239,7 +240,8 @@ class KernelTestRunner:
         allow_negative_scale = not uses_unsigned_weight_scale
         dtype = config.param_dtype
         tensors = schema.quant_tensor(weight_orig, schema, dtype, allow_negative_scale=allow_negative_scale)
-        self.weight_ref = schema.dequant_tensors(tensors)
+        if self.prepare_reference:
+            self.weight_ref = schema.dequant_tensors(tensors)
         if config.has_bias:
             bias_shape = (shape_n,) if not config.num_experts else (config.num_experts, shape_n)
             self.bias_ref = generate_random_tensor(
@@ -263,7 +265,8 @@ class KernelTestRunner:
 
         if config.a_dtype.num_bits == 16:
             inputs = inputs_orig.to(dtypes.torch_dtype_map[config.a_dtype])
-            return inputs.float(), inputs, None, None
+            reference = inputs.float() if self.prepare_reference else inputs_orig
+            return reference, inputs, None, None
 
         if config.input_quant_mode.has_tensor_scale and static_scale is None:
             target_maximum = 448.0 if config.a_dtype == dtypes.float8e4m3 else 127.0
@@ -281,9 +284,10 @@ class KernelTestRunner:
             )
             return result
 
-        inputs, group_scale_ref, token_scale_ref = process()
         use_m_major_input_layout = self.test_case.uses_m_major_input_scale
-        if use_m_major_input_layout:
+        use_major_quantization = use_m_major_input_layout and not self.prepare_reference
+        inputs, group_scale_ref, token_scale_ref = process(m_major_scale=use_major_quantization)
+        if use_m_major_input_layout and self.prepare_reference:
             _, major_groups, major_tokens = process(m_major_scale=True)
             input_scale = major_groups if config.input_quant_mode.has_group_scale else major_tokens
             input_scale_2 = major_tokens if config.input_quant_mode.has_secondary_scale else None
@@ -297,6 +301,9 @@ class KernelTestRunner:
                 input_scale_2 = tensor_scale
             else:
                 input_scale = tensor_scale
+
+        if not self.prepare_reference:
+            return inputs_orig, inputs, input_scale, input_scale_2
 
         if config.a_dtype.num_bits == 4:
             codes = ops.unpack_weight(inputs.view(torch.int32), 4)
@@ -441,6 +448,8 @@ class KernelTestRunner:
         topk_ids: torch.Tensor | None,
         output_ids: torch.Tensor,
     ) -> torch.Tensor:
+        if self.weight_ref is None:
+            raise RuntimeError("reference preparation is disabled")
         config = self.layer_config
         gemm_type = self.compute_config.gemm_type
         output_dtype = dtypes.torch_dtype_map[config.c_dtype]
