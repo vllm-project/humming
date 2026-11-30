@@ -231,8 +231,12 @@ class ModeloptInputSchema(BaseInputSchema):
         kwargs = {}
         for field in dataclasses.fields(algo_cls):
             name = field.name
-            if name in config:
-                kwargs[name] = config[name]
+            if name not in config:
+                continue
+            value = config[name]
+            if name == "dynamic" and not isinstance(value, bool):
+                continue
+            kwargs[name] = value
 
         return algo_cls(**kwargs)
 

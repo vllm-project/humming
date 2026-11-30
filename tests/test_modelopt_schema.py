@@ -78,6 +78,15 @@ def test_modelopt_from_config_dispatch_and_subclass_fields() -> None:
         InputQuantizationMode.DynamicGroupToken
     )
 
+    nvfp4_override_map_input = BaseInputSchema.from_config(
+        {"quant_method": "modelopt", "quant_algo": "NVFP4", "dynamic": {"-:lm_head": {}}}
+    )
+    assert isinstance(nvfp4_override_map_input, ModeloptNvfp4InputSchema)
+    assert nvfp4_override_map_input.dynamic is False
+    assert nvfp4_override_map_input.to_humming_schema(torch.bfloat16).input_quant_mode == (
+        InputQuantizationMode.StaticTensorDynamicGroup
+    )
+
     mxfp8_config = {"quant_method": "modelopt", "quant_algo": "MXFP8"}
     mxfp8_weight = BaseWeightSchema.from_config(mxfp8_config)
     mxfp8_input = BaseInputSchema.from_config(mxfp8_config)
@@ -166,7 +175,7 @@ def test_mxfp8_input_schema_humming_conversion_and_compatibility(monkeypatch: py
 
 @pytest.mark.parametrize(
     "case",
-    ["mxfp8_flat", "mxfp8_config_groups", "nvfp4_dynamic_config_groups"],
+    ["mxfp8_flat", "mxfp8_config_groups", "nvfp4_flat_dynamic_overrides", "nvfp4_dynamic_config_groups"],
 )
 def test_from_safetensors_modelopt_checkpoints(case: str, tmp_path, monkeypatch: pytest.MonkeyPatch) -> None:
     _mock_cpu_cuda_if_needed(monkeypatch)
@@ -189,6 +198,12 @@ def test_from_safetensors_modelopt_checkpoints(case: str, tmp_path, monkeypatch:
                 }
             },
         }
+    elif case == "nvfp4_flat_dynamic_overrides":
+        quant_config = {
+            "quant_method": "modelopt",
+            "quant_algo": "NVFP4",
+            "dynamic": {"-:lm_head": {}},
+        }
     else:
         quant_config = {
             "quant_method": "modelopt",
@@ -202,6 +217,7 @@ def test_from_safetensors_modelopt_checkpoints(case: str, tmp_path, monkeypatch:
             },
         }
 
+    expects_static_input_scale = case == "nvfp4_flat_dynamic_overrides"
     if case.startswith("mxfp8"):
         tensors = {
             "proj.weight": torch.ones((64, 128), dtype=torch.bfloat16).to(torch.float8_e4m3fn),
@@ -213,6 +229,8 @@ def test_from_safetensors_modelopt_checkpoints(case: str, tmp_path, monkeypatch:
             "proj.weight_scale": torch.ones((64, 8), dtype=torch.bfloat16).to(torch.float8_e4m3fn),
             "proj.weight_scale_2": torch.full((1,), 0.5, dtype=torch.float32),
         }
+        if expects_static_input_scale:
+            tensors["proj.input_scale"] = torch.full((1,), 0.25, dtype=torch.float32)
 
     (tmp_path / "config.json").write_text(
         json.dumps({"torch_dtype": "bfloat16", "quantization_config": quant_config})
@@ -223,8 +241,13 @@ def test_from_safetensors_modelopt_checkpoints(case: str, tmp_path, monkeypatch:
 
     assert layer.shape_n == 64
     assert layer.shape_k == 128
-    assert not hasattr(layer, "input_scale")
     assert torch.equal(layer.weight.data.view(torch.uint8), tensors["proj.weight"].view(torch.uint8))
+    if expects_static_input_scale:
+        assert hasattr(layer, "input_scale")
+        assert torch.equal(layer.input_scale.data, tensors["proj.input_scale"])
+    else:
+        assert not hasattr(layer, "input_scale")
+
     if case.startswith("mxfp8"):
         assert isinstance(layer.weight_schema, ModeloptMxfp8WeightSchema)
         assert isinstance(layer.input_schema, ModeloptMxfp8InputSchema)
@@ -232,5 +255,5 @@ def test_from_safetensors_modelopt_checkpoints(case: str, tmp_path, monkeypatch:
     else:
         assert isinstance(layer.weight_schema, ModeloptNvfp4WeightSchema)
         assert isinstance(layer.input_schema, ModeloptNvfp4InputSchema)
-        assert layer.input_schema.dynamic is True
+        assert layer.input_schema.dynamic is (not expects_static_input_scale)
         assert torch.equal(layer.weight_scale_2.data, tensors["proj.weight_scale_2"])

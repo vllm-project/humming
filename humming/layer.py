@@ -484,12 +484,15 @@ class HummingLayer(torch.nn.Module):
             assert not any(x in prefix for x in ignore_layers), f"layer {prefix} is unquantized"
 
         layer_config = config.copy()
-        for regex in config.get("dynamic", {}):
-            if regex.startswith("-:"):
-                assert not re.match(regex.removeprefix("-:"), prefix), f"layer {prefix} is unquantized"
-            elif re.match(regex.removeprefix("+:"), prefix):
-                layer_config.update(config["dynamic"][regex])
-                break
+        dynamic_overrides = layer_config.get("dynamic")
+        if isinstance(dynamic_overrides, dict):
+            layer_config.pop("dynamic")
+            for regex, override in dynamic_overrides.items():
+                if regex.startswith("-:"):
+                    assert not re.match(regex.removeprefix("-:"), prefix), f"layer {prefix} is unquantized"
+                elif re.match(regex.removeprefix("+:"), prefix):
+                    layer_config.update(override)
+                    break
 
         input_layer_config = None
         uses_config_groups = config["quant_method"] == "compressed-tensors" or (
