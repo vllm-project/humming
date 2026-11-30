@@ -157,8 +157,10 @@ class SearchOptions:
 def _effective_min_step(shape_m: int, options: SearchOptions) -> int:
     if not options.adaptive_step:
         return options.min_step
-    if shape_m <= 64:
+    if shape_m <= 16:
         step = 1
+    elif shape_m <= 64:
+        step = 8
     elif shape_m <= 256:
         step = 16
     elif shape_m <= 1024:
@@ -551,13 +553,12 @@ class Tuner:
         probes = {left, right, midpoint}
         # Just after a tile multiple can expose large padding cliffs at small M
         # even when both endpoints choose the same configuration.
-        is_small_dense = self.problem.gemm_type.value == "dense" and left <= 256
+        is_small_dense = self.problem.gemm_type.value == "dense" and left <= 128
         if is_small_dense:
             for block_m in endpoint_block_ms:
-                for center in (left, midpoint):
-                    edge = ((center + block_m - 1) // block_m) * block_m
-                    if edge <= 256:
-                        probes.update(m for m in (edge, edge + 1) if left <= m <= right)
+                edge = ((midpoint + block_m - 1) // block_m) * block_m
+                if edge <= 128:
+                    probes.update(m for m in (edge, edge + 1) if left <= m <= right)
         return sorted(probes)
 
     def _get_block_ms(self, keys: Iterable[str]) -> list[int]:
@@ -706,7 +707,10 @@ class Tuner:
                 if left == right:
                     probes = [left]
                 else:
-                    block_ms = self._get_block_ms(available)
+                    endpoint_keys = [
+                        self.points[m].selected for m in (left, right) if m in self.points
+                    ] or list(available[:2])
+                    block_ms = self._get_block_ms(endpoint_keys)
                     probes = self._get_interval_probes(left, right, block_ms)
                 wave_probes.append((probes, available))
                 for shape_m in probes:
