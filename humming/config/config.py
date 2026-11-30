@@ -108,6 +108,8 @@ class LayerConfig(BaseHummingConfig):
 
     @property
     def is_umma_supported(self):
+        if self.use_fused_e8m0_scale:
+            return False
         if self.sm_version // 10 not in (10, 11):
             return False
         has_fp8_epilogue_scales = (
@@ -248,6 +250,8 @@ class LayerConfig(BaseHummingConfig):
     @property
     def mxmma_supported(self):
         assert self.sm_version is not None
+        if self.use_fused_e8m0_scale:
+            return False
         if self.sm_version // 10 != 12:
             return False
         if self.input_quant_mode == InputQuantizationMode.DynamicGroupToken:

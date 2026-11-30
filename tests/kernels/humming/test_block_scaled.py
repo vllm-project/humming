@@ -65,6 +65,15 @@ def _case(
 
 FORMAT_CASES = (
     _case(
+        "fp8-fp8-channel-e8m0-fp16-output",
+        a_dtype=dtypes.float8e4m3,
+        b_dtype=dtypes.float8e4m3,
+        c_dtype=dtypes.float16,
+        bs_dtype=dtypes.float8e8m0,
+        group_size=32,
+        weight_group_size=0,
+    ),
+    _case(
         "e3m4-fp4-e8m0-g32",
         a_dtype=dtypes.float8e3m4,
         b_dtype=dtypes.float4e2m1,

@@ -548,7 +548,10 @@ def prepare_fp16_e8m0_scale(
 ) -> tuple[LayerConfig, dict[str, torch.Tensor]]:
     """Extract a tensor scale only when E8M0 exceeds the padded E5M0 range."""
     use_e5m0 = config.bs_dtype == dtypes.float8e8m0 and config.c_dtype == dtypes.float16
-    use_e5m0 &= not config.use_fused_e8m0_scale and not config.use_block_scaled_mma
+    has_native_weight_scale = config.use_block_scaled_mma and (
+        config.is_group_weight_scale or config.is_block_weight_scale
+    )
+    use_e5m0 &= not config.use_fused_e8m0_scale and not has_native_weight_scale
     if not use_e5m0 or config.is_tensor_weight_scale:
         return config, tensors
 
@@ -759,26 +762,26 @@ def transform_humming_tensors(
         allow_inplace=allow_inplace,
     )
 
+    has_native_weight_scale = config.use_block_scaled_mma and (
+        config.is_group_weight_scale or config.is_block_weight_scale
+    )
     if weight_scale is not None and config.bs_dtype == dtypes.float8e8m0:
-        uses_software_scale = not config.use_fused_e8m0_scale and not config.use_block_scaled_mma
+        uses_software_scale = not config.use_fused_e8m0_scale and not has_native_weight_scale
         if config.c_dtype == dtypes.float16 and uses_software_scale:
             weight_scale = pack_e8m0_scale_for_fp16(weight_scale)
 
     if weight_scale is not None:
-        is_mxmma = config.use_block_scaled_mma and (
-            config.is_group_weight_scale or config.is_block_weight_scale
-        )
         mxmma_scale_vec = None
-        if is_mxmma:
+        if has_native_weight_scale:
             mxmma_scale_vec = 256 // config.a_dtype.num_bits // config.weight_scale_group_size
 
         weight_scale = transform_humming_weight_scale(
             weight_scale,
             to_apply_on_c=config.should_apply_bs_on_c,
             is_blockwise=config.weight_scale_type == WeightScaleType.BLOCK,
-            is_mxmma=is_mxmma,
+            is_mxmma=has_native_weight_scale,
             mxmma_scale_vec=mxmma_scale_vec,
-            is_umma=is_mxmma and config.sm_version // 10 in (10, 11),
+            is_umma=has_native_weight_scale and config.sm_version // 10 in (10, 11),
         )
 
     if zero_point is not None:
