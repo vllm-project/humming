@@ -359,3 +359,40 @@ def test_mxfp4_fused_e8m0_scale_range(case, expected_scale_2):
     group_scales = torch.exp2(scales.float() - 127).repeat_interleave(WEIGHT_GROUP_SIZE, dim=1)
     expected = E2M1_VALUES[codes] * group_scales
     torch.testing.assert_close(outputs[:, :shape_n].float().T.cpu(), expected, rtol=0, atol=0)
+
+
+@pytest.mark.parametrize("num_experts", [None, 2], ids=["dense", "moe"])
+def test_mxfp4_fused_e8m0_promotes_fp32_tensor_scale(num_experts):
+    skip_if_unsupported(a_dtype=dtypes.float8e4m3, mma_type="wgmma")
+    from humming.config import WeightScale2Type
+    from humming.transform import prepare_and_transform_humming_tensors, transform_humming_bias
+
+    n, k = 256, 128
+    leading = () if num_experts is None else (num_experts,)
+    weight = torch.full((*leading, n, k // 8), 0x11111111, device="cuda", dtype=torch.int32)
+    scales = torch.full((*leading, n, k // WEIGHT_GROUP_SIZE), 120, device="cuda", dtype=torch.uint8)
+    scales[..., n // 2 :, :] = 108
+    # The first checkpoint scale would overflow if rounded to BF16 before multiplication.
+    values = [torch.finfo(torch.float32).max, 1.013][: num_experts or 1]
+    secondary = torch.tensor(values, dtype=torch.float32, device="cuda")
+    config, tensors = prepare_and_transform_humming_tensors(
+        {"weight": weight, "weight_scale": scales.view(torch.float8_e8m0fnu), "weight_scale_2": secondary},
+        n,
+        k,
+        HummingWeightSchema(
+            b_dtype=dtypes.float4e2m1,
+            bs_dtype=dtypes.float8e8m0,
+            weight_scale_group_size=WEIGHT_GROUP_SIZE,
+            weight_scale_2_type=WeightScale2Type.TENSOR,
+        ),
+        HummingInputSchema(a_dtype=dtypes.float8e4m3, input_scale_group_size=INPUT_GROUP_SIZE),
+        num_experts=num_experts,
+        torch_dtype=torch.bfloat16,
+        device=weight.device,
+    )
+    assert config.is_channel_weight_scale_2
+    factors = torch.exp2(scales[..., 0].float() - 128)
+    expected = secondary.view(*leading, 1) * factors
+    torch.testing.assert_close(
+        tensors["weight_scale_2"], transform_humming_bias(expected.bfloat16()), rtol=0, atol=0
+    )
