@@ -16,8 +16,6 @@ class Sm10xUmmaStrategy(BaseMmaStrategy):
     backend = MmaType.UMMA
     architectures: tuple[int, ...] = (100, 103, 107, 110)
     evict_l2_ratio: float = 0.30
-    interleave_after: int = 4
-    alt_batch: int = 2
     guard_dp_sm_saturated: bool = True
 
     @staticmethod

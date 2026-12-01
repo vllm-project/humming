@@ -19,8 +19,6 @@ class BaseMmaStrategy(Strategy):
     architectures: tuple[int, ...] = ()
     max_candidates: int = 16
     evict_l2_ratio: float = 0.0
-    interleave_after: int = 3
-    alt_batch: int = 3
     guard_dp_sm_saturated: bool = False
 
     @classmethod
@@ -419,41 +417,6 @@ class BaseMmaStrategy(Strategy):
 
         return selected[:limit]
 
-    def _rank_batch_invariant_tiles(
-        self,
-        problem: TuningProblem,
-        raw_tiles: Iterable[dict | None],
-        *,
-        underfill_ratio: float = 0.75,
-    ) -> list[dict]:
-        """Order data-parallel batch-invariant tiles by SM saturation, padding, and wave tail."""
-        device = problem.device
-        assert device.num_sms is not None
-        shape_n = problem.layer_config.shape_n - problem.layer_config.pad_shape_n
-        fitted = [cfg for cfg in raw_tiles if cfg is not None]
-        if not fitted:
-            return []
-
-        min_pad = min(self._tile_geometry(problem, cfg)[3] for cfg in fitted)
-        underfill_limit = int(underfill_ratio * device.num_sms)
-
-        def priority(cfg: dict) -> tuple[bool, bool, int, bool, bool]:
-            count, grid, _, padding = self._tile_geometry(problem, cfg)
-            is_too_wide = shape_n <= 512 and cfg["block_shape"][1] == 256
-            is_underfill = count < underfill_limit
-            underfill_gap = max(0, underfill_limit - count) if is_underfill else 0
-            has_padding = padding > 1.15 * min_pad
-            sm_capacity = max(1, grid // max(1, cfg["num_ctas_per_sm"]))
-            waves_per_sm = math.ceil(count / sm_capacity)
-            has_tail = count > grid and 2 <= waves_per_sm < 8 and count < 0.80 * sm_capacity * waves_per_sm
-            return is_too_wide, is_underfill, underfill_gap, has_padding, has_tail
-
-        fitted.sort(key=priority)
-        return fitted
-
-    def _should_force_dp(self, problem: TuningProblem, tiles: int, effective_k: int) -> bool:
-        return False
-
     def _get_schedules(
         self, problem: TuningProblem, config: dict, *, prefer_dp: bool = False
     ) -> tuple[bool, ...]:
@@ -492,80 +455,9 @@ class BaseMmaStrategy(Strategy):
             and k_iters < 64
         )
         use_sk = not is_dp_sm_saturated and (tiles / (waves * max(1, grid)) < sk_fill_limit) and can_amortize
-        if prefer_dp or (use_sk and self._should_force_dp(problem, tiles, effective_k)):
+        if prefer_dp:
             use_sk = False
         return (use_sk, not use_sk)
-
-    def _emit_tiles(
-        self,
-        problem: TuningProblem,
-        raw_tiles: Iterable[dict | None],
-        *,
-        prefer_dp_fn: Callable[[dict], bool] | None = None,
-        interleave_after: int | None = None,
-    ) -> Iterator[dict]:
-        split_at = self.interleave_after if interleave_after is None else interleave_after
-        alt_batch = self.alt_batch
-        primaries: list[dict] = []
-        alternates: list[dict] = []
-        seen_geom: set[tuple] = set()
-
-        for tile in raw_tiles:
-            if tile is None:
-                continue
-            geom = (
-                tile.get("mma_type", "mma"),
-                tile["block_shape"],
-                tile["warp_shape"],
-                tile["num_ctas_per_sm"],
-                tile["num_stages"],
-                tile.get("producer_stage_unroll", tile["num_stages"]),
-                tile.get("output_chunk_rows", 0),
-                tile.get("evict_weights_first", False),
-                tile.get("raster_group_m"),
-                tile.get("use_tma", False),
-                tile.get("use_tma_a", tile.get("use_tma", False)),
-                tile.get("use_tma_c", False),
-                tile.get("use_warp_spec", False),
-                tile.get("multi_cast_size_a", 1),
-                tile.get("multi_cast_size_b", 1),
-                tile.get("smem_reuse_mode", "none"),
-                tile.get("wgmma_split_issue_wait", False),
-                tile.get("wgmma_use_late_as", False),
-                tile.get("umma_cta_group_size", 1),
-                tile.get("umma_num_dequant_warpgroups", 1),
-            )
-            if geom in seen_geom:
-                continue
-            seen_geom.add(geom)
-            prefer_dp = prefer_dp_fn(tile) if prefer_dp_fn is not None else False
-            schedules = self._get_schedules(problem, tile, prefer_dp=prefer_dp)
-            primaries.append(self._apply_schedule(problem, tile, schedules[0]))
-            if len(schedules) > 1:
-                alternates.append(self._apply_schedule(problem, tile, schedules[1]))
-
-        ordered: list[dict] = []
-        seen_keys: set[tuple] = set()
-
-        def push(cfg: dict) -> None:
-            key = self._config_key(cfg)
-            if key not in seen_keys:
-                seen_keys.add(key)
-                ordered.append(cfg)
-
-        for cfg in primaries[:split_at]:
-            push(cfg)
-        for cfg in alternates[:alt_batch]:
-            push(cfg)
-        for cfg in primaries[split_at:8]:
-            push(cfg)
-        for cfg in alternates[alt_batch : 2 * alt_batch]:
-            push(cfg)
-        for cfg in primaries[8:]:
-            push(cfg)
-        for cfg in alternates[2 * alt_batch :]:
-            push(cfg)
-        yield from ordered[: self.max_candidates]
 
     @staticmethod
     def _config_key(config: dict) -> tuple:
@@ -602,8 +494,6 @@ class TmaMmaStrategy(BaseMmaStrategy):
     """Shared TMA + WarpSpec + Multicast MMA base for Hopper (SM90) and Blackwell (SM10x)."""
 
     evict_l2_ratio: float = 0.30
-    interleave_after: int = 4
-    alt_batch: int = 2
     guard_dp_sm_saturated: bool = True
 
     use_multicast: bool = True
@@ -674,130 +564,7 @@ class TmaMmaStrategy(BaseMmaStrategy):
     def propose(self, problem: TuningProblem) -> Iterator[dict]:
         if not self.is_applicable(problem):
             return
-        layer, device = problem.layer_config, problem.device
-        assert device.num_sms is not None
-        if layer.a_dtype == dtypes.int4:
-            yield from self._propose_int4(problem)
-            return
-
-        shape_m = problem.shape_m
-        shape_n = layer.shape_n - layer.pad_shape_n
-        effective_k = self._effective_k(problem)
-
-        if shape_m <= 64:
-            yield from self._propose_small_m(problem)
-            return
-
-        tiles_128x128 = math.ceil(shape_m / 128) * math.ceil(shape_n / 128)
-        is_large_m = (
-            shape_m >= 512 and shape_n >= 512 and effective_k >= 512 and tiles_128x128 >= device.num_sms // 2
-        )
-        if is_large_m:
-            yield from self._propose_large_m(problem)
-        else:
-            yield from self._propose_medium_m(problem)
-
-    def _propose_int4(self, problem: TuningProblem) -> Iterator[dict]:
-        layer, device = problem.layer_config, problem.device
-        assert device.num_sms is not None
-        shape_m = problem.shape_m
-        shape_n = layer.shape_n - layer.pad_shape_n
-        has_wide_n = math.ceil(shape_n / 128) >= int(0.80 * device.num_sms)
-
-        if shape_m <= 64:
-            cover_bm = next(bm for bm in (8, 16, 32, 48, 64) if bm >= shape_m)
-            ws_specs: list[tuple] = [
-                (cover_bm, 128, 32, 16, 2, 7, True),
-                (cover_bm, 128, 32, 16, 1, 7, True),
-            ]
-            ptma_specs: list[tuple] = [
-                (cover_bm, 128, 32, 16, 32, 2, 5),
-                (cover_bm, 128, 32, 16, 32, 1, 5),
-            ]
-            plain_specs: list[tuple] = [
-                (cover_bm, 64, 64, 16, 32, 1, 4),
-                (cover_bm, 64, 32, 16, 32, 4, 6),
-                (cover_bm, 128, 32, 16, 32, 2, 6),
-            ]
-            if cover_bm >= 32:
-                ws_specs.insert(0, (16, 128, 32, 16, 2, 7, True))
-                ws_specs.insert(1, (16, 128, 32, 16, 1, 7, True))
-                ptma_specs.insert(0, (16, 128, 32, 16, 32, 2, 5))
-                plain_specs.insert(0, (16, 128, 32, 16, 32, 1, 6))
-                plain_specs.insert(1, (16, 64, 32, 16, 32, 2, 6))
-            if has_wide_n:
-                ws_specs.insert(0, (cover_bm, 256, 32, 32, 2, 6, True))
-                ws_specs.insert(1, (cover_bm, 256, 32, 32, 1, 7, True))
-            ws = self._ws_tiles(problem, ws_specs)
-            ptma = self._plain_tiles(problem, ptma_specs, use_tma=True)
-            plain = self._plain_tiles(problem, plain_specs)
-            tiles = [ws[0], ptma[0], plain[0], *ws[1:3], *ptma[1:], *plain[1:], *ws[3:]]
-        elif shape_m <= 256:
-            ws_specs = [
-                (16, 128, 32, 16, 2, 7, True),
-                (32, 128, 32, 16, 2, 7, True),
-                (16, 256, 32, 32, 2, 6, True),
-                (16, 128, 32, 16, 1, 7, True),
-                (32, 256, 32, 32, 1, 6, True),
-            ]
-            ptma_specs = [
-                (16, 128, 32, 16, 32, 2, 5),
-                (32, 128, 32, 16, 32, 2, 5),
-                (16, 256, 32, 32, 32, 2, 5),
-            ]
-            plain_specs = [
-                (16, 128, 32, 16, 32, 2, 6),
-                (32, 128, 32, 16, 32, 2, 6),
-                (16, 64, 32, 16, 32, 4, 6),
-            ]
-            ws = self._ws_tiles(problem, ws_specs)
-            ptma = self._plain_tiles(problem, ptma_specs, use_tma=True)
-            plain = self._plain_tiles(problem, plain_specs)
-            tiles = [ws[0], ptma[0], ws[1], ptma[1], ws[2], *plain[:2], *ws[3:], *ptma[2:], *plain[2:]]
-        else:
-            ws_specs = [
-                (32, 128, 32, 16, 2, 7, True),
-                (32, 128, 32, 16, 1, 7, True),
-                (64, 128, 32, 16, 1, 7, True),
-                (48, 128, 32, 16, 2, 7, True),
-                (32, 256, 32, 32, 1, 6, True),
-            ]
-            ptma_specs = [
-                (32, 128, 32, 16, 32, 2, 5),
-                (32, 128, 32, 16, 32, 1, 5),
-                (32, 256, 32, 32, 32, 1, 5),
-                (64, 128, 32, 16, 32, 1, 5),
-            ]
-            plain_specs = [
-                (32, 128, 32, 16, 32, 2, 6),
-                (64, 128, 32, 16, 32, 2, 6),
-                (32, 64, 32, 16, 32, 2, 6),
-            ]
-            ws = self._ws_tiles(problem, ws_specs)
-            ptma = self._plain_tiles(problem, ptma_specs, use_tma=True)
-            plain = self._plain_tiles(problem, plain_specs)
-            tiles = [
-                ws[0],
-                ptma[0],
-                ws[1],
-                ptma[1],
-                ptma[2],
-                ws[2],
-                *plain[:2],
-                *ws[3:],
-                *ptma[3:],
-                *plain[2:],
-            ]
-        yield from self._emit_tiles(problem, tiles)
-
-    def _propose_small_m(self, problem: TuningProblem) -> Iterator[dict]:
-        raise NotImplementedError
-
-    def _propose_medium_m(self, problem: TuningProblem) -> Iterator[dict]:
-        raise NotImplementedError
-
-    def _propose_large_m(self, problem: TuningProblem) -> Iterator[dict]:
-        raise NotImplementedError
+        yield from self._propose_scheme_c(problem, batch_invariant=False)
 
     def _fits_config(self, problem: TuningProblem, config: dict) -> bool:
         layer, device = problem.layer_config, problem.device
@@ -851,124 +618,90 @@ class TmaMmaStrategy(BaseMmaStrategy):
     def _make_plain_tile(
         self,
         problem: TuningProblem,
-        rows: int,
-        cols: int,
-        depth_a16: int,
         *,
-        warp_m: int | None = None,
-        warp_n: int | None = None,
-        warp_k_a16: int | None = None,
-        ctas: int = 2,
-        stages: int = 6,
+        bm: int,
+        bn: int,
+        bk: int,
+        wm: int,
+        wn: int,
+        wk: int,
+        ctas: int,
         use_tma: bool = False,
-        raster: int | None = None,
     ) -> dict | None:
         layer = problem.layer_config
-        k_scale = self._k_scale(problem)
-        rows = max(self._min_block_m(problem), rows)
-        depth = depth_a16 * k_scale
-        if layer.shape_n % cols != 0 or layer.shape_k % depth != 0:
+        if layer.shape_n % bn != 0 or layer.shape_k % bk != 0:
+            return None
+        if bm % wm != 0 or bn % wn != 0 or bk % wk != 0:
             return None
 
-        resolved_wm = rows if warp_m is None else min(rows, warp_m)
-        if warp_n is not None:
-            resolved_wn = warp_n
-        elif cols == 256:
-            resolved_wn = 64
-        elif cols == 128:
-            resolved_wn = 64 if depth_a16 == 128 else 32
-        else:
-            resolved_wn = 64 if depth_a16 >= 128 else 32
-
-        if warp_k_a16 is not None:
-            resolved_wk = min(depth, warp_k_a16 * k_scale)
-        elif cols == 256:
-            resolved_wk = depth
-        elif cols == 128:
-            resolved_wk = (64 if depth_a16 >= 64 else 32) * k_scale
-        else:
-            resolved_wk = 32 * k_scale
-
-        k_iters = math.ceil((layer.shape_k - layer.pad_shape_k) / depth)
-        max_stg = max(2, min(stages, k_iters))
-        evict_weights = self._default_evict_weights(problem, rows)
-        check_raster = 1 if raster is None else raster
+        k_iters = math.ceil((layer.shape_k - layer.pad_shape_k) / bk)
+        top_stages = max(2, min(6, k_iters))
+        evict_weights = self._default_evict_weights(problem, bm)
         tma_fields: dict = {}
         if use_tma:
             tma_fields = {"use_tma": True, "use_tma_c": False, "smem_reuse_mode": "all_stages"}
             if layer.is_group_input_scale:
                 tma_fields["use_tma_as"] = bool(problem.use_m_major_input_scale)
 
-        for cur_cta in range(ctas, 0, -1):
-            for cur_stg in range(max_stg, 1, -1):
-                cfg = {
-                    "mma_type": "mma",
-                    "block_shape": (rows, cols, depth),
-                    "warp_shape": (resolved_wm, resolved_wn, resolved_wk),
-                    "num_ctas_per_sm": cur_cta,
-                    "num_stages": cur_stg,
-                    "output_chunk_rows": 0,
-                    "evict_weights_first": evict_weights,
-                    "raster_group_m": check_raster,
-                    "producer_stage_unroll": cur_stg,
-                    "consumer_stage_unroll": cur_stg,
-                } | tma_fields
-                if self._fits_config(problem, cfg):
-                    return cfg | {"raster_group_m": raster}
+        for cur_stg in range(top_stages, 1, -1):
+            cfg = {
+                "mma_type": "mma",
+                "block_shape": (bm, bn, bk),
+                "warp_shape": (wm, wn, wk),
+                "num_ctas_per_sm": ctas,
+                "num_stages": cur_stg,
+                "output_chunk_rows": 0,
+                "evict_weights_first": evict_weights,
+                "raster_group_m": 1,
+                "producer_stage_unroll": cur_stg,
+                "consumer_stage_unroll": cur_stg,
+            } | tma_fields
+            if self._fits_config(problem, cfg):
+                return cfg | {"raster_group_m": None}
         return None
 
     def _make_ws_tile(
         self,
         problem: TuningProblem,
-        rows: int,
-        cols: int,
-        depth_a16: int,
         *,
-        warp_m: int | None = None,
-        warp_n: int = 32,
-        warp_k_a16: int | None = None,
-        ctas: int = 1,
-        stages: int = 7,
-        use_tma_c: bool = True,
-        multi_cast_a: int = 1,
+        bm: int,
+        bn: int,
+        bk: int,
+        wm: int,
+        wn: int,
+        wk: int,
+        ctas: int,
         multi_cast_b: int = 1,
-        raster: int | None = None,
     ) -> dict | None:
         layer = problem.layer_config
-        is_low_bit = layer.a_dtype.num_bits < 16
-        k_scale = self._k_scale(problem)
-        rows = max(self._min_block_m(problem), rows)
-        depth = depth_a16 * k_scale
-        if layer.shape_n % cols != 0 or layer.shape_k % depth != 0:
+        if layer.shape_n % bn != 0 or layer.shape_k % bk != 0:
+            return None
+        if bm % wm != 0 or bn % wn != 0 or bk % wk != 0:
             return None
 
-        resolved_wm = rows if warp_m is None else min(rows, warp_m)
-        resolved_wk = depth if warp_k_a16 is None else min(depth, warp_k_a16 * k_scale)
-        k_iters = math.ceil((layer.shape_k - layer.pad_shape_k) / depth)
-        max_stg = max(2, min(stages, k_iters))
-        has_multicast = multi_cast_a > 1 or multi_cast_b > 1
-        evict_weights = False if has_multicast else self._default_evict_weights(problem, rows)
-        check_raster = 1 if raster is None else raster
-        tma_c_order = (use_tma_c, not use_tma_c) if resolved_wk == depth else (False,)
+        is_low_bit = layer.a_dtype.num_bits < 16
+        k_iters = math.ceil((layer.shape_k - layer.pad_shape_k) / bk)
+        top_stages = max(2, min(8, k_iters))
+        evict_weights = False if multi_cast_b > 1 else self._default_evict_weights(problem, bm)
+        tma_c_order = (True, False) if (wk == bk and bm >= 32) else (False,)
         tma_as_fields = (
             {"use_tma_as": bool(problem.use_m_major_input_scale)} if layer.is_group_input_scale else {}
         )
-
-        reuse_order = ("none", "last_stage", "all_stages") if rows >= 192 else self.ws_reuse_order
+        producer_regs = 24 if ctas >= 2 else (40 if is_low_bit else 32)
+        reuse_order = ("none", "last_stage", "all_stages") if bm >= 192 else self.ws_reuse_order
         overlap_modes = tuple(mode for mode in reuse_order if mode != "all_stages")
-        min_overlap_stages = min(max_stg, 3 if depth_a16 >= 128 else 4)
+        min_overlap_stages = min(top_stages, 3 if bk >= 128 * self._k_scale(problem) else 4)
 
-        def build_ws(cur_cta: int, cur_tma_c: bool, cur_stg: int, reuse: str, chunk: int) -> dict | None:
-            producer_regs = 24 if cur_cta >= 2 else (40 if is_low_bit else 32)
+        def build_ws(cur_tma_c: bool, cur_stg: int, reuse: str, chunk: int) -> dict | None:
             cfg = {
                 "mma_type": "mma",
-                "block_shape": (rows, cols, depth),
-                "warp_shape": (resolved_wm, warp_n, resolved_wk),
-                "num_ctas_per_sm": cur_cta,
+                "block_shape": (bm, bn, bk),
+                "warp_shape": (wm, wn, wk),
+                "num_ctas_per_sm": ctas,
                 "num_stages": cur_stg,
                 "output_chunk_rows": chunk,
                 "evict_weights_first": evict_weights,
-                "raster_group_m": check_raster,
+                "raster_group_m": 1,
                 "producer_stage_unroll": 1,
                 "consumer_stage_unroll": cur_stg,
                 "use_tma": True,
@@ -976,98 +709,357 @@ class TmaMmaStrategy(BaseMmaStrategy):
                 "use_warp_spec": True,
                 "producer_registers": producer_regs,
                 "smem_reuse_mode": reuse,
-                "multi_cast_size_a": multi_cast_a,
+                "multi_cast_size_a": 1,
                 "multi_cast_size_b": multi_cast_b,
             } | tma_as_fields
-            return cfg | {"raster_group_m": raster} if self._fits_config(problem, cfg) else None
+            return cfg | {"raster_group_m": None} if self._fits_config(problem, cfg) else None
 
-        for cur_cta in range(ctas, 0, -1):
-            for cur_tma_c in tma_c_order:
-                for reuse in overlap_modes:
-                    chunks = (0, 64) if (reuse == "none" and rows >= 128) else (0,)
-                    for chunk in chunks:
-                        for cur_stg in range(max_stg, min_overlap_stages - 1, -1):
-                            fitted = build_ws(cur_cta, cur_tma_c, cur_stg, reuse, chunk)
-                            if fitted is not None:
-                                return fitted
-
-                if min_overlap_stages > 3 and max_stg >= 3:
-                    for reuse in overlap_modes:
-                        chunks = (0, 64) if (reuse == "none" and rows >= 128) else (0,)
-                        for chunk in chunks:
-                            fitted = build_ws(cur_cta, cur_tma_c, 3, reuse, chunk)
-                            if fitted is not None:
-                                return fitted
-
-                for reuse in ("all_stages", "last_stage", "none"):
-                    for cur_stg in range(max_stg, 1, -1):
-                        fitted = build_ws(cur_cta, cur_tma_c, cur_stg, reuse, 0)
+        for cur_tma_c in tma_c_order:
+            for reuse in overlap_modes:
+                chunks = (0, 64) if (reuse == "none" and bm >= 128) else (0,)
+                for chunk in chunks:
+                    for cur_stg in range(top_stages, min_overlap_stages - 1, -1):
+                        fitted = build_ws(cur_tma_c, cur_stg, reuse, chunk)
                         if fitted is not None:
                             return fitted
+            for reuse in ("all_stages", "last_stage", "none"):
+                for cur_stg in range(top_stages, 1, -1):
+                    fitted = build_ws(cur_tma_c, cur_stg, reuse, 0)
+                    if fitted is not None:
+                        return fitted
         return None
 
-    def _plain_tiles(
-        self, problem: TuningProblem, specs: Iterable[tuple], *, use_tma: bool = False
-    ) -> list[dict | None]:
-        tiles: list[dict | None] = []
-        for spec in specs:
-            if len(spec) == 7:
-                bm, bn, bk, wn, wk, ctas, stages = spec
-                wm = None
-            else:
-                bm, bn, bk, wm, wn, wk, ctas, stages = spec
-            tiles.append(
-                self._make_plain_tile(
-                    problem,
-                    bm,
-                    bn,
-                    bk,
-                    warp_m=wm,
-                    warp_n=wn,
-                    warp_k_a16=wk,
-                    ctas=ctas,
-                    stages=stages,
-                    use_tma=use_tma,
-                )
-            )
-        return tiles
-
-    def _ws_tiles(self, problem: TuningProblem, specs: Iterable[tuple]) -> list[dict | None]:
-        tiles: list[dict | None] = []
-        for spec in specs:
-            if len(spec) == 7:
-                bm, bn, bk, wn, ctas, stages, tma_c = spec
-                wm = None
-            else:
-                bm, bn, bk, wm, wn, ctas, stages, tma_c = spec
-            tiles.append(
-                self._make_ws_tile(
-                    problem, bm, bn, bk, warp_m=wm, warp_n=wn, ctas=ctas, stages=stages, use_tma_c=tma_c
-                )
-            )
-        return tiles
-
-    def _rank_medium_ws(self, problem: TuningProblem, ws_raw: list[dict | None]) -> list[dict]:
-        device = problem.device
+    def _score_config(self, problem: TuningProblem, config: dict) -> float:
+        """Dimensionless Roofline + SM-wave latency proxy for SM90/SM10x TMA MMA."""
+        layer, device = problem.layer_config, problem.device
         assert device.num_sms is not None
-        shape_n = problem.layer_config.shape_n - problem.layer_config.pad_shape_n
-        effective_k = self._effective_k(problem)
-        ws_fitted = [cfg for cfg in ws_raw if cfg is not None]
-        if not ws_fitted:
-            return []
-        min_pad = min(self._tile_geometry(problem, cfg)[3] for cfg in ws_fitted)
-        underfill_limit = int((0.50 if effective_k >= 2048 else 0.75) * device.num_sms)
+        bm, bn, bk = config["block_shape"]
+        wm, wn, wk = config["warp_shape"]
+        ctas = config["num_ctas_per_sm"]
+        stages = config["num_stages"]
+        use_ws = bool(config.get("use_warp_spec", False))
+        use_tma = bool(config.get("use_tma", False))
+        use_sk = bool(config["use_stream_k"])
+        mc_b = config.get("multi_cast_size_b", 1)
 
-        def ws_priority(cfg: dict) -> tuple[bool, bool, bool, bool]:
-            count, grid, waves, padding = self._tile_geometry(problem, cfg)
-            is_too_wide = shape_n <= 512 and cfg["block_shape"][1] == 256
-            is_underfill = count < underfill_limit
-            has_padding = padding > 1.15 * min_pad
-            has_tail = effective_k < 2048 and 2 <= waves < 8 and count < 0.88 * grid * waves
-            return is_too_wide, is_underfill, has_padding, has_tail
+        shape_n = layer.shape_n - layer.pad_shape_n
+        shape_k = layer.shape_k - layer.pad_shape_k
+        a_bits = layer.a_dtype.num_bits
+        b_bits = layer.b_dtype.num_bits
+        k_scale = self._k_scale(problem)
+        math_warps = (bm // wm) * (bn // wn) * (bk // wk)
 
-        ws_fitted.sort(key=ws_priority)
-        return ws_fitted
+        tiles, grid, waves, _ = self._tile_geometry(problem, config)
+        k_iters = math.ceil(shape_k / bk)
+        if use_sk:
+            stream_tiles = tiles if tiles <= grid else (tiles % grid)
+            dp_waves = (tiles - stream_tiles) // grid
+            slices_per_tile = max(1.0, grid / max(1, stream_tiles))
+            sk_iters = math.ceil(stream_tiles * k_iters / grid)
+            eff_k_work = float(dp_waves * k_iters + sk_iters)
+        else:
+            slices_per_tile = 1.0
+            eff_k_work = float(waves * k_iters)
+
+        # Normalized to H200 (~36 GB/s/SM); H20 (~51) and B300 (~54) naturally favor larger compute tiles.
+        mem_pressure = self._device_mem_pressure(problem, ref_bw_per_sm=36.0)
+        base_k = 32 * k_scale
+        k_ratio = bk / base_k
+        is_native = a_bits == b_bits
+        tc_rate = 4.0 if a_bits == 4 else (2.0 if a_bits == 8 else 1.0)
+        active_ctas = ctas if use_sk else min(ctas, max(1, math.ceil(tiles / device.num_sms)))
+        total_math_warps = math_warps * active_ctas
+        warp_eff = 1.0 if total_math_warps >= 8 else (1.35 if total_math_warps >= 4 else 1.70)
+        dequant_compute = 1.0 if is_native else 1.45
+        accum_scale = 0.85 if problem.use_f16_accum else 1.0
+        # WarpSpec offloads TMA address/load issue to a dedicated producer warpgroup,
+        # freeing math warps from cp.async overhead on compute-heavy tiles.
+        math_time = (
+            active_ctas
+            * (bm / 128.0)
+            * (bn / 128.0)
+            * k_ratio
+            * warp_eff
+            * dequant_compute
+            * accum_scale
+            * (0.88 if use_ws else 1.0)
+            / tc_rate
+        )
+
+        scale_bits = (
+            layer.bs_dtype.num_bits / layer.weight_scale_group_size
+            if layer.is_group_weight_scale and layer.weight_scale_group_size > 0
+            else 0.0
+        )
+        weight_bits = b_bits + scale_bits
+        dequant_load = 1.0 if is_native else 1.32
+        tma_load_factor = 0.78 if use_ws else (0.94 if use_tma else 1.0)
+        mc_b_relief = 1.0 + 0.35 * (mc_b - 1)
+        b_load = (
+            (bn / 128.0)
+            * k_ratio
+            * (weight_bits / 8.0)
+            * dequant_load
+            * tma_load_factor
+            * mem_pressure
+            * 0.62
+            / mc_b_relief
+        )
+        a_load = (bm / 128.0) * k_ratio * (a_bits / 8.0) * tma_load_factor * mem_pressure * 0.45
+        sm_mem = active_ctas * a_load + (1.0 + 0.60 * (active_ctas - 1)) * b_load
+
+        has_partial = a_bits < 16 and (
+            layer.is_group_input_scale
+            or (
+                (layer.is_group_weight_scale or layer.is_block_weight_scale)
+                and not layer.use_fused_e8m0_scale
+            )
+        )
+        wide_partial_penalty = 0.45 * (bk / 128.0 - 1.0) if (has_partial and bk > 128) else 0.0
+        # Dual accumulators on wide low-bit per-warp tiles (2*wm*wn/32 + temps) spill to local memory.
+        spill_penalty = 0.0
+        if has_partial:
+            accum_regs = 2 * ((wm * wn) // 32)
+            total_threads = (math_warps + (4 if use_ws else 0)) * 32
+            avail_regs = min(255, device.max_registers_per_sm // (total_threads * ctas))
+            if accum_regs > 96 or accum_regs + 64 > avail_regs:
+                spill_penalty = 0.75 * max(0.0, (accum_regs + 64) / max(1, avail_regs) - 1.0) + 0.50
+        stage_stall = 0.36 if stages == 2 else (0.14 if stages == 3 else (0.05 if stages == 4 else 0.01))
+        iter_time = max(math_time, sm_mem) + 0.16 + stage_stall + wide_partial_penalty + spill_penalty
+
+        if use_sk:
+            sk_drain = 1.5 * min(stages, 5) * iter_time
+            sk_fixup = (2.2 * min(stages, 5) + (2.6 * slices_per_tile if slices_per_tile > 1.25 else 0.0)) * (
+                iter_time / k_ratio
+            )
+        else:
+            sk_drain = 0.0
+            sk_fixup = 0.0
+
+        l2_bytes = device.l2_cache_size or 0
+        weight_bytes = shape_n * shape_k * (weight_bits / 8.0)
+        b_l2_miss = min(1.0, max(0.20, weight_bytes / (0.65 * l2_bytes))) if l2_bytes > 0 else 1.0
+        b_global = (
+            (tiles * (bn / 128.0) * k_iters * k_ratio * (weight_bits / 8.0) / device.num_sms)
+            * 0.15
+            * mem_pressure
+            * b_l2_miss
+            / mc_b_relief
+        )
+        epilogue = waves * (
+            0.20 + (0.65 if use_ws else (0.35 if use_tma else 0.0)) + 0.08 * (bm * bn) / (128.0 * 128.0)
+        )
+        return eff_k_work * iter_time + sk_drain + sk_fixup + b_global + epilogue
+
+    def _propose_scheme_c(self, problem: TuningProblem, *, batch_invariant: bool) -> Iterator[dict]:
+        layer, device = problem.layer_config, problem.device
+        assert device.num_sms is not None
+        shape_m = problem.shape_m
+        shape_n = layer.shape_n - layer.pad_shape_n
+        a_bits = layer.a_dtype.num_bits
+        is_int4 = layer.a_dtype == dtypes.int4
+        is_int8 = layer.a_dtype == dtypes.int8
+        k_scale = self._k_scale(problem)
+        base_k = 32 * k_scale
+        min_bm = self._min_block_m(problem)
+
+        if is_int4:
+            raw_bks: tuple[int, ...] = (base_k, 2 * base_k)
+        elif shape_m <= 32:
+            raw_bks = (2 * base_k, 4 * base_k, 8 * base_k)
+        else:
+            raw_bks = (2 * base_k, 4 * base_k)
+        bks = [
+            bk
+            for bk in raw_bks
+            if layer.shape_k % bk == 0
+            and self._is_depth_aligned_to_scales(problem, bk)
+            and (not batch_invariant or self._is_bi_partial_accum_depth_valid(problem, bk))
+        ]
+        if not bks and layer.shape_k % base_k == 0 and self._is_depth_aligned_to_scales(problem, base_k):
+            if not batch_invariant or self._is_bi_partial_accum_depth_valid(problem, base_k):
+                bks = [base_k]
+        if not bks:
+            return
+
+        max_bm = 64 if is_int4 else (256 if (shape_m >= 256 or problem.use_f16_accum) else 128)
+        anchors: tuple[int, ...] = (
+            (16, 32, 48, 64)
+            if is_int4
+            else ((64, 96, 128, 192, 256) if max_bm == 256 else (32, 48, 64, 96, 128))
+        )
+
+        def align_bm(rows: int) -> int:
+            if rows > 128:
+                return min(max_bm, round_up(rows, 64))
+            step = 16 if (rows >= 16 or min_bm >= 16) else 8
+            return min(max_bm, max(min_bm, round_up(rows, step)))
+
+        pool: list[dict] = []
+        seen_keys: set[tuple] = set()
+
+        def push_tile(tile: dict | None) -> None:
+            if tile is None:
+                return
+            schedules = (False,) if batch_invariant else self._get_schedules(problem, tile)
+            for use_sk in schedules:
+                cfg = self._apply_schedule(problem, tile, use_sk)
+                key = self._config_key(cfg)
+                if key not in seen_keys:
+                    seen_keys.add(key)
+                    pool.append(cfg)
+
+        allow_plain_tma = is_int4 or (is_int8 and bool(layer.use_flat_weight) and shape_n >= 4096)
+        for bn in (64, 128, 256):
+            if layer.shape_n % bn != 0:
+                continue
+            if shape_m <= 16 and bn == 256 and math.ceil(shape_n / 128) < int(0.75 * device.num_sms):
+                continue
+            block_ms = self._dynamic_block_m_candidates(
+                problem,
+                bn,
+                min_bm=min_bm,
+                max_bm=max_bm,
+                align_fn=align_bm,
+                ctas_options=(1, 2),
+                anchors=anchors,
+                clean_steps=(8, 16, 32, 48, 64, 80, 96, 128, 192, 256),
+            )
+            for bm in block_ms:
+                for bk in bks:
+                    half_k = bk // 2
+                    can_split_k = not batch_invariant and half_k >= base_k
+
+                    # 1. Plain MMA (and Plain+TMA for flat INT8 / INT4)
+                    if bm <= 128:
+                        wm_plain = 64 if bm == 128 else bm
+                        plain_warps: list[tuple[int, int, int]] = []
+                        if bn == 256:
+                            plain_warps.append((wm_plain, 64, bk))
+                            if is_int4:
+                                plain_warps.append((wm_plain, 32, bk))
+                        elif bn == 128:
+                            plain_warps.extend([(wm_plain, 32, bk), (wm_plain, 64, bk)])
+                            if a_bits < 16 and bm <= 64:
+                                plain_warps.append((wm_plain, 16, bk))
+                            if can_split_k and bm <= 32:
+                                plain_warps.extend([(wm_plain, 64, half_k), (wm_plain, 32, half_k)])
+                        else:  # bn == 64
+                            plain_warps.append((wm_plain, 32, bk))
+                            if a_bits < 16:
+                                plain_warps.append((wm_plain, 16, bk))
+                            if can_split_k:
+                                plain_warps.extend(
+                                    [(wm_plain, 64, base_k), (wm_plain, 32, half_k), (wm_plain, 64, half_k)]
+                                )
+
+                        if bm <= 48 and bn <= 128:
+                            plain_ctas: tuple[int, ...] = (1, 2, 3, 4)
+                        elif bm <= 64 and bn <= 128:
+                            plain_ctas = (1, 2, 3)
+                        else:
+                            plain_ctas = (1, 2)
+
+                        tma_opts = (False, True) if (allow_plain_tma and bm <= 64) else (False,)
+                        for use_tma in tma_opts:
+                            for wm, wn, wk in dict.fromkeys(plain_warps):
+                                if use_tma and wk != bk:
+                                    continue
+                                for ctas in plain_ctas:
+                                    push_tile(
+                                        self._make_plain_tile(
+                                            problem,
+                                            bm=bm,
+                                            bn=bn,
+                                            bk=bk,
+                                            wm=wm,
+                                            wn=wn,
+                                            wk=wk,
+                                            ctas=ctas,
+                                            use_tma=use_tma,
+                                        )
+                                    )
+
+                    # 2. Warp-Specialized TMA MMA (math_warps must be a multiple of 4)
+                    ws_warps: list[tuple[int, int, int]] = []
+                    if bn == 256:
+                        if bm >= 192:
+                            ws_warps.append((bm // 2, 64, bk))
+                        elif bm == 128:
+                            ws_warps.extend([(64, 64, bk), (128, 32, bk)])
+                        else:
+                            ws_warps.extend([(bm, 32, bk), (bm, 64, bk)])
+                    elif bn == 128:
+                        if bm >= 192:
+                            ws_warps.append((bm // 2, 32, bk))
+                        elif bm == 128:
+                            ws_warps.extend([(128, 32, bk), (64, 32, bk)])
+                            if a_bits < 16:
+                                ws_warps.append((128, 16, bk))
+                        else:
+                            ws_warps.append((bm, 32, bk))
+                            if a_bits < 16:
+                                ws_warps.append((bm, 16, bk))
+                            if can_split_k and bm <= 32 and bk >= 4 * base_k:
+                                ws_warps.append((bm, 32, half_k))
+                    else:  # bn == 64
+                        if a_bits < 16:
+                            ws_warps.append((bm, 16, bk))
+                        elif bm >= 64 and bm % 16 == 0:
+                            ws_warps.append((bm // 2, 32, bk))
+
+                    ws_ctas: tuple[int, ...] = (1, 2) if (bm <= 128 and (bn <= 128 or is_int4)) else (1,)
+                    allow_mc_b = (
+                        not batch_invariant
+                        and self.use_multicast
+                        and bm >= 128
+                        and bn >= 128
+                        and shape_n >= 4096
+                    )
+                    for wm, wn, wk in dict.fromkeys(ws_warps):
+                        for ctas in ws_ctas:
+                            push_tile(
+                                self._make_ws_tile(
+                                    problem, bm=bm, bn=bn, bk=bk, wm=wm, wn=wn, wk=wk, ctas=ctas
+                                )
+                            )
+                            if allow_mc_b and ctas == 1:
+                                push_tile(
+                                    self._make_ws_tile(
+                                        problem,
+                                        bm=bm,
+                                        bn=bn,
+                                        bk=bk,
+                                        wm=wm,
+                                        wn=wn,
+                                        wk=wk,
+                                        ctas=1,
+                                        multi_cast_b=2,
+                                    )
+                                )
+
+        if not pool:
+            return
+        scored = [(self._score_config(problem, cfg), cfg) for cfg in pool]
+        axis_fn = (
+            (lambda cfg: (bool(cfg.get("use_warp_spec", False)), cfg["block_shape"][1] >= 128))
+            if batch_invariant
+            else (lambda cfg: (bool(cfg.get("use_warp_spec", False)), bool(cfg["use_stream_k"])))
+        )
+        ranked = self._select_diverse_top_k(
+            scored,
+            regime_key_fn=lambda cfg: (
+                bool(cfg.get("use_warp_spec", False)),
+                bool(cfg.get("use_tma", False)),
+                cfg["block_shape"],
+                cfg["num_ctas_per_sm"],
+            ),
+            axis_fn=axis_fn,
+            top_k=self.max_candidates,
+            diverse_prefix=4,
+            axis_ratio_limit=1.40,
+        )
+        yield from ranked
 
     def refine(self, problem: TuningProblem, config: dict) -> Iterator[dict]:
         if not self.is_applicable(problem):
@@ -1097,7 +1089,7 @@ class TmaMmaStrategy(BaseMmaStrategy):
             seen.add(key)
             return candidate
 
-        if self._can_flip_stream_k_in_refine(problem, config):
+        if not problem.use_batch_invariant and self._can_flip_stream_k_in_refine(problem, config):
             flipped = valid(self._apply_schedule(problem, config, not config["use_stream_k"]))
             if flipped is not None:
                 yield flipped
@@ -1165,8 +1157,12 @@ class TmaMmaStrategy(BaseMmaStrategy):
                 if found_reuse:
                     break
 
-            can_try_multicast = self.use_multicast and (
-                cluster_size > 1 or (problem.shape_m >= 1024 and m_tiles * n_tiles >= 2 * device.num_sms)
+            can_try_multicast = (
+                not problem.use_batch_invariant
+                and self.use_multicast
+                and (
+                    cluster_size > 1 or (problem.shape_m >= 1024 and m_tiles * n_tiles >= 2 * device.num_sms)
+                )
             )
             if can_try_multicast:
                 mc_options: list[tuple[int, int]] = []
@@ -1219,11 +1215,6 @@ class TmaMmaStrategy(BaseMmaStrategy):
 class BatchInvariantTmaMmaStrategy(TmaMmaStrategy):
     """Shared batch-invariant Dense MMA strategy base for Hopper (SM90) and Blackwell (SM10x)."""
 
-    a16_small_bk: int = 64
-    a16_large_ws_bk: int = 64
-    prefer_256x128: bool = True
-    int8_large_wn: int = 64
-
     def is_applicable(self, problem: TuningProblem) -> bool:
         return (
             self._is_dense_device_match(problem, batch_invariant=True)
@@ -1238,328 +1229,11 @@ class BatchInvariantTmaMmaStrategy(TmaMmaStrategy):
         block, warp = config["block_shape"], config["warp_shape"]
         if config.get("use_stream_k", False) or warp[2] != block[2]:
             return False
+        if not self._is_bi_partial_accum_depth_valid(problem, block[2]):
+            return False
         return super()._fits_config(problem, config)
 
     def propose(self, problem: TuningProblem) -> Iterator[dict]:
         if not self.is_applicable(problem):
             return
-        if problem.layer_config.a_dtype == dtypes.int4:
-            yield from self._propose_int4_bi(problem)
-        elif problem.layer_config.a_dtype == dtypes.int8:
-            yield from self._propose_int8(problem)
-        else:
-            yield from self._propose_a16(problem)
-
-    def _propose_int4_bi(self, problem: TuningProblem) -> Iterator[dict]:
-        shape_m = problem.shape_m
-        if shape_m <= 64:
-            cover_bm = next(bm for bm in (8, 16, 32, 48, 64) if bm >= shape_m)
-            ws_specs: list[tuple] = [
-                (cover_bm, 128, 32, 16, 2, 7, True),
-                (cover_bm, 128, 32, 16, 1, 7, True),
-                (cover_bm, 256, 32, 32, 2, 6, True),
-            ]
-            ptma_specs: list[tuple] = [(cover_bm, 128, 32, 16, 32, 2, 5)]
-            plain_specs: list[tuple] = [(cover_bm, 64, 32, 16, 32, 4, 6), (cover_bm, 128, 32, 16, 32, 2, 6)]
-            if cover_bm >= 32:
-                ws_specs.append((16, 128, 32, 16, 2, 7, True))
-                ptma_specs.append((16, 128, 32, 16, 32, 2, 5))
-                plain_specs.append((16, 64, 32, 16, 32, 4, 6))
-        elif shape_m <= 256:
-            ws_specs = [
-                (16, 128, 32, 16, 2, 7, True),
-                (32, 128, 32, 16, 2, 7, True),
-                (16, 256, 32, 32, 2, 6, True),
-            ]
-            ptma_specs = [(16, 128, 32, 16, 32, 2, 5), (32, 128, 32, 16, 32, 2, 5)]
-            plain_specs = [(16, 128, 32, 16, 32, 2, 6), (32, 128, 32, 16, 32, 2, 6)]
-        else:
-            ws_specs = [
-                (32, 128, 32, 16, 2, 7, True),
-                (64, 128, 32, 16, 1, 7, True),
-                (48, 128, 32, 16, 2, 7, True),
-                (32, 256, 32, 32, 1, 6, True),
-            ]
-            ptma_specs = [(32, 128, 32, 16, 32, 2, 5), (32, 256, 32, 32, 32, 1, 5)]
-            plain_specs = [(32, 128, 32, 16, 32, 2, 6), (64, 128, 32, 16, 32, 2, 6)]
-        ws = self._ws_tiles(problem, ws_specs)
-        ptma = self._plain_tiles(problem, ptma_specs, use_tma=True)
-        plain = self._plain_tiles(problem, plain_specs)
-        if shape_m <= 16:
-            raw = [ws[0], ptma[0], plain[0], ws[2], ws[1], *plain[1:], *ws[3:], *ptma[1:]]
-        else:
-            raw = [*ws, *ptma, *plain]
-        tiles = self._rank_batch_invariant_tiles(problem, raw) if shape_m > 16 else raw
-        yield from self._emit_tiles(problem, tiles)
-
-    def _propose_a16(self, problem: TuningProblem) -> Iterator[dict]:
-        layer, device = problem.layer_config, problem.device
-        assert device.num_sms is not None
-        shape_m = problem.shape_m
-        shape_n = layer.shape_n - layer.pad_shape_n
-        num_sms = device.num_sms
-        small_bk = self.a16_small_bk
-        alt_small_bk = 128 if small_bk == 64 else 64
-        large_bk = self.a16_large_ws_bk
-        alt_large_bk = 128 if large_bk == 64 else 64
-
-        if shape_m <= 64:
-            cover_bm = next(bm for bm in (8, 16, 32, 48, 64) if bm >= shape_m)
-            n_tiles_128 = math.ceil(shape_n / 128)
-            has_wide_n = n_tiles_128 >= int(0.75 * num_sms)
-
-            plain_specs: list[tuple] = []
-            if cover_bm <= 16:
-                if has_wide_n:
-                    plain_specs = [
-                        (cover_bm, 128, small_bk, 32, small_bk, 2, 7),
-                        (cover_bm, 128, alt_small_bk, 32, alt_small_bk, 2, 7),
-                        (cover_bm, 64, small_bk, 32, small_bk, 4, 7),
-                        (cover_bm, 64, alt_small_bk, 32, alt_small_bk, 2, 7),
-                    ]
-                else:
-                    plain_specs = [
-                        (cover_bm, 64, small_bk, 32, small_bk, 4, 7),
-                        (cover_bm, 128, alt_small_bk, 32, alt_small_bk, 2, 7),
-                        (cover_bm, 64, alt_small_bk, 32, alt_small_bk, 2, 7),
-                        (cover_bm, 128, small_bk, 32, small_bk, 2, 7),
-                    ]
-                if cover_bm == 16 and not has_wide_n:
-                    plain_specs.insert(0, (8, 64, small_bk, 32, small_bk, 4, 7))
-                    plain_specs.insert(1, (8, 128, alt_small_bk, 32, alt_small_bk, 2, 7))
-                    plain_specs.insert(2, (8, 64, alt_small_bk, 32, alt_small_bk, 2, 7))
-            else:
-                bms = list(dict.fromkeys(bm for bm in (cover_bm, 32, 16, 8) if bm <= cover_bm))
-                for bm in bms:
-                    plain_specs.append((bm, 128, small_bk, 32, small_bk, 2, 7))
-                    plain_specs.append((bm, 64, small_bk, 32, small_bk, 4 if bm <= 16 else 2, 7))
-                    if bm == 32:
-                        plain_specs.append((32, 64, 64, 16, 32, 64, 2, 7))
-                    if small_bk != 64:
-                        plain_specs.append((bm, 128, 64, 32, 64, 2, 7))
-                    elif bm <= 32:
-                        plain_specs.append((bm, 128, 128, 32, 128, 2, 7))
-
-            ws_specs: list[tuple] = []
-            if cover_bm >= 32:
-                ws_specs = [
-                    (cover_bm, 128, large_bk, 32, 2, 7, True),
-                    (16, 256, 128, 32, 1, 7, True),
-                    (32, 256, 64, 32, 1, 7, True),
-                ]
-            raw = [*self._plain_tiles(problem, plain_specs), *self._ws_tiles(problem, ws_specs)]
-            tiles = self._rank_batch_invariant_tiles(problem, raw) if shape_m > 16 else raw
-            yield from self._emit_tiles(problem, tiles)
-            return
-
-        tiles_64x128 = math.ceil(shape_m / 64) * math.ceil(shape_n / 128)
-        tiles_128x256 = math.ceil(shape_m / 128) * math.ceil(shape_n / 256)
-        if tiles_64x128 < num_sms:
-            plain_specs = [
-                (64, 128, 64, 32, 64, 2, 7),
-                (32, 128, 64, 32, 64, 2, 7),
-                (32, 64, 64, 32, 64, 2, 7),
-                (16, 64, 64, 32, 64, 2, 7),
-                (16, 128, 64, 32, 64, 2, 7),
-                (48, 128, 64, 32, 64, 2, 7),
-                (64, 64, 64, 32, 64, 2, 7),
-                (64, 128, 32, 32, 32, 2, 7),
-            ]
-            ws_specs = [
-                (64, 128, 128, 32, 2, 7, True),
-                (64, 128, 64, 32, 2, 7, True),
-                (32, 256, 64, 32, 1, 7, True),
-                (32, 128, 64, 32, 1, 7, True),
-                (64, 256, 128, 32, 1, 7, True),
-            ]
-            raw = [*self._plain_tiles(problem, plain_specs), *self._ws_tiles(problem, ws_specs)]
-            yield from self._emit_tiles(problem, self._rank_batch_invariant_tiles(problem, raw))
-            return
-
-        ws_specs = []
-        if self.prefer_256x128:
-            ws_specs.extend(
-                [
-                    (256, 128, large_bk, 128, 32, 1, 6, True),
-                    (128, 128, large_bk, 32, 1, 7, True),
-                    (128, 128, large_bk, 32, 2, 6, True),
-                    (128, 256, large_bk, 32, 1, 6, True),
-                    (64, 256, large_bk, 32, 1, 7, True),
-                    (96, 256, large_bk, 32, 1, 7, True),
-                    (256, 128, alt_large_bk, 128, 32, 1, 6, True),
-                    (128, 256, alt_large_bk, 32, 1, 6, True),
-                    (64, 128, large_bk, 32, 2, 7, True),
-                    (64, 128, alt_large_bk, 32, 2, 7, True),
-                ]
-            )
-        else:
-            ws_specs.extend(
-                [
-                    (128, 256, 64, 32, 1, 7, True),
-                    (96, 256, 128, 32, 1, 6, True),
-                    (96, 256, 64, 32, 1, 7, True),
-                    (128, 256, 128, 32, 1, 6, True),
-                    (64, 256, 128, 32, 1, 7, True),
-                    (64, 256, 64, 32, 1, 7, True),
-                    (64, 128, 64, 32, 2, 7, True),
-                    (64, 128, 128, 32, 2, 6, True),
-                    (32, 256, 64, 32, 1, 7, True),
-                ]
-            )
-        ws = self._ws_tiles(problem, ws_specs)
-        if self.use_multicast and tiles_128x256 >= num_sms and shape_n >= 4096:
-            ws.insert(
-                3,
-                self._make_ws_tile(
-                    problem, 128, 256, large_bk, ctas=1, stages=7, use_tma_c=True, multi_cast_b=2
-                ),
-            )
-        if shape_n % 128 != 0:
-            ws.extend(self._ws_tiles(problem, [(64, 64, 64, 32, 2, 7, True), (128, 64, 64, 32, 1, 7, True)]))
-        plain_specs = [(64, 128, 64, 32, 64, 2, 7), (64, 128, 32, 32, 32, 2, 7)]
-        if not self.prefer_256x128:
-            plain_specs.insert(1, (32, 128, 64, 32, 64, 2, 7))
-        if shape_n % 128 != 0:
-            plain_specs.append((64, 64, 64, 32, 64, 2, 7))
-        plain = self._plain_tiles(problem, plain_specs)
-        raw = [*ws[:4], *plain[:2], *ws[4:], *plain[2:]]
-        yield from self._emit_tiles(problem, self._rank_batch_invariant_tiles(problem, raw))
-
-    def _propose_int8(self, problem: TuningProblem) -> Iterator[dict]:
-        layer, device = problem.layer_config, problem.device
-        assert device.num_sms is not None
-        shape_m = problem.shape_m
-        shape_n = layer.shape_n - layer.pad_shape_n
-        num_sms = device.num_sms
-        min_bm = self._min_block_m(problem)
-
-        if shape_m <= 64:
-            cover_bm = next(bm for bm in (min_bm, 16, 32, 48, 64) if bm >= shape_m)
-            ws_bm = max(16, cover_bm)
-            plain_specs: list[tuple] = [
-                (min_bm, 64, 64, 16, 64, 4, 7),
-                (16, 64, 64, 16, 64, 4, 7),
-                (16, 128, 64, 32, 64, 2, 7),
-                (min_bm, 64, 64, 32, 64, 4, 7),
-            ]
-            if cover_bm >= 32:
-                plain_specs.extend(
-                    [
-                        (32, 64, 64, 16, 32, 64, 2, 7),
-                        (32, 64, 64, 16, 64, 4, 6),
-                        (32, 128, 64, 32, 64, 2, 7),
-                    ]
-                )
-            if cover_bm >= 48:
-                plain_specs.append((cover_bm, 64, 64, 32, 64, 2, 7))
-            ws_specs: list[tuple] = [
-                (16, 64, 64, 16, 1, 7, True),
-                (ws_bm, 128, 64, 32, 2, 7, True),
-                (16, 128, 64, 32, 2, 7, True),
-                (16, 256, 64, 32, 1, 7, True),
-            ]
-            if cover_bm >= 32:
-                ws_specs.append((32, 256, 64, 32, 1, 7, True))
-            plain = self._plain_tiles(problem, plain_specs)
-            ws = self._ws_tiles(problem, ws_specs)
-            has_wide_n = math.ceil(shape_n / 128) >= int(0.75 * num_sms)
-            if self.int8_large_wn == 64 and has_wide_n:
-                raw = [ws[1], plain[0], *ws[2:], ws[0], *plain[1:]]
-            else:
-                raw = [plain[0], ws[0], *plain[1:], *ws[1:]]
-            tiles = self._rank_batch_invariant_tiles(problem, raw) if shape_m > 16 else raw
-            yield from self._emit_tiles(problem, tiles)
-            return
-
-        tiles_64x128 = math.ceil(shape_m / 64) * math.ceil(shape_n / 128)
-        if self.int8_large_wn == 64:
-            if tiles_64x128 < num_sms:
-                plain = self._plain_tiles(
-                    problem,
-                    [
-                        (32, 128, 64, 32, 64, 2, 7),
-                        (32, 64, 64, 32, 64, 2, 7),
-                        (16, 64, 64, 16, 64, 4, 7),
-                        (64, 64, 64, 32, 64, 2, 7),
-                        (16, 128, 64, 32, 64, 2, 7),
-                    ],
-                )
-                ws = self._ws_tiles(
-                    problem,
-                    [
-                        (64, 128, 64, 32, 1, 7, True),
-                        (64, 128, 64, 32, 2, 6, True),
-                        (64, 256, 128, 32, 1, 5, True),
-                        (128, 128, 64, 32, 1, 7, True),
-                        (64, 256, 64, 32, 1, 7, True),
-                    ],
-                )
-                raw = [*ws[:2], *plain[:3], *ws[2:], *plain[3:]]
-            else:
-                ws = self._ws_tiles(
-                    problem,
-                    [
-                        (128, 256, 64, 64, 64, 1, 6, True),
-                        (128, 256, 64, 32, 1, 6, True),
-                        (256, 128, 64, 128, 32, 1, 5, True),
-                        (64, 256, 128, 32, 1, 5, True),
-                        (128, 128, 64, 32, 1, 7, True),
-                        (64, 128, 64, 32, 1, 7, True),
-                        (64, 256, 64, 32, 1, 7, True),
-                        (128, 128, 64, 16, 1, 7, True),
-                    ],
-                )
-                plain = self._plain_tiles(
-                    problem,
-                    [
-                        (128, 256, 64, 64, 64, 64, 1, 7),
-                        (64, 256, 32, 64, 32, 2, 7),
-                        (32, 128, 64, 32, 64, 2, 7),
-                    ],
-                )
-                raw = [*ws[:4], *plain[:2], *ws[4:], *plain[2:]]
-            yield from self._emit_tiles(problem, self._rank_batch_invariant_tiles(problem, raw))
-            return
-
-        # B300 / H20 INT8: high-residency small/medium plain tiles + wn=16 / wide WS at large M
-        if shape_m <= 512:
-            plain = self._plain_tiles(
-                problem,
-                [
-                    (16, 64, 64, 16, 64, 4, 7),
-                    (16, 128, 64, 32, 64, 2, 7),
-                    (32, 128, 64, 32, 64, 2, 7),
-                    (32, 64, 64, 16, 64, 4, 6),
-                    (64, 128, 32, 32, 32, 2, 7),
-                    (64, 256, 32, 64, 32, 2, 7),
-                ],
-            )
-            ws = self._ws_tiles(
-                problem,
-                [
-                    (64, 128, 64, 16, 1, 7, True),
-                    (128, 128, 64, 16, 1, 7, True),
-                    (128, 128, 64, 32, 2, 6, True),
-                    (32, 256, 64, 32, 1, 7, True),
-                    (64, 256, 64, 32, 1, 7, True),
-                ],
-            )
-            raw = [*plain[:3], *ws[:3], *plain[3:], *ws[3:]]
-        else:
-            ws_specs = [
-                (64, 128, 64, 16, 1, 7, True),
-                (128, 128, 64, 16, 1, 7, True),
-                (128, 256, 64, 64, 64, 1, 6, True),
-                (96, 256, 64, 32, 1, 6, True),
-                (64, 256, 128, 32, 1, 5, True),
-                (64, 256, 64, 32, 1, 7, True),
-                (64, 128, 128, 16, 1, 6, True),
-                (128, 256, 128, 32, 1, 4, True),
-                (256, 128, 64, 128, 32, 1, 5, True),
-            ]
-            if self.int8_large_wn == 32:
-                ws_specs = [ws_specs[0], ws_specs[3], ws_specs[2], ws_specs[1], *ws_specs[4:]]
-            ws = self._ws_tiles(problem, ws_specs)
-            plain = self._plain_tiles(problem, [(64, 128, 32, 32, 32, 2, 7), (16, 128, 64, 32, 64, 2, 7)])
-            raw = [*ws[:3], plain[0], *ws[3:], plain[1]]
-        yield from self._emit_tiles(problem, self._rank_batch_invariant_tiles(problem, raw))
+        yield from self._propose_scheme_c(problem, batch_invariant=True)
