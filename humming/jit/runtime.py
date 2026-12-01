@@ -18,6 +18,7 @@ from humming.utils.cubin import get_cubin_kernel_names
 class KernelRuntime:
     disable_fast_math: ClassVar[bool] = False
     _instances: ClassVar[dict[tuple[Any, ...], "KernelRuntime"]] = {}
+    _instances_lock: ClassVar[threading.Lock] = threading.Lock()
 
     def __new__(cls, *args, **kwargs):
         def get_value(value):
@@ -31,13 +32,16 @@ class KernelRuntime:
         kwargs_items = tuple((key, get_value(kwargs[key])) for key in sorted(kwargs.keys()))
         signature = (cls.__name__, current_device.index, args_items + kwargs_items)
 
-        if signature not in cls._instances or not cls._instances[signature].inited:
+        with cls._instances_lock:
+            existing = cls._instances.get(signature)
+            if existing is not None and existing.inited:
+                return existing
             instance = super().__new__(cls)
-            cls._instances[signature] = instance
             instance.inited = False
             instance._context_kernels = {}
             instance._kernel_load_lock = threading.Lock()
-        return cls._instances[signature]
+            cls._instances[signature] = instance
+            return instance
 
     def __post_init__(self):
         if self.inited:

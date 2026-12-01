@@ -1,8 +1,10 @@
+import atexit
 import ctypes
 import functools
 import glob
 import json
 import os
+import shutil
 import subprocess
 import threading
 import time
@@ -13,6 +15,7 @@ from filelock import FileLock
 
 import humming.utils.jit as jit_utils
 from humming.device import current_device
+from humming.utils.cpu import get_parallel_build_workers
 from humming.utils.cuda import filter_cuda_paths
 from humming.utils.nvrtc import get_nvrtc_library_path, may_build_nvrtc_compile_binary
 
@@ -155,6 +158,175 @@ class Compiler:
         raise NotImplementedError
 
 
+_PCH_STOP_MARKER = "struct _HummingPchStop {};"
+
+
+def _is_env_enabled(name: str) -> bool:
+    return os.environ.get(name, "0").lower() in ("1", "true", "yes", "on")
+
+
+class _NvrtcWorker:
+    """Persistent nvrtc_compile --worker process reusing libnvrtc and its PCH heap."""
+
+    def __init__(self, binary_path: str, nvrtc_lib_path: str, worker_id: int) -> None:
+        self.binary_path = binary_path
+        self.nvrtc_lib_path = nvrtc_lib_path
+        self.pch_dir = Path(jit_utils.get_humming_tmp_dir()) / "nvrtc_pch" / f"p{os.getpid()}_w{worker_id}"
+        self.last_pch_key: str | None = None
+        self.proc = subprocess.Popen(
+            [binary_path, "--worker", "--nvrtc-path", nvrtc_lib_path],
+            stdin=subprocess.PIPE,
+            stdout=subprocess.PIPE,
+            stderr=subprocess.DEVNULL,
+        )
+
+    def is_alive(self) -> bool:
+        return self.proc.poll() is None
+
+    def get_pch_path(self, pch_key: str) -> str:
+        return (self.pch_dir / f"{pch_key}.pch").as_posix()
+
+    def compile(self, job_args: list[str], pch_key: str | None) -> tuple[int, str, str]:
+        if self.proc.stdin is None or self.proc.stdout is None:
+            raise OSError("nvrtc_compile worker pipes are unavailable")
+
+        args = list(job_args)
+        if pch_key is not None:
+            args = ["--pch-file", self.get_pch_path(pch_key), *args]
+
+        chunks = [f"{len(args)}\n".encode("ascii")]
+        for arg in args:
+            encoded = arg.encode("utf-8")
+            chunks.append(f"{len(encoded)}\n".encode("ascii"))
+            chunks.append(encoded)
+        self.proc.stdin.write(b"".join(chunks))
+        self.proc.stdin.flush()
+
+        header_bytes = self.proc.stdout.readline()
+        if not header_bytes:
+            raise EOFError("nvrtc_compile worker exited unexpectedly")
+        parts = header_bytes.decode("utf-8", errors="replace").strip().split()
+        if len(parts) != 2:
+            raise OSError(f"malformed nvrtc_compile worker response: {header_bytes!r}")
+
+        returncode = int(parts[0])
+        log_len = int(parts[1])
+        log_bytes = self._read_exact(log_len) if log_len > 0 else b""
+        if pch_key is not None and returncode == 0:
+            self.last_pch_key = pch_key
+        return returncode, "", log_bytes.decode("utf-8", errors="replace")
+
+    def _read_exact(self, num_bytes: int) -> bytes:
+        assert self.proc.stdout is not None
+        chunks: list[bytes] = []
+        remaining = num_bytes
+        while remaining > 0:
+            chunk = self.proc.stdout.read(remaining)
+            if not chunk:
+                raise EOFError("nvrtc_compile worker closed stdout mid-response")
+            chunks.append(chunk)
+            remaining -= len(chunk)
+        return b"".join(chunks)
+
+    def close(self) -> None:
+        try:
+            if self.proc.poll() is None and self.proc.stdin is not None:
+                try:
+                    self.proc.stdin.write(b"0\n")
+                    self.proc.stdin.flush()
+                except OSError:
+                    pass
+                try:
+                    self.proc.wait(timeout=2.0)
+                except subprocess.TimeoutExpired:
+                    self.proc.kill()
+                    self.proc.wait(timeout=2.0)
+        finally:
+            for stream in (self.proc.stdin, self.proc.stdout, self.proc.stderr):
+                if stream is not None:
+                    try:
+                        stream.close()
+                    except OSError:
+                        pass
+            shutil.rmtree(self.pch_dir, ignore_errors=True)
+
+
+class _NvrtcWorkerPool:
+    def __init__(self) -> None:
+        self._lock = threading.Lock()
+        self._idle: dict[tuple[int, str, str], list[_NvrtcWorker]] = {}
+        self._next_worker_id = 0
+
+    def _acquire(self, binary_path: str, nvrtc_lib_path: str, pch_key: str | None) -> _NvrtcWorker:
+        pool_key = (os.getpid(), binary_path, nvrtc_lib_path)
+        with self._lock:
+            workers = self._idle.get(pool_key)
+            if workers:
+                # Prefer an idle worker whose active PCH already matches this compile job.
+                if pch_key is not None:
+                    for idx in range(len(workers) - 1, -1, -1):
+                        if workers[idx].last_pch_key == pch_key:
+                            worker = workers.pop(idx)
+                            if worker.is_alive():
+                                return worker
+                            worker.close()
+                while workers:
+                    worker = workers.pop()
+                    if worker.is_alive():
+                        return worker
+                    worker.close()
+            self._next_worker_id += 1
+            worker_id = self._next_worker_id
+        return _NvrtcWorker(binary_path, nvrtc_lib_path, worker_id)
+
+    def _release(self, worker: _NvrtcWorker) -> None:
+        if not worker.is_alive():
+            worker.close()
+            return
+        pool_key = (os.getpid(), worker.binary_path, worker.nvrtc_lib_path)
+        max_idle = max(1, get_parallel_build_workers())
+        evicted: _NvrtcWorker | None = None
+        with self._lock:
+            workers = self._idle.setdefault(pool_key, [])
+            if len(workers) < max_idle:
+                workers.append(worker)
+            else:
+                evicted = worker
+        if evicted is not None:
+            evicted.close()
+
+    def compile(
+        self,
+        binary_path: str,
+        nvrtc_lib_path: str,
+        job_args: list[str],
+        pch_key: str | None,
+    ) -> tuple[int, str, str]:
+        for attempt in range(2):
+            worker = self._acquire(binary_path, nvrtc_lib_path, pch_key)
+            try:
+                result = worker.compile(job_args, pch_key)
+            except (BrokenPipeError, EOFError, OSError):
+                worker.close()
+                if attempt == 1:
+                    raise
+                continue
+            self._release(worker)
+            return result
+        raise RuntimeError("unreachable")
+
+    def shutdown(self) -> None:
+        with self._lock:
+            all_workers = [worker for workers in self._idle.values() for worker in workers]
+            self._idle.clear()
+        for worker in all_workers:
+            worker.close()
+
+
+_NVRTC_WORKER_POOL = _NvrtcWorkerPool()
+atexit.register(_NVRTC_WORKER_POOL.shutdown)
+
+
 class NVRTCCompiler(Compiler):
     _STD_HEADER_SHIMS: dict[str, str] = {
         "climits": "#include <cuda/std/climits>",
@@ -262,8 +434,28 @@ class NVRTCCompiler(Compiler):
         return list(cls.include_dirs()) + list(env["include_paths"])
 
     @classmethod
+    def shutdown_workers(cls) -> None:
+        _NVRTC_WORKER_POOL.shutdown()
+
+    @classmethod
+    def _compute_pch_key(cls, source_path: str, sm_version: str, flags: list[str]) -> str | None:
+        if _is_env_enabled("HUMMING_DISABLE_NVRTC_PCH") or cls._get_version() < (12, 8):
+            return None
+        with open(source_path, "r") as f:
+            head = f.read(2048)
+        marker_idx = head.find(_PCH_STOP_MARKER)
+        if marker_idx < 0:
+            return None
+        pch_prefix = head[:marker_idx]
+        key_payload = (
+            f"{cls.signature()}$${sm_version}$${flags}$${Compiler.cuh_last_update_time()}$${pch_prefix}"
+        )
+        return jit_utils.hash_to_hex(key_payload)
+
+    @classmethod
     def _compile(cls, source_path, cache_dirname, sm_version, kernel_expr, flags):
         binary_path = may_build_nvrtc_compile_binary()
+        nvrtc_lib_path = get_nvrtc_library_path()
 
         shims_dir = Path(cache_dirname) / "shims"
         shims_dir.mkdir(exist_ok=True)
@@ -275,10 +467,7 @@ class NVRTCCompiler(Compiler):
             header_args += ["--header", f"{header}={shim_file.as_posix()}"]
 
         target_path = (Path(cache_dirname) / "kernel_tmp.cubin").as_posix()
-        cmd = [
-            binary_path,
-            "--nvrtc-path",
-            get_nvrtc_library_path(),
+        job_args = [
             "--input",
             source_path,
             "--output",
@@ -287,11 +476,19 @@ class NVRTCCompiler(Compiler):
         ]
         if kernel_expr:
             name_expr = " ".join(kernel_expr.split())
-            cmd += ["--name-expression", name_expr]
-        cmd += ["--", *flags]
+            job_args += ["--name-expression", name_expr]
+        job_args += ["--", *flags]
 
+        cmd = [binary_path, "--nvrtc-path", nvrtc_lib_path, *job_args]
         with open(Path(cache_dirname) / "cmdline.json", "w") as f:
             json.dump(cmd, f, ensure_ascii=False)
+
+        if not _is_env_enabled("HUMMING_DISABLE_NVRTC_WORKER"):
+            pch_key = cls._compute_pch_key(source_path, sm_version, flags)
+            try:
+                return _NVRTC_WORKER_POOL.compile(binary_path, nvrtc_lib_path, job_args, pch_key)
+            except (BrokenPipeError, EOFError, OSError):
+                pass
 
         result = subprocess.run(cmd, stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True)
         return result.returncode, result.stdout, result.stderr

@@ -480,9 +480,7 @@ def test_background_nvrtc_build_skips_usable_precompiled_artifact(monkeypatch):
     from humming.utils import nvrtc
 
     monkeypatch.setenv("HUMMING_DISABLE_PARALLEL_BUILD", "0")
-    monkeypatch.setattr(
-        nvrtc, "_get_precompiled_nvrtc_compile_binary_path", lambda: Path("nvrtc_compile")
-    )
+    monkeypatch.setattr(nvrtc, "_get_precompiled_nvrtc_compile_binary_path", lambda: Path("nvrtc_compile"))
 
     def fail_if_spawned(*args, **kwargs):
         raise AssertionError("a usable precompiled NVRTC helper should skip the child process")
@@ -530,9 +528,7 @@ def test_nvrtc_compile_unicode_paths(tmp_path, unicode_library_path, emit_ptx):
         encoding="utf-8",
     )
     header.write_text("#define VALUE 1.0f\n", encoding="utf-8")
-    environment = {
-        name: value for name, value in os.environ.items() if not name.upper().startswith("CUDA")
-    }
+    environment = {name: value for name, value in os.environ.items() if not name.upper().startswith("CUDA")}
     environment["PATH"] = str(Path(os.environ["SystemRoot"]) / "System32")
     result = subprocess.run(
         [
@@ -704,3 +700,93 @@ def test_compile_many_obeys_worker_limit(monkeypatch, limit):
     assert runtime.KernelRuntime.compile_many(specs, device=0) == list(range(5))
     assert worker_counts == ([] if limit == 1 else [min(limit, len(specs))])
     assert runtime.KernelRuntime.compile_many([], device=0) == []
+
+
+def test_nvrtc_pch_key_tracks_marker_version_and_flags(tmp_path, monkeypatch):
+    from humming.jit import compiler as compiler_module
+
+    src_with_marker = tmp_path / "with_marker.cu"
+    src_with_marker.write_text("#include <common.cuh>\nstruct _HummingPchStop {};\nint x;\n")
+    src_plain = tmp_path / "plain.cu"
+    src_plain.write_text("#include <common.cuh>\nint x;\n")
+
+    monkeypatch.delenv("HUMMING_DISABLE_NVRTC_PCH", raising=False)
+    monkeypatch.setattr(compiler_module.NVRTCCompiler, "_get_version", classmethod(lambda cls: (12, 8)))
+    monkeypatch.setattr(compiler_module.NVRTCCompiler, "signature", classmethod(lambda cls: "nvrtc+12.8"))
+    monkeypatch.setattr(compiler_module.Compiler, "cuh_last_update_time", staticmethod(lambda: "{}"))
+
+    key_a = compiler_module.NVRTCCompiler._compute_pch_key(str(src_with_marker), "120a", ["-O3"])
+    key_b = compiler_module.NVRTCCompiler._compute_pch_key(str(src_with_marker), "120a", ["-O3"])
+    key_diff_flag = compiler_module.NVRTCCompiler._compute_pch_key(
+        str(src_with_marker), "120a", ["-O3", "--use_fast_math"]
+    )
+    assert key_a is not None and key_a == key_b
+    assert key_diff_flag != key_a
+    assert compiler_module.NVRTCCompiler._compute_pch_key(str(src_plain), "120a", ["-O3"]) is None
+
+    monkeypatch.setenv("HUMMING_DISABLE_NVRTC_PCH", "1")
+    assert compiler_module.NVRTCCompiler._compute_pch_key(str(src_with_marker), "120a", ["-O3"]) is None
+
+    monkeypatch.delenv("HUMMING_DISABLE_NVRTC_PCH")
+    monkeypatch.setattr(compiler_module.NVRTCCompiler, "_get_version", classmethod(lambda cls: (12, 7)))
+    assert compiler_module.NVRTCCompiler._compute_pch_key(str(src_with_marker), "120a", ["-O3"]) is None
+
+
+def test_nvrtc_worker_pool_reuses_pch_and_cleans_up(tmp_path):
+    from humming.jit import compiler as compiler_module
+    from humming.utils import nvrtc
+
+    try:
+        nvrtc_version = compiler_module.NVRTCCompiler._get_version()
+        binary_path = nvrtc.may_build_nvrtc_compile_binary()
+        nvrtc_lib_path = nvrtc.get_nvrtc_library_path()
+    except Exception as error:
+        pytest.skip(f"NVRTC toolchain unavailable: {error}")
+
+    if nvrtc_version < (12, 8):
+        pytest.skip(f"NVRTC PCH requires CUDA 12.8+, found {nvrtc_version}")
+
+    (tmp_path / "shared.cuh").write_text(
+        "#pragma once\ntemplate <int N> struct Helper { static constexpr int value = N; };\n"
+    )
+    src1 = tmp_path / "k1.cu"
+    src2 = tmp_path / "k2.cu"
+    src1.write_text(
+        '#include "shared.cuh"\n'
+        "struct _HummingPchStop {};\n"
+        "__global__ void k1(int *o) { *o = Helper<1>::value; }\n"
+    )
+    src2.write_text(
+        '#include "shared.cuh"\n'
+        "struct _HummingPchStop {};\n"
+        "__global__ void k2(int *o) { *o = Helper<2>::value; }\n"
+    )
+    out1 = tmp_path / "k1.ptx"
+    out2 = tmp_path / "k2.ptx"
+
+    pool = compiler_module._NvrtcWorkerPool()
+    pch_dirs = []
+    try:
+        base_flags = ["--gpu-architecture=compute_80", "-std=c++17", f"-I{tmp_path}", "--pch-messages=true"]
+        rc1, _, log1 = pool.compile(
+            binary_path,
+            nvrtc_lib_path,
+            ["--input", str(src1), "--output", str(out1), "--ptx", "--", *base_flags],
+            pch_key="test_shared",
+        )
+        rc2, _, log2 = pool.compile(
+            binary_path,
+            nvrtc_lib_path,
+            ["--input", str(src2), "--output", str(out2), "--ptx", "--", *base_flags],
+            pch_key="test_shared",
+        )
+        assert rc1 == 0 and out1.exists()
+        assert rc2 == 0 and out2.exists()
+        assert "creating precompiled header file" in log1
+        assert "using precompiled header file" in log2
+        for workers in pool._idle.values():
+            pch_dirs.extend(worker.pch_dir for worker in workers)
+    finally:
+        pool.shutdown()
+
+    assert pch_dirs and all(not pch_dir.exists() for pch_dir in pch_dirs)

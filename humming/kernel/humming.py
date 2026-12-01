@@ -2,6 +2,7 @@ import dataclasses
 import functools
 import json
 import math
+import threading
 from typing import ClassVar
 
 import jinja2
@@ -33,7 +34,8 @@ from humming.jit.runtime import KernelRuntime
 from humming.tune import get_heuristics_config
 from humming.utils.smem import estimate_smem_size_config
 
-CODE_TEMPLATE = jinja2.Template("""
+CODE_TEMPLATE = jinja2.Template("""#include <humming/kernel/common.cuh>
+struct _HummingPchStop {};
 
 {{layer_config_macro}}
 
@@ -42,11 +44,11 @@ CODE_TEMPLATE = jinja2.Template("""
 {{tuning_config_macro}}
 
 #define HUMMING_USE_UMMA_PIPELINE {{use_umma_pipeline | int}}
-#define HUMMING_USE_NATIVE_LDMATRIX_DEQUANT {{use_native_ldmatrix_dequant | int}}
 #define HUMMING_BLOCK_SHAPE_M {{block_shape[0]}}
 #define HUMMING_BLOCK_SHAPE_N {{block_shape[1]}}
 #define HUMMING_BLOCK_SHAPE_K {{block_shape[2]}}
 
+#include <humming/utils/storage.cuh>
 {% if use_umma_pipeline %}
 #include <humming/kernel/humming_umma.cuh>
 {% elif use_warp_spec %}
@@ -74,6 +76,7 @@ public:
 class TuningConfig {
 public:
 {{tuning_config}}
+static constexpr bool kUseNativeLdmatrixDequant = {{use_native_ldmatrix_dequant | int}};
 };
 
 using SharedStorageType = SharedStorage<
@@ -130,6 +133,7 @@ class HummingKernel(KernelRuntime, LayerConfig, ComputeConfig, TuningConfig):
     disable_fast_math: ClassVar[bool] = True
     _str2kernel_cache: ClassVar[dict[tuple, torch.Tensor]] = {}
     _id2kernel: ClassVar[dict[int, "HummingKernel"]] = {}
+    _cache_lock: ClassVar[threading.Lock] = threading.Lock()
 
     def __post_init__(self):
         LayerConfig.__post_init__(self)
@@ -206,7 +210,8 @@ class HummingKernel(KernelRuntime, LayerConfig, ComputeConfig, TuningConfig):
 
         kernel_filename = self.kernel_filename
         self.kernel_id, self.kernel_name = ops.register_kernel(kernel_filename)
-        self._id2kernel[self.kernel_id] = self
+        with self._cache_lock:
+            self._id2kernel[self.kernel_id] = self
 
     @property
     def estimated_smem_size(self) -> int:
@@ -770,8 +775,10 @@ class HummingKernel(KernelRuntime, LayerConfig, ComputeConfig, TuningConfig):
         compute_config_str = cls._prepare_config_str(compute_config)
         tuning_config_str = cls._prepare_config_str(tuning_config)
         cache_key = (layer_config_str, compute_config_str, tuning_config_str, device_index)
-        if cache_key in cls._str2kernel_cache:
-            return cls._str2kernel_cache[cache_key]
+        with cls._cache_lock:
+            cached = cls._str2kernel_cache.get(cache_key)
+        if cached is not None:
+            return cached
 
         config_objs = cls._resolve_configs(layer_config, compute_config, tuning_config, device_index)
         layer_config_obj, compute_config_obj, tuning_config_obj = config_objs
@@ -786,7 +793,8 @@ class HummingKernel(KernelRuntime, LayerConfig, ComputeConfig, TuningConfig):
                 dtype=torch.int64,
                 device="cpu",
             )
-            cls._str2kernel_cache[cache_key] = res
+            with cls._cache_lock:
+                cls._str2kernel_cache[cache_key] = res
             return res
 
         unique_specs: list[tuple[type[HummingKernel], dict]] = []
@@ -813,5 +821,6 @@ class HummingKernel(KernelRuntime, LayerConfig, ComputeConfig, TuningConfig):
             res += [config[0], config[1], kernels[spec_index].kernel_id, num_sms]
 
         res = torch.tensor(res, dtype=torch.int64, device="cpu")
-        cls._str2kernel_cache[cache_key] = res
+        with cls._cache_lock:
+            cls._str2kernel_cache[cache_key] = res
         return res
