@@ -309,7 +309,7 @@ class Sm10xMmaStrategy(TmaMmaStrategy):
 
 
 class BatchInvariantSm10xMmaStrategy(BatchInvariantTmaMmaStrategy):
-    """Batch-invariant Dense MMA strategy for Blackwell SM100/103/107/110."""
+    """Batch-invariant Dense MMA fallback strategy for Blackwell SM100/103/107/110."""
 
     name = "sm10x_batch_invariant_mma"
     architectures = (100, 103, 107, 110)
@@ -320,3 +320,10 @@ class BatchInvariantSm10xMmaStrategy(BatchInvariantTmaMmaStrategy):
     a16_large_ws_bk = 128
     prefer_256x128 = True
     int8_large_wn = 16
+
+    def is_applicable(self, problem: TuningProblem) -> bool:
+        from humming.tune.strategies.umma.sm10x import Sm10xUmmaStrategy
+
+        if Sm10xUmmaStrategy._has_supported_dtypes_and_scales(problem):
+            return False
+        return super().is_applicable(problem)

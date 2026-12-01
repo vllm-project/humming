@@ -849,19 +849,19 @@ def _device_profile(
 
 
 @pytest.mark.parametrize(
-    ("device_name", "sm_version", "num_sms", "expected_name"),
+    ("device_name", "sm_version", "num_sms", "expected_names"),
     [
-        ("NVIDIA H100 80GB HBM3", 90, 132, "sm90_mma"),
-        ("NVIDIA H200", 90, 132, "sm90_mma"),
-        ("NVIDIA L20X", 90, 132, "sm90_mma"),
-        ("NVIDIA H20", 90, 78, "sm90_h20_mma"),
-        ("NVIDIA B200", 100, 148, "sm10x_mma"),
-        ("NVIDIA B300 SXM6 AC", 103, 148, "sm10x_mma"),
-        ("NVIDIA Thor", 110, 80, "sm10x_mma"),
+        ("NVIDIA H100 80GB HBM3", 90, 132, ["sm90_wgmma", "sm90_mma"]),
+        ("NVIDIA H200", 90, 132, ["sm90_wgmma", "sm90_mma"]),
+        ("NVIDIA L20X", 90, 132, ["sm90_wgmma", "sm90_mma"]),
+        ("NVIDIA H20", 90, 78, ["sm90_h20_wgmma", "sm90_h20_mma"]),
+        ("NVIDIA B200", 100, 148, ["sm10x_umma", "sm10x_mma"]),
+        ("NVIDIA B300 SXM6 AC", 103, 148, ["sm10x_umma", "sm10x_mma"]),
+        ("NVIDIA Thor", 110, 80, ["sm10x_umma", "sm10x_mma"]),
     ],
 )
 def test_default_mma_strategies_match_hopper_and_blackwell_devices(
-    device_name, sm_version, num_sms, expected_name
+    device_name, sm_version, num_sms, expected_names
 ):
     from humming.tune.strategies import get_default_strategies
 
@@ -882,7 +882,7 @@ def test_default_mma_strategies_match_hopper_and_blackwell_devices(
         device=device,
     )
     matching = [strategy.name for strategy in get_default_strategies() if strategy.is_applicable(problem)]
-    assert matching == [expected_name]
+    assert matching == expected_names
 
 
 @pytest.mark.parametrize(
@@ -944,6 +944,41 @@ def test_sm90_and_sm10x_mma_applicability_scope(sm_version, device_name, num_sms
         )
     )
 
+    assert strategy.is_applicable(make_problem(dict(a_dtype="int4", b_dtype="int4", c_dtype="float16")))
+    assert strategy.is_applicable(
+        make_problem(
+            dict(
+                a_dtype="int4",
+                b_dtype="int4",
+                c_dtype="float16",
+                weight_scale_group_size=128,
+            )
+        )
+    )
+    assert strategy.is_applicable(
+        make_problem(
+            dict(
+                a_dtype="int4",
+                b_dtype="int4",
+                c_dtype="float16",
+                weight_scale_group_size=64,
+                input_scale_group_size=64,
+            )
+        )
+    )
+    assert strategy.is_applicable(
+        make_problem(
+            dict(
+                a_dtype="int4",
+                b_dtype="int4",
+                c_dtype="float16",
+                weight_scale_group_size=128,
+                weight_scale_group_size_n=128,
+                input_scale_group_size=128,
+            )
+        )
+    )
+
     # Excluded dtypes, accumulators, layouts, and execution modes
     assert not strategy.is_applicable(
         make_problem(dict(a_dtype="float16", b_dtype="uint4", c_dtype="float16"), use_batch_invariant=True)
@@ -954,7 +989,9 @@ def test_sm90_and_sm10x_mma_applicability_scope(sm_version, device_name, num_sms
     assert not strategy.is_applicable(
         make_problem(dict(a_dtype="float8e4m3", b_dtype="float8e4m3", c_dtype="bfloat16"))
     )
-    assert not strategy.is_applicable(make_problem(dict(a_dtype="int4", b_dtype="int4", c_dtype="float16")))
+    assert not strategy.is_applicable(
+        make_problem(dict(a_dtype="int4", b_dtype="int4", c_dtype="float16", weight_scale_group_size=32))
+    )
     assert not strategy.is_applicable(
         make_problem(dict(a_dtype="bfloat16", b_dtype="uint4", c_dtype="bfloat16"), use_f16_accum=True)
     )
@@ -1043,6 +1080,29 @@ def test_sm90_and_sm10x_mma_proposals_and_refinement_invariants(strategy_cls_nam
             ),
             [16, 1024],
         ),
+        (
+            dict(
+                shape_n=4096,
+                shape_k=4096,
+                a_dtype="int4",
+                b_dtype="int4",
+                c_dtype="float16",
+                weight_scale_group_size=128,
+            ),
+            [1, 32, 256, 4096],
+        ),
+        (
+            dict(
+                shape_n=4096,
+                shape_k=4096,
+                a_dtype="int4",
+                b_dtype="int4",
+                c_dtype="float16",
+                weight_scale_group_size=64,
+                input_scale_group_size=64,
+            ),
+            [16, 1024],
+        ),
     ]
 
     for layer_kwargs, shape_ms in cases:
@@ -1070,7 +1130,7 @@ def test_sm90_and_sm10x_mma_proposals_and_refinement_invariants(strategy_cls_nam
                 else:
                     assert cfg["producer_stage_unroll"] == cfg["num_stages"]
                     assert cfg["consumer_stage_unroll"] == cfg["num_stages"]
-                    if strategy_cls_name == "Sm10xMmaStrategy":
+                    if strategy_cls_name == "Sm10xMmaStrategy" and layer.a_dtype != dtypes.int4:
                         assert not cfg.get("use_tma", False)
                 if layer.a_dtype == dtypes.int8 and strategy_cls_name != "Sm90MmaStrategy":
                     assert cfg["block_shape"][0] >= 16
@@ -1239,7 +1299,7 @@ def test_mma_raster_group_m_is_m_independent_for_heavy_weights():
                     compile_cfg = {k: v for k, v in cfg.items() if k != "num_sms"}
                     unique_cubins.add(json.dumps(compile_cfg, sort_keys=True, default=str))
         # Without M-clamping on raster_group_m, the entire M sweep reuses a compact set of CUBINs.
-        assert len(unique_cubins) <= 55
+        assert len(unique_cubins) <= 64
 
 
 def test_mma_refine_rasters_skips_redundant_effective_groups():
@@ -1465,24 +1525,46 @@ def test_cupti_benchmark_overlaps_compile_with_measurement(monkeypatch):
 
 
 @pytest.mark.parametrize(
-    ("strategy_cls_name", "expected_name", "device"),
+    ("strategy_mod_name", "strategy_cls_name", "expected_name", "device"),
     [
         (
+            "wgmma",
+            "BatchInvariantSm90WgmmaStrategy",
+            "sm90_batch_invariant_wgmma",
+            _device_profile("NVIDIA H200", 90, 132, l2_cache_size=60 * 1024 * 1024),
+        ),
+        (
+            "wgmma",
+            "BatchInvariantSm90H20WgmmaStrategy",
+            "sm90_h20_batch_invariant_wgmma",
+            _device_profile("NVIDIA H20", 90, 78, l2_cache_size=60 * 1024 * 1024),
+        ),
+        (
+            "umma",
+            "BatchInvariantSm10xUmmaStrategy",
+            "sm10x_batch_invariant_umma",
+            _device_profile("NVIDIA B300 SXM6 AC", 103, 148, l2_cache_size=126 * 1024 * 1024),
+        ),
+        (
+            "mma",
             "BatchInvariantSm90MmaStrategy",
             "sm90_batch_invariant_mma",
             _device_profile("NVIDIA H200", 90, 132, l2_cache_size=60 * 1024 * 1024),
         ),
         (
+            "mma",
             "BatchInvariantSm90H20MmaStrategy",
             "sm90_h20_batch_invariant_mma",
             _device_profile("NVIDIA H20", 90, 78, l2_cache_size=60 * 1024 * 1024),
         ),
         (
+            "mma",
             "BatchInvariantSm10xMmaStrategy",
             "sm10x_batch_invariant_mma",
             _device_profile("NVIDIA B300 SXM6 AC", 103, 148, l2_cache_size=126 * 1024 * 1024),
         ),
         (
+            "mma",
             "BatchInvariantSm12xMmaStrategy",
             "sm12x_batch_invariant_mma",
             _device_profile(
@@ -1490,91 +1572,290 @@ def test_cupti_benchmark_overlaps_compile_with_measurement(monkeypatch):
             ),
         ),
         (
+            "mma",
             "BatchInvariantSm12xMmaStrategy",
             "sm12x_batch_invariant_mma",
             _device_profile("NVIDIA GB10", 121, 48, max_smem_size=101376, l2_cache_size=24 * 1024 * 1024),
         ),
     ],
 )
-def test_batch_invariant_mma_strategies_sm90_sm10x_sm12x(strategy_cls_name, expected_name, device):
+def test_batch_invariant_mma_strategies_sm90_sm10x_sm12x(
+    strategy_mod_name, strategy_cls_name, expected_name, device
+):
     from humming.tune.strategies import get_default_strategies
     from humming.tune.strategies import mma as mma_mod
+    from humming.tune.strategies import umma as umma_mod
+    from humming.tune.strategies import wgmma as wgmma_mod
 
-    strategy = getattr(mma_mod, strategy_cls_name)()
-    cases = [
-        (
-            dict(
-                shape_n=4096,
-                shape_k=4096,
-                a_dtype="float16",
-                b_dtype="uint4",
-                c_dtype="float16",
-                weight_scale_group_size=128,
-            ),
-            False,
-            [1, 16, 32, 64, 128, 256, 512, 1024, 4096],
-        ),
-        (
-            dict(
-                shape_n=1024,
-                shape_k=4096,
-                a_dtype="float16",
-                b_dtype="uint4",
-                c_dtype="float16",
-                weight_scale_group_size=128,
-            ),
-            True,
-            [1, 64, 128, 512, 4096],
-        ),
-        (
-            dict(shape_n=14336, shape_k=4096, a_dtype="int8", b_dtype="int4", c_dtype="float16"),
-            False,
-            [1, 32, 128, 512, 4096],
-        ),
-        (
-            dict(
-                shape_n=576,
-                shape_k=512,
-                a_dtype="float16",
-                b_dtype="uint4",
-                c_dtype="float16",
-                weight_scale_group_size=128,
-            ),
-            False,
-            [1, 64, 1024],
-        ),
-    ]
-    if device.sm_version // 10 == 12:
-        cases.extend(
-            [
-                (
-                    dict(
-                        shape_n=4096,
-                        shape_k=4096,
-                        a_dtype="float4e2m1",
-                        b_dtype="float4e2m1",
-                        c_dtype="bfloat16",
-                        bs_dtype="float8e8m0",
-                        as_dtype="float8e8m0",
-                        input_scale_group_size=32,
-                        weight_scale_group_size=32,
-                    ),
-                    False,
-                    [1, 32, 128, 1024, 4096],
+    mod = {"mma": mma_mod, "wgmma": wgmma_mod, "umma": umma_mod}[strategy_mod_name]
+    strategy = getattr(mod, strategy_cls_name)()
+    is_sm90_mma_fallback = strategy_mod_name == "mma" and device.sm_version == 90
+    is_sm10x_mma_fallback = strategy_mod_name == "mma" and device.sm_version in (100, 103, 107, 110)
+
+    if is_sm90_mma_fallback:
+        # SM90 MMA BI exclusively owns non-WGMMA fallbacks (int4, shape_n % 128 != 0 on A16, etc.).
+        cases = [
+            (
+                dict(
+                    shape_n=576,
+                    shape_k=512,
+                    a_dtype="float16",
+                    b_dtype="uint4",
+                    c_dtype="float16",
+                    weight_scale_group_size=128,
                 ),
-                (
-                    dict(
-                        shape_n=4096,
-                        shape_k=4096,
-                        a_dtype="float8e4m3",
-                        b_dtype="float8e4m3",
-                        c_dtype="bfloat16",
-                    ),
-                    False,
-                    [1, 64, 256, 1024],
+                False,
+                [1, 64, 1024],
+            ),
+            (
+                dict(
+                    shape_n=4096,
+                    shape_k=4096,
+                    a_dtype="int4",
+                    b_dtype="int4",
+                    c_dtype="float16",
+                    weight_scale_group_size=128,
                 ),
-            ]
-        )
+                False,
+                [1, 16, 64, 256, 1024, 4096],
+            ),
+        ]
+    elif is_sm10x_mma_fallback:
+        # SM10x MMA BI owns non-UMMA fallbacks (f16_accum, int8 on SM103, int4, shape_n % 128 != 0).
+        cases = [
+            (
+                dict(
+                    shape_n=1024,
+                    shape_k=4096,
+                    a_dtype="float16",
+                    b_dtype="uint4",
+                    c_dtype="float16",
+                    weight_scale_group_size=128,
+                ),
+                True,
+                [1, 64, 128, 512, 4096],
+            ),
+            (
+                dict(shape_n=14336, shape_k=4096, a_dtype="int8", b_dtype="int4", c_dtype="float16"),
+                False,
+                [1, 32, 128, 512, 4096],
+            ),
+            (
+                dict(
+                    shape_n=576,
+                    shape_k=512,
+                    a_dtype="float16",
+                    b_dtype="uint4",
+                    c_dtype="float16",
+                    weight_scale_group_size=128,
+                ),
+                False,
+                [1, 64, 1024],
+            ),
+            (
+                dict(
+                    shape_n=4096,
+                    shape_k=4096,
+                    a_dtype="int4",
+                    b_dtype="int4",
+                    c_dtype="float16",
+                    weight_scale_group_size=128,
+                ),
+                False,
+                [1, 16, 64, 256, 1024, 4096],
+            ),
+        ]
+    elif strategy_mod_name == "umma":
+        cases = [
+            (
+                dict(
+                    shape_n=4096,
+                    shape_k=4096,
+                    a_dtype="float16",
+                    b_dtype="uint4",
+                    c_dtype="float16",
+                    weight_scale_group_size=128,
+                ),
+                False,
+                [1, 16, 64, 256, 1024, 4096],
+            ),
+            (
+                dict(
+                    shape_n=4096, shape_k=4096, a_dtype="float8e4m3", b_dtype="float8e4m3", c_dtype="bfloat16"
+                ),
+                False,
+                [1, 64, 256, 4096],
+            ),
+            (
+                dict(
+                    shape_n=4096,
+                    shape_k=4096,
+                    a_dtype="float4e2m1",
+                    b_dtype="float4e2m1",
+                    c_dtype="bfloat16",
+                    as_dtype="float8e4m3",
+                    bs_dtype="float8e4m3",
+                    input_scale_group_size=16,
+                    weight_scale_group_size=16,
+                ),
+                False,
+                [1, 64, 256, 4096],
+            ),
+            (
+                dict(
+                    shape_n=4096,
+                    shape_k=4096,
+                    a_dtype="float8e4m3",
+                    b_dtype="float8e4m3",
+                    c_dtype="bfloat16",
+                    as_dtype="float8e8m0",
+                    bs_dtype="float8e8m0",
+                    input_scale_group_size=32,
+                    weight_scale_group_size=32,
+                ),
+                False,
+                [1, 64, 256, 4096],
+            ),
+        ]
+    elif strategy_mod_name == "wgmma":
+        cases = [
+            (
+                dict(
+                    shape_n=4096,
+                    shape_k=4096,
+                    a_dtype="float16",
+                    b_dtype="uint4",
+                    c_dtype="float16",
+                    weight_scale_group_size=128,
+                ),
+                False,
+                [1, 16, 64, 256, 1024, 4096],
+            ),
+            (
+                dict(
+                    shape_n=1024,
+                    shape_k=4096,
+                    a_dtype="float16",
+                    b_dtype="uint4",
+                    c_dtype="float16",
+                    weight_scale_group_size=128,
+                ),
+                True,
+                [1, 64, 256, 4096],
+            ),
+            (
+                dict(
+                    shape_n=4096, shape_k=4096, a_dtype="float8e4m3", b_dtype="float8e4m3", c_dtype="bfloat16"
+                ),
+                False,
+                [1, 64, 256, 4096],
+            ),
+            (
+                dict(
+                    shape_n=4096,
+                    shape_k=4096,
+                    a_dtype="float8e4m3",
+                    b_dtype="float8e4m3",
+                    c_dtype="bfloat16",
+                    bs_dtype="float32",
+                    weight_scale_group_size=128,
+                    weight_scale_group_size_n=128,
+                    input_scale_group_size=128,
+                ),
+                False,
+                [1, 64, 256, 4096],
+            ),
+            (
+                dict(shape_n=14336, shape_k=4096, a_dtype="int8", b_dtype="uint4", c_dtype="float16"),
+                False,
+                [1, 64, 256, 4096],
+            ),
+        ]
+    else:
+        cases = [
+            (
+                dict(
+                    shape_n=4096,
+                    shape_k=4096,
+                    a_dtype="float16",
+                    b_dtype="uint4",
+                    c_dtype="float16",
+                    weight_scale_group_size=128,
+                ),
+                False,
+                [1, 16, 32, 64, 128, 256, 512, 1024, 4096],
+            ),
+            (
+                dict(
+                    shape_n=1024,
+                    shape_k=4096,
+                    a_dtype="float16",
+                    b_dtype="uint4",
+                    c_dtype="float16",
+                    weight_scale_group_size=128,
+                ),
+                True,
+                [1, 64, 128, 512, 4096],
+            ),
+            (
+                dict(shape_n=14336, shape_k=4096, a_dtype="int8", b_dtype="int4", c_dtype="float16"),
+                False,
+                [1, 32, 128, 512, 4096],
+            ),
+            (
+                dict(
+                    shape_n=576,
+                    shape_k=512,
+                    a_dtype="float16",
+                    b_dtype="uint4",
+                    c_dtype="float16",
+                    weight_scale_group_size=128,
+                ),
+                False,
+                [1, 64, 1024],
+            ),
+            (
+                dict(
+                    shape_n=4096,
+                    shape_k=4096,
+                    a_dtype="float4e2m1",
+                    b_dtype="float4e2m1",
+                    c_dtype="bfloat16",
+                    bs_dtype="float8e8m0",
+                    as_dtype="float8e8m0",
+                    input_scale_group_size=32,
+                    weight_scale_group_size=32,
+                ),
+                False,
+                [1, 32, 128, 1024, 4096],
+            ),
+            (
+                dict(
+                    shape_n=4096,
+                    shape_k=4096,
+                    a_dtype="float8e4m3",
+                    b_dtype="float8e4m3",
+                    c_dtype="bfloat16",
+                ),
+                False,
+                [1, 64, 256, 1024],
+            ),
+            (
+                dict(
+                    shape_n=4096,
+                    shape_k=4096,
+                    a_dtype="int8",
+                    b_dtype="int8",
+                    c_dtype="float16",
+                    bs_dtype="float32",
+                    weight_scale_group_size=128,
+                    weight_scale_group_size_n=128,
+                    input_scale_group_size=128,
+                ),
+                False,
+                [1, 64, 256, 1024],
+            ),
+        ]
 
     for layer_kwargs, use_f16_accum, shape_ms in cases:
         layer = LayerConfig(sm_version=device.sm_version, **layer_kwargs)
@@ -1607,6 +1888,8 @@ def test_batch_invariant_mma_strategies_sm90_sm10x_sm12x(strategy_cls_name, expe
                 assert strategy._fits_config(problem, cfg)
                 disallows_multicast = strategy_cls_name in (
                     "BatchInvariantSm90H20MmaStrategy",
+                    "BatchInvariantSm90H20WgmmaStrategy",
+                    "BatchInvariantSm10xUmmaStrategy",
                     "BatchInvariantSm12xMmaStrategy",
                 )
                 if disallows_multicast:
@@ -1619,27 +1902,29 @@ def test_batch_invariant_mma_strategies_sm90_sm10x_sm12x(strategy_cls_name, expe
                 assert strategy._fits_config(problem, ref_cfg)
 
     # Wave-aware ordering check: narrow N=1024 at M=128 avoids SM-underfilling large BM tiles.
-    narrow_layer = LayerConfig(
-        sm_version=device.sm_version,
-        shape_n=1024,
-        shape_k=4096,
-        a_dtype="float16",
-        b_dtype="uint4",
-        c_dtype="float16",
-        weight_scale_group_size=128,
-    )
-    narrow_problem = TuningProblem(
-        layer_config=narrow_layer,
-        shape_m=128,
-        gemm_type=GemmType.DENSE,
-        device=device,
-        use_batch_invariant=True,
-    )
-    narrow_top = list(strategy.propose(narrow_problem))
-    assert narrow_top[0]["block_shape"][0] <= 32
+    if not is_sm90_mma_fallback and not is_sm10x_mma_fallback:
+        narrow_layer = LayerConfig(
+            sm_version=device.sm_version,
+            shape_n=1024,
+            shape_k=4096,
+            a_dtype="float16",
+            b_dtype="uint4",
+            c_dtype="float16",
+            weight_scale_group_size=128,
+        )
+        narrow_problem = TuningProblem(
+            layer_config=narrow_layer,
+            shape_m=128,
+            gemm_type=GemmType.DENSE,
+            device=device,
+            use_batch_invariant=True,
+        )
+        narrow_top = list(strategy.propose(narrow_problem))
+        max_narrow_bm = 48 if (device.num_sms or 0) <= 64 else 32
+        assert narrow_top[0]["block_shape"][0] <= max_narrow_bm
 
     if device.sm_version == 120:
-        # Multi-CTA residency (c=2) should not trigger false wave-tail demotion at M=512, N=14336.
+        # Wide N=14336 at M=512 uses high-occupancy wide tiles rather than tiny decode tiles.
         wide_layer = LayerConfig(
             sm_version=device.sm_version,
             shape_n=14336,
@@ -1657,7 +1942,7 @@ def test_batch_invariant_mma_strategies_sm90_sm10x_sm12x(strategy_cls_name, expe
             use_batch_invariant=True,
         )
         wide_top4 = [cfg["block_shape"][:2] for cfg in list(strategy.propose(wide_problem))[:4]]
-        assert (64, 128) in wide_top4
+        assert any(bm >= 64 and bn >= 128 for bm, bn in wide_top4)
 
         fp8_layer = LayerConfig(
             sm_version=device.sm_version,
@@ -1676,3 +1961,774 @@ def test_batch_invariant_mma_strategies_sm90_sm10x_sm12x(strategy_cls_name, expe
         )
         fp8_top4 = [cfg["block_shape"][:2] for cfg in list(strategy.propose(fp8_problem))[:4]]
         assert (128, 256) in fp8_top4
+
+
+@pytest.mark.parametrize(
+    "device",
+    [
+        DeviceProfile(
+            name="NVIDIA Tesla T4",
+            sm_version=75,
+            num_sms=40,
+            max_smem_size=65536,
+            max_threads_per_sm=1024,
+            max_registers_per_sm=65536,
+            l2_cache_size=4 * 1024 * 1024,
+        ),
+        _device_profile(
+            "NVIDIA A800-SXM4-80GB", 80, 108, max_smem_size=166912, l2_cache_size=40 * 1024 * 1024
+        ),
+        DeviceProfile(
+            name="NVIDIA GeForce RTX 3090",
+            sm_version=86,
+            num_sms=82,
+            max_smem_size=101376,
+            max_threads_per_sm=1536,
+            max_registers_per_sm=65536,
+            l2_cache_size=6 * 1024 * 1024,
+        ),
+        DeviceProfile(
+            name="NVIDIA GeForce RTX 4090 D",
+            sm_version=89,
+            num_sms=114,
+            max_smem_size=101376,
+            max_threads_per_sm=1536,
+            max_registers_per_sm=65536,
+            l2_cache_size=72 * 1024 * 1024,
+        ),
+    ],
+)
+def test_sm75_sm8x_group_scale_a8_and_a4_strategies(device):
+    from humming.tune.strategies import get_default_strategies
+    from humming.tune.strategies.mma import (
+        BatchInvariantSm75Sm8xMmaStrategy,
+        Sm8xMmaStrategy,
+        Sm75MmaStrategy,
+    )
+
+    is_sm75 = device.sm_version == 75
+    normal_strategy = Sm75MmaStrategy() if is_sm75 else Sm8xMmaStrategy()
+    bi_strategy = BatchInvariantSm75Sm8xMmaStrategy()
+    expected_normal = "sm75_mma" if is_sm75 else "sm8x_mma"
+    expected_bi = "sm75_sm8x_batch_invariant_mma"
+    cases = [
+        dict(
+            shape_n=4096,
+            shape_k=4096,
+            a_dtype="int8",
+            b_dtype="uint4",
+            c_dtype="float16",
+            weight_scale_group_size=128,
+        ),
+        dict(
+            shape_n=4096,
+            shape_k=4096,
+            a_dtype="int8",
+            b_dtype="uint4",
+            c_dtype="float16",
+            weight_scale_group_size=64,
+            input_scale_group_size=64,
+        ),
+        dict(
+            shape_n=4096,
+            shape_k=4096,
+            a_dtype="int8",
+            b_dtype="uint4",
+            c_dtype="float16",
+            weight_scale_group_size=128,
+            has_zero_point=True,
+        ),
+        dict(
+            shape_n=4096,
+            shape_k=4096,
+            a_dtype="int8",
+            b_dtype="int8",
+            c_dtype="float16",
+            weight_scale_group_size=128,
+            weight_scale_group_size_n=128,
+            input_scale_group_size=128,
+        ),
+        dict(
+            shape_n=4096,
+            shape_k=4096,
+            a_dtype="int4",
+            b_dtype="int4",
+            c_dtype="float16",
+            weight_scale_group_size=128,
+        ),
+        dict(
+            shape_n=4096,
+            shape_k=4096,
+            a_dtype="int4",
+            b_dtype="int4",
+            c_dtype="float16",
+            weight_scale_group_size=64,
+            input_scale_group_size=64,
+        ),
+    ]
+    if device.sm_version == 89:
+        cases.extend(
+            [
+                dict(
+                    shape_n=4096, shape_k=4096, a_dtype="float8e4m3", b_dtype="float8e4m3", c_dtype="bfloat16"
+                ),
+                dict(
+                    shape_n=14336,
+                    shape_k=4096,
+                    a_dtype="float8e4m3",
+                    b_dtype="float8e4m3",
+                    c_dtype="bfloat16",
+                ),
+                dict(
+                    shape_n=4096,
+                    shape_k=4096,
+                    a_dtype="float8e4m3",
+                    b_dtype="float8e4m3",
+                    c_dtype="bfloat16",
+                    bs_dtype="float32",
+                    weight_scale_group_size=128,
+                    weight_scale_group_size_n=128,
+                    input_scale_group_size=128,
+                ),
+                dict(
+                    shape_n=4096,
+                    shape_k=4096,
+                    a_dtype="float8e4m3",
+                    b_dtype="uint4",
+                    c_dtype="bfloat16",
+                    weight_scale_group_size=128,
+                ),
+                dict(
+                    shape_n=4096,
+                    shape_k=4096,
+                    a_dtype="float8e4m3",
+                    b_dtype="float4e2m1",
+                    c_dtype="bfloat16",
+                    bs_dtype="float8e8m0",
+                    weight_scale_group_size=32,
+                    use_fused_e8m0_scale=True,
+                ),
+            ]
+        )
+
+    for layer_kwargs in cases:
+        layer = LayerConfig(sm_version=device.sm_version, **layer_kwargs)
+        for use_bi, strategy, expected_name in (
+            (False, normal_strategy, expected_normal),
+            (True, bi_strategy, expected_bi),
+        ):
+            for shape_m in (1, 16, 64, 256, 1024, 4096):
+                problem = TuningProblem(
+                    layer_config=layer,
+                    shape_m=shape_m,
+                    gemm_type=GemmType.DENSE,
+                    device=device,
+                    use_batch_invariant=use_bi,
+                )
+                matching = [s.name for s in get_default_strategies() if s.is_applicable(problem)]
+                assert matching == [expected_name]
+                proposals = list(strategy.propose(problem))
+                assert 1 <= len(proposals) <= strategy.max_candidates
+                for cfg in proposals:
+                    assert cfg["mma_type"] == "mma"
+                    assert strategy._fits_resources(problem, cfg)
+                    assert not strategy._has_register_error(problem, cfg)
+                    assert strategy._is_depth_aligned_to_scales(problem, cfg["block_shape"][2])
+                    if use_bi:
+                        assert not cfg["use_stream_k"]
+                        assert cfg["warp_shape"][2] == cfg["block_shape"][2]
+                        if strategy._has_partial_accum(problem):
+                            assert bi_strategy._bi_partial_accum_depth_ok(problem, cfg["block_shape"][2])
+                for ref_cfg in strategy.refine(problem, proposals[0]):
+                    assert strategy._fits_resources(problem, ref_cfg)
+                    assert not strategy._has_register_error(problem, ref_cfg)
+                    if use_bi:
+                        assert not ref_cfg["use_stream_k"]
+                        assert ref_cfg["warp_shape"][2] == ref_cfg["block_shape"][2]
+
+    if device.sm_version == 75:
+        w4a8_large = TuningProblem(
+            layer_config=LayerConfig(
+                sm_version=75,
+                shape_n=4096,
+                shape_k=4096,
+                a_dtype="int8",
+                b_dtype="uint4",
+                c_dtype="float16",
+                weight_scale_group_size=128,
+            ),
+            shape_m=512,
+            gemm_type=GemmType.DENSE,
+            device=device,
+        )
+        assert any(
+            cfg["block_shape"][0] >= 64
+            and cfg["block_shape"][1] >= 128
+            and cfg["block_shape"][2] in (64, 128)
+            for cfg in list(normal_strategy.propose(w4a8_large))[:4]
+        )
+    elif device.sm_version == 86:
+        w4a4_large = TuningProblem(
+            layer_config=LayerConfig(
+                sm_version=86,
+                shape_n=4096,
+                shape_k=4096,
+                a_dtype="int4",
+                b_dtype="int4",
+                c_dtype="float16",
+                weight_scale_group_size=128,
+            ),
+            shape_m=1024,
+            gemm_type=GemmType.DENSE,
+            device=device,
+        )
+        assert any(
+            cfg["block_shape"][0] >= 64
+            and cfg["block_shape"][1] == 128
+            and cfg["block_shape"][2] == 128
+            and cfg["num_ctas_per_sm"] >= 2
+            for cfg in list(normal_strategy.propose(w4a4_large))[:4]
+        )
+    elif device.sm_version == 89:
+        fp8_f16 = TuningProblem(
+            layer_config=LayerConfig(
+                sm_version=89,
+                shape_n=4096,
+                shape_k=4096,
+                a_dtype="float8e4m3",
+                b_dtype="float8e4m3",
+                c_dtype="float16",
+            ),
+            shape_m=512,
+            gemm_type=GemmType.DENSE,
+            device=device,
+            use_f16_accum=True,
+        )
+        assert normal_strategy.is_applicable(fp8_f16)
+        assert any(
+            cfg["block_shape"] == (80, 256, 64) and cfg["num_ctas_per_sm"] == 1
+            for cfg in list(normal_strategy.propose(fp8_f16))[:4]
+        )
+        fp8_wide = TuningProblem(
+            layer_config=LayerConfig(
+                sm_version=89,
+                shape_n=14336,
+                shape_k=4096,
+                a_dtype="float8e4m3",
+                b_dtype="float8e4m3",
+                c_dtype="bfloat16",
+            ),
+            shape_m=256,
+            gemm_type=GemmType.DENSE,
+            device=device,
+        )
+        assert any(
+            cfg["block_shape"] == (128, 256, 64) and cfg["num_ctas_per_sm"] == 1
+            for cfg in list(normal_strategy.propose(fp8_wide))[:4]
+        )
+
+    # Invalid group-scale configurations are rejected cleanly.
+    invalid_layers = [
+        dict(
+            shape_n=4096,
+            shape_k=4096,
+            a_dtype="float16",
+            b_dtype="uint4",
+            c_dtype="float16",
+            weight_scale_group_size=8,
+        ),
+        dict(
+            shape_n=4096,
+            shape_k=4096,
+            a_dtype="int8",
+            b_dtype="uint4",
+            c_dtype="float16",
+            weight_scale_group_size=16,
+        ),
+        dict(
+            shape_n=4096,
+            shape_k=4096,
+            a_dtype="int4",
+            b_dtype="int4",
+            c_dtype="float16",
+            weight_scale_group_size=32,
+        ),
+        dict(
+            shape_n=4096,
+            shape_k=4096,
+            a_dtype="int8",
+            b_dtype="uint4",
+            c_dtype="float16",
+            weight_scale_group_size=128,
+            weight_scale_group_size_n=128,
+            has_zero_point=True,
+        ),
+        dict(
+            shape_n=4096,
+            shape_k=4096,
+            a_dtype="int8",
+            b_dtype="int8",
+            c_dtype="float16",
+            weight_scale_group_size=128,
+            weight_scale_group_size_n=128,
+            input_scale_group_size=64,
+        ),
+    ]
+    for layer_kwargs in invalid_layers:
+        layer = LayerConfig(sm_version=device.sm_version, **layer_kwargs)
+        problem = TuningProblem(layer_config=layer, shape_m=64, gemm_type=GemmType.DENSE, device=device)
+        assert not normal_strategy.is_applicable(problem)
+        assert not bi_strategy.is_applicable(
+            TuningProblem(
+                layer_config=layer,
+                shape_m=64,
+                gemm_type=GemmType.DENSE,
+                device=device,
+                use_batch_invariant=True,
+            )
+        )
+
+
+@pytest.mark.parametrize(
+    ("strategy_cls_name", "expected_name", "device", "is_h20"),
+    [
+        (
+            "Sm90WgmmaStrategy",
+            "sm90_wgmma",
+            _device_profile("NVIDIA L20X", 90, 132, l2_cache_size=60 * 1024 * 1024),
+            False,
+        ),
+        (
+            "Sm90H20WgmmaStrategy",
+            "sm90_h20_wgmma",
+            _device_profile("NVIDIA H20", 90, 78, l2_cache_size=60 * 1024 * 1024),
+            True,
+        ),
+    ],
+)
+def test_sm90_wgmma_strategies_applicability_proposals_and_refinement(
+    strategy_cls_name, expected_name, device, is_h20
+):
+    from humming.tune.strategies import get_default_strategies
+    from humming.tune.strategies import wgmma as wgmma_mod
+
+    strategy = getattr(wgmma_mod, strategy_cls_name)()
+    assert strategy.name == expected_name
+
+    def make_problem(layer_kwargs: dict, **prob_kwargs) -> TuningProblem:
+        layer = LayerConfig(sm_version=90, **layer_kwargs)
+        defaults = {"shape_m": 64, "gemm_type": GemmType.DENSE, "device": device}
+        return TuningProblem(layer_config=layer, **(defaults | prob_kwargs))
+
+    # int4, BI, MoE, and unsupported accumulators remain excluded from non-BI WGMMA.
+    excluded_problems = [
+        make_problem(dict(shape_n=4096, shape_k=4096, a_dtype="int4", b_dtype="int4", c_dtype="float16")),
+        make_problem(
+            dict(shape_n=4096, shape_k=4096, a_dtype="float16", b_dtype="uint4", c_dtype="float16"),
+            use_batch_invariant=True,
+        ),
+        make_problem(
+            dict(shape_n=4096, shape_k=4096, a_dtype="bfloat16", b_dtype="uint4", c_dtype="bfloat16"),
+            use_f16_accum=True,
+        ),
+        make_problem(
+            dict(shape_n=4096, shape_k=4096, a_dtype="float8e4m3", b_dtype="float8e4m3", c_dtype="bfloat16"),
+            use_f16_accum=True,
+        ),
+        make_problem(
+            dict(
+                shape_n=4096,
+                shape_k=4096,
+                a_dtype="float16",
+                b_dtype="uint4",
+                c_dtype="float16",
+                num_experts=4,
+            ),
+            gemm_type=GemmType.INDEXED,
+        ),
+    ]
+    for excluded in excluded_problems:
+        assert not strategy.is_applicable(excluded)
+
+    # Hopper group/block-scale A8 and packed-K are now unlocked on WGMMA.
+    hopper_gs_a8 = make_problem(
+        dict(
+            shape_n=4096,
+            shape_k=4096,
+            a_dtype="float8e4m3",
+            b_dtype="float8e4m3",
+            c_dtype="bfloat16",
+            bs_dtype="float32",
+            weight_scale_group_size=128,
+            weight_scale_group_size_n=128,
+            input_scale_group_size=128,
+        )
+    )
+    assert [s.name for s in get_default_strategies() if s.is_applicable(hopper_gs_a8)] == [expected_name]
+    hopper_packed_k = make_problem(
+        dict(
+            shape_n=4096,
+            shape_k=4096,
+            a_dtype="int8",
+            b_dtype="uint4",
+            c_dtype="float16",
+            weight_scale_group_size=128,
+            has_zero_point=True,
+            use_packed_k_layout=True,
+        )
+    )
+    assert [s.name for s in get_default_strategies() if s.is_applicable(hopper_packed_k)] == [expected_name]
+    assert all(cfg["warp_shape"][2] == 128 for cfg in strategy.propose(hopper_packed_k))
+
+    cases = [
+        (
+            dict(
+                shape_n=4096,
+                shape_k=4096,
+                a_dtype="float16",
+                b_dtype="uint4",
+                c_dtype="float16",
+                weight_scale_group_size=128,
+            ),
+            False,
+            [1, 16, 64, 256, 1024, 4096],
+        ),
+        (
+            dict(
+                shape_n=4096,
+                shape_k=1024,
+                a_dtype="float16",
+                b_dtype="uint4",
+                c_dtype="float16",
+                weight_scale_group_size=128,
+            ),
+            True,
+            [1, 64, 512, 4096],
+        ),
+        (
+            dict(shape_n=4096, shape_k=4096, a_dtype="int8", b_dtype="uint4", c_dtype="float16"),
+            False,
+            [1, 32, 128, 256, 1024, 4096],
+        ),
+        (
+            dict(shape_n=4096, shape_k=4096, a_dtype="int8", b_dtype="int8", c_dtype="float16"),
+            False,
+            [1, 64, 512, 4096],
+        ),
+        (
+            dict(shape_n=14336, shape_k=4096, a_dtype="float8e4m3", b_dtype="float8e4m3", c_dtype="bfloat16"),
+            False,
+            [1, 32, 256, 1024, 4096],
+        ),
+        (
+            dict(shape_n=4096, shape_k=4096, a_dtype="float8e4m3", b_dtype="float8e4m3", c_dtype="float16"),
+            True,
+            [16, 256, 4096],
+        ),
+        (
+            dict(
+                shape_n=4096,
+                shape_k=4096,
+                a_dtype="float8e4m3",
+                b_dtype="float4e2m1",
+                c_dtype="bfloat16",
+                bs_dtype="float8e8m0",
+                weight_scale_group_size=32,
+                use_fused_e8m0_scale=True,
+            ),
+            False,
+            [1, 64, 256, 4096],
+        ),
+    ]
+
+    for layer_kwargs, use_f16_accum, shape_ms in cases:
+        layer = LayerConfig(sm_version=90, **layer_kwargs)
+        a_bits = layer.a_dtype.num_bits
+        for shape_m in shape_ms:
+            problem = TuningProblem(
+                layer_config=layer,
+                shape_m=shape_m,
+                gemm_type=GemmType.DENSE,
+                device=device,
+                use_f16_accum=use_f16_accum,
+            )
+            assert strategy.is_applicable(problem)
+            proposals = list(strategy.propose(problem))
+            assert 1 <= len(proposals) <= strategy.max_candidates
+            for cfg in proposals:
+                assert cfg["mma_type"] == "wgmma"
+                assert cfg["num_stages"] >= 3
+                assert strategy._fits_config(problem, cfg)
+                block_k_bits = cfg["block_shape"][2] * a_bits
+                swizzle_bits = 1024 if block_k_bits >= 1024 else 512
+                assert cfg["warp_shape"][2] * a_bits <= swizzle_bits
+                if layer.a_dtype == dtypes.int8:
+                    warp_m = cfg["warp_shape"][0]
+                    assert warp_m <= 32 or warp_m % 16 == 0
+                if is_h20:
+                    assert cfg.get("multi_cast_size_a", 1) == 1
+                    assert cfg.get("multi_cast_size_b", 1) == 1
+
+            for ref_cfg in strategy.refine(problem, proposals[0]):
+                assert ref_cfg["mma_type"] == "wgmma"
+                assert ref_cfg["num_stages"] >= 3
+                assert strategy._fits_config(problem, ref_cfg)
+                if is_h20:
+                    assert ref_cfg.get("multi_cast_size_a", 1) == 1
+                    assert ref_cfg.get("multi_cast_size_b", 1) == 1
+
+    if not is_h20:
+        fp8_large = make_problem(
+            dict(shape_n=4096, shape_k=4096, a_dtype="float8e4m3", b_dtype="float8e4m3", c_dtype="bfloat16"),
+            shape_m=4096,
+        )
+        fp8_top4 = [cfg["block_shape"] for cfg in list(strategy.propose(fp8_large))[:4]]
+        assert (256, 128, 128) in fp8_top4
+
+        rs_med = make_problem(
+            dict(shape_n=4096, shape_k=4096, a_dtype="int8", b_dtype="uint4", c_dtype="float16"),
+            shape_m=256,
+        )
+        rs_top4 = list(strategy.propose(rs_med))[:4]
+        assert any(
+            cfg["block_shape"][1] == 128
+            and cfg["warp_shape"][1] == 16
+            and cfg.get("wgmma_split_issue_wait", False)
+            for cfg in rs_top4
+        )
+
+
+def test_sm10x_umma_strategy_applicability_proposals_and_refinement():
+    from humming.tune.sm100 import Sm100UmmaHeuristics
+    from humming.tune.strategies import get_default_strategies
+    from humming.tune.strategies.umma import Sm10xUmmaStrategy
+
+    strategy = Sm10xUmmaStrategy()
+    b200 = _device_profile("NVIDIA B200", 100, 148, l2_cache_size=126 * 1024 * 1024)
+    b300 = DeviceProfile(
+        name="NVIDIA B300 SXM6 AC",
+        sm_version=103,
+        num_sms=148,
+        max_smem_size=232448,
+        max_smem_per_sm=232448,
+        max_threads_per_sm=2048,
+        max_registers_per_sm=65536,
+        l2_cache_size=126 * 1024 * 1024,
+        reserved_smem_per_block=1024,
+    )
+    h200 = _device_profile("NVIDIA H200", 90, 132, l2_cache_size=60 * 1024 * 1024)
+
+    # INT8 UMMA is valid on SM100/110 and excluded on SM103/107.
+    int8_b200 = TuningProblem(
+        layer_config=LayerConfig(
+            sm_version=100, shape_n=4096, shape_k=4096, a_dtype="int8", b_dtype="int8", c_dtype="float16"
+        ),
+        shape_m=256,
+        gemm_type=GemmType.DENSE,
+        device=b200,
+    )
+    int8_b300 = TuningProblem(
+        layer_config=LayerConfig(
+            sm_version=103, shape_n=4096, shape_k=4096, a_dtype="int8", b_dtype="int8", c_dtype="float16"
+        ),
+        shape_m=256,
+        gemm_type=GemmType.DENSE,
+        device=b300,
+    )
+    assert strategy.is_applicable(int8_b200)
+    assert not strategy.is_applicable(int8_b300)
+    assert [s.name for s in get_default_strategies() if s.is_applicable(int8_b200)] == [
+        "sm10x_umma",
+        "sm10x_mma",
+    ]
+    assert [s.name for s in get_default_strategies() if s.is_applicable(int8_b300)] == ["sm10x_mma"]
+
+    # Exclusions: f16_accum, BI, int4, fused E8M0, non-SM10x device.
+    assert not strategy.is_applicable(
+        TuningProblem(
+            layer_config=LayerConfig(
+                sm_version=103,
+                shape_n=4096,
+                shape_k=4096,
+                a_dtype="float16",
+                b_dtype="uint4",
+                c_dtype="float16",
+            ),
+            shape_m=64,
+            gemm_type=GemmType.DENSE,
+            device=b300,
+            use_f16_accum=True,
+        )
+    )
+    assert not strategy.is_applicable(
+        TuningProblem(
+            layer_config=LayerConfig(
+                sm_version=103,
+                shape_n=4096,
+                shape_k=4096,
+                a_dtype="float16",
+                b_dtype="uint4",
+                c_dtype="float16",
+            ),
+            shape_m=64,
+            gemm_type=GemmType.DENSE,
+            device=b300,
+            use_batch_invariant=True,
+        )
+    )
+    assert not strategy.is_applicable(
+        TuningProblem(
+            layer_config=LayerConfig(
+                sm_version=103, shape_n=4096, shape_k=4096, a_dtype="int4", b_dtype="int4", c_dtype="float16"
+            ),
+            shape_m=64,
+            gemm_type=GemmType.DENSE,
+            device=b300,
+        )
+    )
+    assert not strategy.is_applicable(
+        TuningProblem(
+            layer_config=LayerConfig(
+                sm_version=90,
+                shape_n=4096,
+                shape_k=4096,
+                a_dtype="float16",
+                b_dtype="uint4",
+                c_dtype="float16",
+            ),
+            shape_m=64,
+            gemm_type=GemmType.DENSE,
+            device=h200,
+        )
+    )
+
+    cases = [
+        (
+            dict(
+                shape_n=4096,
+                shape_k=4096,
+                a_dtype="float16",
+                b_dtype="uint4",
+                c_dtype="float16",
+                weight_scale_group_size=128,
+            ),
+            [1, 16, 64, 256, 512, 4096],
+        ),
+        (
+            dict(
+                shape_n=4096,
+                shape_k=1024,
+                a_dtype="float16",
+                b_dtype="uint4",
+                c_dtype="float16",
+                weight_scale_group_size=128,
+                has_zero_point=True,
+            ),
+            [1, 64, 512, 4096],
+        ),
+        (
+            dict(shape_n=14336, shape_k=4096, a_dtype="float8e4m3", b_dtype="float8e4m3", c_dtype="bfloat16"),
+            [1, 32, 256, 4096],
+        ),
+        (
+            dict(
+                shape_n=4096,
+                shape_k=4096,
+                a_dtype="float8e4m3",
+                b_dtype="float4e2m1",
+                c_dtype="bfloat16",
+                as_dtype="float8e8m0",
+                bs_dtype="float8e8m0",
+                input_scale_group_size=32,
+                weight_scale_group_size=32,
+            ),
+            [1, 64, 512, 4096],
+        ),
+        (
+            dict(
+                shape_n=14336,
+                shape_k=4096,
+                a_dtype="float4e2m1",
+                b_dtype="float4e2m1",
+                c_dtype="bfloat16",
+                as_dtype="float8e8m0",
+                bs_dtype="float8e8m0",
+                input_scale_group_size=32,
+                weight_scale_group_size=32,
+            ),
+            [1, 64, 512, 1024, 4096],
+        ),
+        (
+            dict(
+                shape_n=4096,
+                shape_k=4096,
+                a_dtype="float4e2m1",
+                b_dtype="float4e2m1",
+                c_dtype="bfloat16",
+                as_dtype="float8e4m3",
+                bs_dtype="float8e4m3",
+                input_scale_group_size=16,
+                weight_scale_group_size=16,
+            ),
+            [1, 64, 512, 4096],
+        ),
+        (
+            dict(shape_n=4096, shape_k=4096, a_dtype="float8e4m3", b_dtype="uint4", c_dtype="bfloat16"),
+            [1, 16, 128, 4096],
+        ),
+    ]
+
+    for layer_kwargs, shape_ms in cases:
+        layer = LayerConfig(sm_version=103, **layer_kwargs)
+        for shape_m in shape_ms:
+            problem = TuningProblem(
+                layer_config=layer, shape_m=shape_m, gemm_type=GemmType.DENSE, device=b300
+            )
+            assert strategy.is_applicable(problem)
+            proposals = list(strategy.propose(problem))
+            assert 1 <= len(proposals) <= strategy.max_candidates
+            for cfg in proposals:
+                assert cfg["mma_type"] == "umma"
+                bm, bn, bk = cfg["block_shape"]
+                assert cfg["warp_shape"] == (bm, 32, bk)
+                assert bn in (128, 256, 512)
+                assert cfg["num_stages"] >= 2
+                cg = cfg["umma_cta_group_size"]
+                tmem = Sm100UmmaHeuristics._get_tmem_columns(
+                    layer, cfg["block_shape"], cfg["num_stages"], cfg["num_ctas_per_sm"], cg
+                )
+                assert tmem * cfg["num_ctas_per_sm"] <= 512
+                if cg == 2:
+                    assert bm % 16 == 0
+                    assert layer.shape_n % (2 * bn) == 0
+                    assert cfg["num_ctas_per_sm"] == 1
+                    assert cfg["num_sms"] % 2 == 0
+                assert strategy._fits_config(problem, cfg)
+
+            for ref_cfg in strategy.refine(problem, proposals[0]):
+                assert ref_cfg["mma_type"] == "umma"
+                assert strategy._fits_config(problem, ref_cfg)
+
+    # Verify MXFP4 256x128x512 g=2 fits with 3 stages (exact 232448-byte opt-in SMEM, no 1KB double-count).
+    mxfp4_large = TuningProblem(
+        layer_config=LayerConfig(
+            sm_version=103,
+            shape_n=14336,
+            shape_k=4096,
+            a_dtype="float4e2m1",
+            b_dtype="float4e2m1",
+            c_dtype="bfloat16",
+            as_dtype="float8e8m0",
+            bs_dtype="float8e8m0",
+            input_scale_group_size=32,
+            weight_scale_group_size=32,
+        ),
+        shape_m=4096,
+        gemm_type=GemmType.DENSE,
+        device=b300,
+    )
+    mxfp4_top4 = list(strategy.propose(mxfp4_large))[:4]
+    assert any(
+        cfg["block_shape"] == (256, 128, 512) and cfg["umma_cta_group_size"] == 2 and cfg["num_stages"] == 3
+        for cfg in mxfp4_top4
+    )

@@ -414,6 +414,18 @@ class BatchInvariantSm90MmaStrategy(BatchInvariantTmaMmaStrategy):
     def _matches_device(cls, device: DeviceProfile) -> bool:
         return device.sm_version == 90 and not _is_h20_device(device)
 
+    def is_applicable(self, problem: TuningProblem) -> bool:
+        if not super().is_applicable(problem):
+            return False
+        # Defer to BatchInvariantSm90*WgmmaStrategy when WGMMA supports the layer
+        # so BI never mixes WGMMA and MMA across different M values.
+        from humming.tune.strategies.wgmma.sm90 import Sm90WgmmaStrategy
+
+        return not (
+            Sm90WgmmaStrategy._has_supported_dtypes_and_scales(problem)
+            and Sm90WgmmaStrategy._has_supported_accum(problem)
+        )
+
 
 class BatchInvariantSm90H20MmaStrategy(BatchInvariantSm90MmaStrategy):
     """Batch-invariant Dense MMA strategy for Hopper H20 (low-TFLOPS SM90)."""
