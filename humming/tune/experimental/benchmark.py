@@ -1,10 +1,12 @@
 import bisect
 import json
+import os
 import statistics
 import tempfile
 import time
-from collections import defaultdict
+from collections import defaultdict, deque
 from collections.abc import Callable
+from concurrent.futures import FIRST_COMPLETED, Future, ThreadPoolExecutor, wait
 from pathlib import Path
 
 import torch
@@ -13,6 +15,7 @@ from humming.device import current_device
 from humming.kernel.humming import HummingKernel
 from humming.tune.candidate import TuningProblem
 from humming.tune.experimental.search import CandidateRejected
+from humming.utils.cpu import get_parallel_build_workers
 
 
 def _collect_range_kernel_times(trace: dict, prefix: str) -> dict[str, float]:
@@ -139,6 +142,7 @@ class CuptiBenchmark:
         eviction_bytes: int | None = None,
         prepare_many: Callable[[TuningProblem, list[dict]], None] | None = None,
         max_jobs_per_session: int = 96,
+        overlap_compile: bool = True,
     ):
         # B300 cold-cache UMMA validation showed repeatable power-cap throttling
         # without a gap. Keep the measured starting point explicit/overridable.
@@ -159,6 +163,7 @@ class CuptiBenchmark:
         self.samples = samples
         self.sleep_cycles = sleep_cycles
         self.max_jobs_per_session = max_jobs_per_session
+        self.overlap_compile = overlap_compile
         self.last_samples_ms: dict[int, tuple[float, ...]] = {}
         self.last_estimated_clocks_mhz: dict[int, tuple[float | None, ...]] = {}
         self.missing_sample_count = 0
@@ -173,6 +178,22 @@ class CuptiBenchmark:
     def measure_many(self, problem: TuningProblem, configs: list[dict]) -> list[float | CandidateRejected]:
         return self.measure_many_problems([(problem, configs)])[0]
 
+    @staticmethod
+    def _compile_group_key(problem: TuningProblem) -> tuple:
+        return (
+            problem.layer_config,
+            problem.gemm_type,
+            problem.use_f16_accum,
+            problem.use_batch_invariant,
+            problem.use_m_major_input_scale,
+        )
+
+    @staticmethod
+    def _compile_config_signature(config: dict) -> str:
+        # num_sms is a runtime launch parameter and does not affect the compiled CUBIN.
+        compile_config = {key: value for key, value in config.items() if key != "num_sms"}
+        return json.dumps(compile_config, sort_keys=True, default=str)
+
     def _compile_requests(self, requests: list[tuple[TuningProblem, list[dict]]]) -> None:
         if self.prepare_many is None:
             return
@@ -180,16 +201,10 @@ class CuptiBenchmark:
         grouped_configs: dict[tuple, list[dict]] = defaultdict(list)
         seen_configs: dict[tuple, set[str]] = defaultdict(set)
         for problem, configs in requests:
-            group_key = (
-                problem.layer_config,
-                problem.gemm_type,
-                problem.use_f16_accum,
-                problem.use_batch_invariant,
-                problem.use_m_major_input_scale,
-            )
+            group_key = self._compile_group_key(problem)
             grouped_problems.setdefault(group_key, problem)
             for config in configs:
-                signature = json.dumps(config, sort_keys=True, default=str)
+                signature = self._compile_config_signature(config)
                 if signature not in seen_configs[group_key]:
                     seen_configs[group_key].add(signature)
                     grouped_configs[group_key].append(config)
@@ -203,6 +218,69 @@ class CuptiBenchmark:
                     reverse=True,
                 )
                 self.prepare_many(problem, ordered_configs)
+
+    @staticmethod
+    def _order_compile_keys_for_overlap(
+        compile_items: dict[tuple[tuple, str], tuple[TuningProblem, dict, float]],
+        request_deps: dict[int, set[tuple[tuple, str]]],
+        max_workers: int,
+    ) -> list[tuple[tuple, str]]:
+        """Schedule heaviest stragglers at t=0 alongside a few fast early-unlock CUBINs."""
+        fast_slots = min(6, max(1, max_workers // 3), max(1, max_workers // 2), len(compile_items) // 2)
+        request_order = sorted(
+            request_deps.keys(),
+            key=lambda idx: max(compile_items[key][2] for key in request_deps[idx]),
+        )
+        fast_keys: list[tuple[tuple, str]] = []
+        fast_key_set: set[tuple[tuple, str]] = set()
+        for req_idx in request_order:
+            for compile_key in sorted(request_deps[req_idx], key=lambda key: compile_items[key][2]):
+                if compile_key not in fast_key_set:
+                    fast_key_set.add(compile_key)
+                    fast_keys.append(compile_key)
+                    if len(fast_keys) >= fast_slots:
+                        break
+            if len(fast_keys) >= fast_slots:
+                break
+
+        heavy_keys = sorted(
+            (key for key in compile_items if key not in fast_key_set),
+            key=lambda key: compile_items[key][2],
+            reverse=True,
+        )
+        straggler_slots = max(1, max_workers - len(fast_keys))
+        return [*heavy_keys[:straggler_slots], *fast_keys, *heavy_keys[straggler_slots:]]
+
+    def _prepare_request_jobs(
+        self,
+        request_index: int,
+        problem: TuningProblem,
+        configs: list[dict],
+        all_results: list[list[float | CandidateRejected]],
+        compile_errors: dict[tuple[tuple, str], CandidateRejected] | None = None,
+    ) -> list[tuple[int, Callable]]:
+        group_key = self._compile_group_key(problem) if compile_errors else None
+        jobs: list[tuple[int, Callable]] = []
+        for config_index, config in enumerate(configs):
+            if compile_errors and group_key is not None:
+                compile_key = (group_key, self._compile_config_signature(config))
+                compile_error = compile_errors.get(compile_key)
+                if compile_error is not None:
+                    all_results[request_index][config_index] = compile_error
+                    continue
+            try:
+                run = self.prepare(problem, config)
+                output = run()
+                try:
+                    if self.check is not None:
+                        self.check(problem, config, output)
+                except AssertionError as error:
+                    raise CandidateRejected(f"correctness check failed: {error}") from error
+            except CandidateRejected as error:
+                all_results[request_index][config_index] = error
+            else:
+                jobs.append((config_index, run))
+        return jobs
 
     def _measure_session_chunk(
         self,
@@ -299,6 +377,131 @@ class CuptiBenchmark:
                 self.last_estimated_clocks_mhz[config_index] = tuple(clocks)
             all_results[request_index][config_index] = statistics.median(complete_values)
 
+    def _measure_with_overlapped_compile(
+        self,
+        requests: list[tuple[TuningProblem, list[dict]]],
+        all_results: list[list[float | CandidateRejected]],
+    ) -> bool:
+        """Stream GPU measurement chunks as background CPU compilations finish.
+
+        Returns False when there is too little compilation work to overlap,
+        allowing the caller to use the synchronous path.
+        """
+        assert self.prepare_many is not None
+        compile_items: dict[tuple[tuple, str], tuple[TuningProblem, dict, float]] = {}
+        request_deps: dict[int, set[tuple[tuple, str]]] = {}
+        waiters_by_compile_key: dict[tuple[tuple, str], list[int]] = defaultdict(list)
+        layer_dicts: dict[tuple, dict] = {}
+
+        for request_index, (problem, configs) in enumerate(requests):
+            if not configs:
+                continue
+            group_key = self._compile_group_key(problem)
+            layer_dict = layer_dicts.setdefault(group_key, problem.layer_config.to_dict())
+            deps: set[tuple[tuple, str]] = set()
+            for config in configs:
+                compile_key = (group_key, self._compile_config_signature(config))
+                if compile_key not in compile_items:
+                    est_cost = float(HummingKernel.estimate_compile_cost(layer_dict | config))
+                    compile_items[compile_key] = (problem, config, est_cost)
+                deps.add(compile_key)
+            request_deps[request_index] = deps
+            for compile_key in deps:
+                waiters_by_compile_key[compile_key].append(request_index)
+
+        if len(compile_items) <= 1 or not request_deps:
+            return False
+
+        build_workers = get_parallel_build_workers()
+        cpu_count = os.cpu_count() or 1
+        if cpu_count > 2:
+            build_workers = min(build_workers, cpu_count - 1)
+        max_workers = max(1, min(len(compile_items), build_workers))
+        ordered_keys = self._order_compile_keys_for_overlap(compile_items, request_deps, max_workers)
+
+        prepare_many = self.prepare_many
+
+        def compile_one(compile_key: tuple[tuple, str]) -> None:
+            problem_rep, config_rep, _ = compile_items[compile_key]
+            prepare_many(problem_rep, [config_rep])
+
+        compile_errors: dict[tuple[tuple, str], CandidateRejected] = {}
+        remaining_deps = {req_idx: set(deps) for req_idx, deps in request_deps.items()}
+        ready_queue: deque[int] = deque()
+
+        with ThreadPoolExecutor(max_workers=max_workers) as executor:
+            in_flight: dict[Future, tuple[tuple, str]] = {
+                executor.submit(compile_one, compile_key): compile_key for compile_key in ordered_keys
+            }
+
+            def drain_completed(wait_timeout: float | None) -> int:
+                if not in_flight:
+                    return 0
+                if wait_timeout is None:
+                    wait(in_flight.keys(), return_when=FIRST_COMPLETED)
+                elif wait_timeout > 0:
+                    wait(in_flight.keys(), timeout=wait_timeout, return_when=FIRST_COMPLETED)
+
+                done_futures = [future for future in in_flight if future.done()]
+                newly_ready: list[int] = []
+                for future in done_futures:
+                    compile_key = in_flight.pop(future)
+                    try:
+                        future.result()
+                    except CandidateRejected as error:
+                        compile_errors[compile_key] = error
+                    except BaseException:
+                        for pending_future in in_flight:
+                            pending_future.cancel()
+                        raise
+                    for req_idx in waiters_by_compile_key[compile_key]:
+                        remaining_deps[req_idx].discard(compile_key)
+                        if not remaining_deps[req_idx]:
+                            newly_ready.append(req_idx)
+                newly_ready.sort()
+                ready_queue.extend(newly_ready)
+                return len(done_futures)
+
+            while in_flight or ready_queue:
+                drain_completed(wait_timeout=0.0)
+                if not ready_queue:
+                    drain_completed(wait_timeout=None)
+                    continue
+
+                # Wait up to 20ms to coalesce fast warm-cache completions into
+                # full CUPTI chunks without stalling cold-cache GPU overlap.
+                ready_jobs = sum(len(requests[req_idx][1]) for req_idx in ready_queue)
+                if in_flight and ready_jobs < self.max_jobs_per_session:
+                    deadline = time.monotonic() + 0.02
+                    while in_flight and ready_jobs < self.max_jobs_per_session:
+                        remaining = deadline - time.monotonic()
+                        if remaining <= 0:
+                            break
+                        if drain_completed(wait_timeout=remaining) == 0:
+                            break
+                        ready_jobs = sum(len(requests[req_idx][1]) for req_idx in ready_queue)
+
+                chunk: list[tuple[int, list[tuple[int, Callable]]]] = []
+                chunk_job_count = 0
+                while ready_queue:
+                    next_idx = ready_queue[0]
+                    next_job_count = len(requests[next_idx][1])
+                    if chunk and chunk_job_count + next_job_count > self.max_jobs_per_session:
+                        break
+                    req_idx = ready_queue.popleft()
+                    problem, configs = requests[req_idx]
+                    jobs = self._prepare_request_jobs(
+                        req_idx, problem, configs, all_results, compile_errors=compile_errors
+                    )
+                    if jobs:
+                        chunk.append((req_idx, jobs))
+                        chunk_job_count += len(jobs)
+
+                if chunk:
+                    self._measure_session_chunk(chunk, all_results, record_last_samples=False)
+
+        return True
+
     def measure_many_problems(
         self, requests: list[tuple[TuningProblem, list[dict]]]
     ) -> list[list[float | CandidateRejected]]:
@@ -311,29 +514,21 @@ class CuptiBenchmark:
         all_results: list[list[float | CandidateRejected]] = [
             [CandidateRejected("not measured") for _ in configs] for _, configs in requests
         ]
+        self.last_samples_ms = {}
+        self.last_estimated_clocks_mhz = {}
+
+        can_overlap = self.overlap_compile and self.prepare_many is not None and len(requests) > 1
+        if can_overlap and self._measure_with_overlapped_compile(requests, all_results):
+            return all_results
+
         self._compile_requests(requests)
 
         prepared_requests: list[tuple[int, list[tuple[int, Callable]]]] = []
         for request_index, (problem, configs) in enumerate(requests):
-            jobs: list[tuple[int, Callable]] = []
-            for config_index, config in enumerate(configs):
-                try:
-                    run = self.prepare(problem, config)
-                    output = run()
-                    try:
-                        if self.check is not None:
-                            self.check(problem, config, output)
-                    except AssertionError as error:
-                        raise CandidateRejected(f"correctness check failed: {error}") from error
-                except CandidateRejected as error:
-                    all_results[request_index][config_index] = error
-                else:
-                    jobs.append((config_index, run))
+            jobs = self._prepare_request_jobs(request_index, problem, configs, all_results)
             if jobs:
                 prepared_requests.append((request_index, jobs))
 
-        self.last_samples_ms = {}
-        self.last_estimated_clocks_mhz = {}
         if not prepared_requests:
             return all_results
 

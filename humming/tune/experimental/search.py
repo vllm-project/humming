@@ -137,8 +137,8 @@ class SearchBudgetExceeded(RuntimeError):
 class SearchOptions:
     finalists: int = 2
     relative_tolerance: float = 0.03
-    max_measurements: int = 2048
-    max_points: int = 128
+    max_measurements: int = 4096
+    max_points: int = 512
     candidates_per_strategy: int = 4
     min_step: int = 1
     refine: bool = True
@@ -154,22 +154,95 @@ class SearchOptions:
             raise ValueError("relative_tolerance must be finite and nonnegative")
 
 
-def _effective_min_step(shape_m: int, options: SearchOptions) -> int:
+def build_range_grid(
+    problem: TuningProblem,
+    min_m: int,
+    max_m: int,
+    options: SearchOptions,
+    *,
+    anchors: Iterable[int] = (),
+) -> list[int]:
+    """Build an NK-aware M sampling grid covering [min_m, max_m].
+
+    Small M stays fine to resolve tile padding cliffs; medium and large M relax
+    their step according to SM wave height (from N) and K depth, since large N
+    and deep K reach multi-wave steady state much earlier than small N/K.
+    """
+    points = {min_m, max_m}
+    points.update(m for m in anchors if min_m <= m <= max_m)
+    if min_m == max_m:
+        return [min_m]
+
     if not options.adaptive_step:
-        return options.min_step
-    if shape_m <= 16:
-        step = 1
-    elif shape_m <= 64:
-        step = 8
-    elif shape_m <= 256:
-        step = 16
-    elif shape_m <= 1024:
-        step = 64
-    elif shape_m <= 4096:
-        step = 256
+        points.update(range(min_m, max_m + 1, options.min_step))
+        return sorted(points)
+
+    layer, device = problem.layer_config, problem.device
+    shape_n = max(1, layer.shape_n - layer.pad_shape_n)
+    shape_k = max(1, layer.shape_k - layer.pad_shape_k)
+    num_sms = device.num_sms or 128
+    num_experts = layer.num_experts or 0
+
+    ref_block_n = 256 if shape_n >= 1024 else 128
+    ref_block_m = 128
+    n_tiles = max(1, math.ceil(shape_n / ref_block_n))
+    wave_m = ref_block_m * max(1.0, num_sms / n_tiles)
+    if num_experts > 0:
+        wave_m = max(wave_m, 64.0 * num_experts)
+
+    if shape_k >= 8192:
+        k_scale = 2.0
+    elif shape_k <= 2048:
+        k_scale = 0.75
     else:
-        step = 512
-    return max(options.min_step, step)
+        k_scale = 1.0
+
+    if options.min_step <= 8:
+        points.update(m for m in (1, 2, 4, 8) if min_m <= m <= max_m)
+
+    base_small_step = 8 if device.sm_version == 90 else 16
+    current_m = max(base_small_step, options.min_step)
+    while current_m < max_m:
+        if current_m >= min_m:
+            points.add(current_m)
+
+        if current_m < 64:
+            step = base_small_step
+        elif current_m < 256:
+            step = 16
+        else:
+            effective_waves = (current_m / wave_m) * k_scale
+            if effective_waves < 1.5:
+                wave_step = 16 if current_m < 512 else 32
+            elif effective_waves < 3.0:
+                wave_step = 64
+            elif effective_waves < 6.0:
+                wave_step = 128
+            elif effective_waves < 12.0:
+                wave_step = 256
+            else:
+                wave_step = 512
+
+            if current_m >= 32768:
+                m_floor = 1024
+            elif current_m >= 16384:
+                m_floor = 512
+            elif current_m >= 8192:
+                m_floor = 256
+            elif current_m >= 4096:
+                m_floor = 128
+            elif current_m >= 2048:
+                m_floor = 64
+            elif current_m >= 512:
+                m_floor = 32
+            else:
+                m_floor = 16
+            step = max(wave_step, m_floor)
+
+        step = max(step, options.min_step)
+        current_m = ((current_m // step) + 1) * step
+
+    return sorted(points)
 
 
 def config_key(config: dict) -> str:
@@ -548,41 +621,231 @@ class Tuner:
         finalists = tuple(ranked[: self.options.finalists])
         return PointResult(shape_m, ranked[0], finalists)
 
-    def _get_interval_probes(self, left: int, right: int, endpoint_block_ms: Iterable[int]) -> list[int]:
-        midpoint = (left + right) // 2
-        probes = {left, right, midpoint}
-        # Just after a tile multiple can expose large padding cliffs at small M
-        # even when both endpoints choose the same configuration.
-        is_small_dense = self.problem.gemm_type.value == "dense" and left <= 128
-        if is_small_dense:
-            for block_m in endpoint_block_ms:
-                edge = ((midpoint + block_m - 1) // block_m) * block_m
-                if edge <= 128:
-                    probes.update(m for m in (edge, edge + 1) if left <= m <= right)
-        return sorted(probes)
+    def _estimate_pending_measurements(
+        self,
+        requests: list[tuple[int, Iterable[str]]],
+        *,
+        require_same_batch: bool = False,
+    ) -> int:
+        seen_pending: set[tuple[int, tuple[str, ...]]] = set()
+        total_pending = 0
+        for shape_m, keys in requests:
+            unique_keys = tuple(dict.fromkeys(keys))
+            if not unique_keys:
+                continue
+            needs_refresh = self._needs_refresh(shape_m, unique_keys, require_same_batch=require_same_batch)
+            pending = (
+                list(unique_keys)
+                if needs_refresh
+                else [key for key in unique_keys if (shape_m, key) not in self.timings]
+            )
+            if not pending:
+                continue
+            dedup_key = (shape_m, tuple(pending))
+            if dedup_key not in seen_pending:
+                seen_pending.add(dedup_key)
+                total_pending += len(pending)
+        return total_pending
 
-    def _get_block_ms(self, keys: Iterable[str]) -> list[int]:
-        block_ms: list[int] = []
-        for key in keys:
-            config = config_from_key(key)
-            if "block_shape" in config:
-                block_ms.append(config["block_shape"][0])
-        return list(dict.fromkeys(block_ms))
+    def _coalesce_point_assignments(self, grid_ms: list[int], selected_by_m: dict[int, str]) -> None:
+        prev_key: str | None = None
+        for shape_m in grid_ms:
+            cur_key = selected_by_m[shape_m]
+            if prev_key is not None and prev_key != cur_key:
+                prev_batch = self._timing_batches.get((shape_m, prev_key))
+                cur_batch = self._timing_batches.get((shape_m, cur_key))
+                same_batch = prev_batch is not None and prev_batch == cur_batch
+                if same_batch:
+                    prev_time = self.timings.get((shape_m, prev_key), math.inf)
+                    cur_time = self.timings.get((shape_m, cur_key), math.inf)
+                    within_tol = (
+                        math.isfinite(prev_time)
+                        and math.isfinite(cur_time)
+                        and prev_time / cur_time - 1.0 <= self.options.relative_tolerance
+                    )
+                    if within_tol:
+                        selected_by_m[shape_m] = prev_key
+                        continue
+            prev_key = selected_by_m[shape_m]
 
-    def _has_new_midpoint_candidates(self, midpoint: int, covered_proposals: frozenset[str]) -> bool:
-        cached = self._proposed_keys_by_m.get(midpoint)
-        if cached is not None:
-            return any(key not in covered_proposals for key in cached)
-        proposed_keys, _ = self._propose_keys(midpoint)
-        return any(key not in covered_proposals for key in proposed_keys)
+    @staticmethod
+    def _intervals_from_points(
+        min_m: int,
+        grid_ms: list[int],
+        selected_by_m: dict[int, str],
+    ) -> list[tuple[int, int, str, list[int]]]:
+        intervals: list[tuple[int, int, str, list[int]]] = []
+        lower = min_m - 1
+        for shape_m in grid_ms:
+            key = selected_by_m[shape_m]
+            if intervals and intervals[-1][2] == key:
+                prev_lo, _, _, prev_ms = intervals[-1]
+                prev_ms.append(shape_m)
+                intervals[-1] = (prev_lo, shape_m, key, prev_ms)
+            else:
+                intervals.append((lower, shape_m, key, [shape_m]))
+            lower = shape_m
+        return intervals
 
-    def _refine_intervals(self, merged: list[tuple[int, int, str]]) -> list[tuple[int, int, str]]:
+    def _swap_boundary_configs(
+        self,
+        min_m: int,
+        grid_ms: list[int],
+        selected_by_m: dict[int, str],
+        *,
+        max_passes: int = 2,
+        refine_wide_gaps: bool = False,
+    ) -> list[int]:
+        """Cross-evaluate neighbor winners across interval transitions.
+
+        At each boundary between adjacent intervals, test both configs on both
+        adjacent grid points in one batch (zero extra compiles). This recovers
+        winning configs not proposed at a neighbor M, absorbs noisy single-point
+        islands, and optionally sharpens wide transitions at their midpoint.
+        """
+        for _ in range(max_passes):
+            intervals = self._intervals_from_points(min_m, grid_ms, selected_by_m)
+            if len(intervals) <= 1:
+                break
+
+            neighbor_keys_by_m: dict[int, list[str]] = {}
+            interval_size_by_m: dict[int, int] = {}
+            for idx in range(len(intervals) - 1):
+                _, _, left_key, left_ms = intervals[idx]
+                _, _, right_key, right_ms = intervals[idx + 1]
+                left_edge = left_ms[-1]
+                right_edge = right_ms[0]
+                interval_size_by_m[left_edge] = len(left_ms)
+                interval_size_by_m[right_edge] = len(right_ms)
+
+                if self._validate_interval_key(self._problem_at(left_edge), right_key) is not None:
+                    neighbor_keys_by_m.setdefault(left_edge, []).append(right_key)
+                if self._validate_interval_key(self._problem_at(right_edge), left_key) is not None:
+                    neighbor_keys_by_m.setdefault(right_edge, []).append(left_key)
+
+            swap_requests: list[tuple[int, list[str]]] = []
+            for shape_m in sorted(neighbor_keys_by_m):
+                cur_key = selected_by_m[shape_m]
+                keys = list(dict.fromkeys([cur_key, *neighbor_keys_by_m[shape_m]]))
+                if len(keys) > 1:
+                    swap_requests.append((shape_m, keys))
+
+            if not swap_requests:
+                break
+            pending_needed = self._estimate_pending_measurements(swap_requests, require_same_batch=True)
+            if self.measurement_count + pending_needed > self.options.max_measurements:
+                break
+
+            ranked_lists = self._rank_many(swap_requests, require_same_batch=True)
+            index_by_m = {shape_m: idx for idx, shape_m in enumerate(grid_ms)}
+            updated_ms: set[int] = set()
+            for (shape_m, _), ranked in zip(swap_requests, ranked_lists, strict=True):
+                if not ranked:
+                    continue
+                cur_key = selected_by_m[shape_m]
+                best_key = ranked[0]
+                best_time = self.timings[shape_m, best_key]
+                cur_time = self.timings.get((shape_m, cur_key), math.inf)
+
+                # Avoid simultaneous ping-pong when the immediately preceding grid
+                # point just switched into cur_key earlier in this same pass.
+                m_idx = index_by_m[shape_m]
+                prev_m = grid_ms[m_idx - 1] if m_idx > 0 else None
+                prev_switched_into_cur = (
+                    prev_m is not None and prev_m in updated_ms and selected_by_m[prev_m] == cur_key
+                )
+
+                if interval_size_by_m[shape_m] == 1 and not prev_switched_into_cur:
+                    neighbors = set(neighbor_keys_by_m[shape_m])
+                    ranked_neighbors = [key for key in ranked if key in neighbors]
+                    if ranked_neighbors:
+                        best_neighbor = ranked_neighbors[0]
+                        neighbor_time = self.timings[shape_m, best_neighbor]
+                        if neighbor_time / best_time - 1.0 <= self.options.relative_tolerance:
+                            selected_by_m[shape_m] = best_neighbor
+                            updated_ms.add(shape_m)
+                            continue
+
+                is_meaningfully_faster = not math.isfinite(cur_time) or cur_time / best_time - 1.0 > 0.005
+                if best_key != cur_key and is_meaningfully_faster and not prev_switched_into_cur:
+                    selected_by_m[shape_m] = best_key
+                    updated_ms.add(shape_m)
+
+            if not updated_ms:
+                break
+
+        if not refine_wide_gaps:
+            return grid_ms
+
+        intervals = self._intervals_from_points(min_m, grid_ms, selected_by_m)
+        mid_requests: list[tuple[int, list[str]]] = []
+        used_points = set(self.probe_ms | self.points.keys())
+        planned_measurements = self.measurement_count
+        for idx in range(len(intervals) - 1):
+            _, _, left_key, left_ms = intervals[idx]
+            _, _, right_key, right_ms = intervals[idx + 1]
+            left_edge = left_ms[-1]
+            right_edge = right_ms[0]
+            if right_edge - left_edge < 32:
+                continue
+
+            raw_mid = (left_edge + right_edge) // 2
+            snapped = ((raw_mid + 8) // 16) * 16
+            mid_m = snapped if left_edge < snapped < right_edge else raw_mid
+            if mid_m in selected_by_m or mid_m in used_points:
+                continue
+            if len(used_points) + 1 > self.options.max_points:
+                break
+
+            problem = self._problem_at(mid_m)
+            valid_left = self._validate_interval_key(problem, left_key)
+            valid_right = self._validate_interval_key(problem, right_key)
+            if valid_left is None or valid_right is None or valid_left == valid_right:
+                continue
+
+            pair = [valid_left, valid_right]
+            needed = self._estimate_pending_measurements([(mid_m, pair)], require_same_batch=True)
+            if planned_measurements + needed > self.options.max_measurements:
+                break
+            used_points.add(mid_m)
+            planned_measurements += needed
+            mid_requests.append((mid_m, pair))
+
+        if not mid_requests:
+            return grid_ms
+
+        for mid_m, _ in mid_requests:
+            self.probe_ms.add(mid_m)
+        ranked_mids = self._rank_many(mid_requests, require_same_batch=True)
+        added_ms: list[int] = []
+        for (mid_m, pair), ranked in zip(mid_requests, ranked_mids, strict=True):
+            if not ranked:
+                continue
+            left_key, right_key = pair
+            left_time = self.timings.get((mid_m, left_key), math.inf)
+            right_time = self.timings.get((mid_m, right_key), math.inf)
+            selected_by_m[mid_m] = left_key if left_time <= right_time else right_key
+            added_ms.append(mid_m)
+
+        return sorted([*grid_ms, *added_ms]) if added_ms else grid_ms
+
+    def _refine_intervals(
+        self,
+        intervals: list[tuple[int, int, str, list[int]]],
+    ) -> list[tuple[int, int, str, list[int]]]:
         interval_evals: list[tuple[int, list[int], list[str]]] = []
         rank_requests: list[tuple[int, list[str]]] = []
         seen_requests: set[tuple[int, tuple[str, ...]]] = set()
 
-        for interval_index, (lower, upper, winner_key) in enumerate(merged):
-            rep_ms = [upper] if upper - lower <= 1 else [lower + 1, upper]
+        for interval_index, (_, upper, winner_key, interval_ms) in enumerate(intervals):
+            if len(interval_ms) <= 1:
+                rep_ms = [upper]
+            elif len(interval_ms) >= 5 and interval_ms[-1] >= 2 * interval_ms[0]:
+                rep_ms = [interval_ms[0], interval_ms[len(interval_ms) // 2], interval_ms[-1]]
+            else:
+                rep_ms = [interval_ms[0], interval_ms[-1]]
+            rep_ms = list(dict.fromkeys(rep_ms))
+
             rep_problem = self._problem_at(upper)
             seed_config = config_from_key(winner_key)
             if self.refine is not None:
@@ -620,12 +883,12 @@ class Tuner:
                     rank_requests.append((shape_m, valid_keys))
 
         if not rank_requests:
-            return merged
+            return intervals
 
         self._rank_many(rank_requests, require_same_batch=True)
-        updated = list(merged)
+        updated = list(intervals)
         for interval_index, rep_ms, candidate_keys in interval_evals:
-            lower, upper, winner_key = updated[interval_index]
+            lower, upper, winner_key, interval_ms = updated[interval_index]
             losses = dict.fromkeys(candidate_keys, 0.0)
             for shape_m in rep_ms:
                 valid_times = [self.timings.get((shape_m, key), math.inf) for key in candidate_keys]
@@ -637,18 +900,8 @@ class Tuner:
             best_key = min(candidate_keys, key=losses.__getitem__)
             if losses[winner_key] <= losses[best_key] + 1e-12:
                 best_key = winner_key
-            updated[interval_index] = (lower, upper, best_key)
+            updated[interval_index] = (lower, upper, best_key, interval_ms)
         return updated
-
-    @staticmethod
-    def _merge_intervals(intervals: list[tuple[int, int, str]]) -> list[tuple[int, int, str]]:
-        merged: list[tuple[int, int, str]] = []
-        for lower, upper, key in intervals:
-            if merged and merged[-1][1] == lower and merged[-1][2] == key:
-                merged[-1] = merged[-1][0], upper, key
-            else:
-                merged.append((lower, upper, key))
-        return merged
 
     def tune_range(
         self,
@@ -659,193 +912,36 @@ class Tuner:
     ) -> list[tuple[int, int, dict]]:
         """Return left-open intervals covering exactly [min_m, max_m].
 
-        Agreement is empirical at endpoints, midpoint and relevant tile edges,
-        not a proof of optimality at every integer M. Caller-supplied anchors
-        can include capture sizes and known strategy boundaries. Budget
-        exhaustion raises instead of extrapolating an unverified winner.
+        Samples an NK-aware M grid in one coarse batch, merges adjacent points
+        within tolerance, cross-evaluates configs across interval transitions,
+        and batch-refines surviving intervals followed by a final boundary swap.
+        Budget exhaustion raises instead of publishing a partial schedule.
         """
         if not 1 <= min_m <= max_m:
             raise ValueError("expected 1 <= min_m <= max_m")
-        boundaries = {min_m, max_m}
-        boundaries.update(m for m in anchors if min_m <= m <= max_m)
-        value = 1
-        while value < max_m:
-            if value >= min_m:
-                boundaries.add(value)
-            # A new row after an aligned small capture size can expose a large
-            # tile padding cliff even when neighboring anchors agree.
-            if value <= 256 and min_m <= value + 1 <= max_m:
-                boundaries.add(value + 1)
-            value *= 2
 
-        ordered = sorted(boundaries)
-        # Partition on coarse proposals first, then refine only winning intervals
-        # in one cross-M batch to avoid compiling refinements for discarded seeds.
-        coarse = self._tune_many(ordered, refine=False)
+        grid_ms = build_range_grid(self.problem, min_m, max_m, self.options, anchors=anchors)
+        coarse = self._tune_many(grid_ms, refine=False)
+        selected_by_m = {shape_m: coarse[shape_m].selected for shape_m in grid_ms}
 
-        resolved: list[tuple[int, int, str, dict[str, float]]] = [
-            (min_m - 1, min_m, coarse[min_m].selected, {coarse[min_m].selected: 0.0})
-        ]
-        active: list[tuple[int, int, tuple[str, ...], frozenset[str]]] = []
-        first_m = min_m + 1
-        prev_m = min_m
-        for boundary in ordered[1:]:
-            available = tuple(dict.fromkeys((*coarse[prev_m].finalists, *coarse[boundary].finalists)))
-            covered = frozenset(
-                (*self._proposed_keys_by_m.get(prev_m, ()), *self._proposed_keys_by_m.get(boundary, ()))
-            )
-            active.append((first_m, boundary, available, covered))
-            prev_m = boundary
-            first_m = boundary + 1
+        self._coalesce_point_assignments(grid_ms, selected_by_m)
+        grid_ms = self._swap_boundary_configs(
+            min_m, grid_ms, selected_by_m, max_passes=2, refine_wide_gaps=False
+        )
 
-        while active:
-            wave_probes: list[tuple[list[int], tuple[str, ...]]] = []
-            wave_requests: list[tuple[int, list[str]]] = []
-            seen_requests: set[tuple[int, tuple[str, ...]]] = set()
-
-            for left, right, available, _ in active:
-                if left == right:
-                    probes = [left]
-                else:
-                    endpoint_keys = [
-                        self.points[m].selected for m in (left, right) if m in self.points
-                    ] or list(available[:2])
-                    block_ms = self._get_block_ms(endpoint_keys)
-                    probes = self._get_interval_probes(left, right, block_ms)
-                wave_probes.append((probes, available))
-                for shape_m in probes:
-                    if left == right and shape_m in self.points and len(available) <= 1:
-                        continue
-                    if shape_m not in self.points:
-                        self._check_point_budget(shape_m)
-                        self.probe_ms.add(shape_m)
-                    problem = self._problem_at(shape_m)
-                    valid_keys = [
-                        valid_key
-                        for key in available
-                        if (valid_key := self._validate_interval_key(problem, key)) is not None
-                    ]
-                    dedup_key = (shape_m, tuple(valid_keys))
-                    if valid_keys and dedup_key not in seen_requests:
-                        seen_requests.add(dedup_key)
-                        wave_requests.append((shape_m, valid_keys))
-
-            if wave_requests:
-                self._rank_many(wave_requests, require_same_batch=True)
-
-            next_active: list[tuple[int, int, tuple[str, ...], frozenset[str]]] = []
-            midpoints_to_tune: list[int] = []
-            pending_splits: list[tuple[int, int, int, tuple[str, ...], frozenset[str], bool]] = []
-
-            for (left, right, available, covered), (probes, _) in zip(active, wave_probes, strict=True):
-                if left == right:
-                    if left in self.points:
-                        selected = self.points[left].selected
-                    else:
-                        valid = [
-                            key for key in available if math.isfinite(self.timings.get((left, key), math.inf))
-                        ]
-                        selected = (
-                            min(valid, key=lambda key: self.timings[left, key])
-                            if valid
-                            else self._tune_many([left], refine=False)[left].selected
-                        )
-                    point_times = {key: self.timings.get((left, key), math.inf) for key in available}
-                    best_time = min(point_times.values(), default=math.inf)
-                    point_losses = {
-                        key: (elapsed / best_time - 1) if math.isfinite(best_time) else math.inf
-                        for key, elapsed in point_times.items()
-                    }
-                    point_losses.setdefault(selected, 0.0)
-                    prev_candidate = available[0]
-                    if point_losses.get(prev_candidate, math.inf) <= self.options.relative_tolerance:
-                        selected = prev_candidate
-                    resolved.append((left - 1, right, selected, point_losses))
-                    continue
-
-                midpoint = (left + right) // 2
-                keys = available
-                missing_ms = [
-                    shape_m
-                    for shape_m in probes
-                    if not any(math.isfinite(self.timings.get((shape_m, key), math.inf)) for key in keys)
-                ]
-                if missing_ms:
-                    tuned_map = self._tune_many(missing_ms, refine=False)
-                    extra_keys = [key for point in tuned_map.values() for key in point.finalists]
-                    keys = tuple(dict.fromkeys((*keys, *extra_keys)))
-                    self._rank_many([(shape_m, keys) for shape_m in probes], require_same_batch=True)
-
-                losses = dict.fromkeys(keys, 0.0)
-                for shape_m in probes:
-                    times = [self.timings.get((shape_m, key), math.inf) for key in keys]
-                    best = min(times)
-                    if not math.isfinite(best):
-                        continue
-                    for key, elapsed in zip(keys, times, strict=True):
-                        losses[key] = max(losses[key], elapsed / best - 1)
-
-                selected = min(keys, key=losses.__getitem__)
-                # Prefer the left-side anchor candidate within tolerance to avoid
-                # unnecessary interval switches on near-ties.
-                left_anchor = keys[0]
-                if losses[left_anchor] <= self.options.relative_tolerance:
-                    selected = left_anchor
-
-                effective_step = _effective_min_step(midpoint, self.options)
-                if losses[selected] <= self.options.relative_tolerance:
-                    resolved.append((left - 1, right, selected, losses))
-                elif right - left <= effective_step:
-                    left_valid = [
-                        key for key in keys if math.isfinite(self.timings.get((left, key), math.inf))
-                    ]
-                    right_valid = [
-                        key for key in keys if math.isfinite(self.timings.get((right, key), math.inf))
-                    ]
-                    left_sel = (
-                        self.points[left].selected
-                        if left in self.points
-                        else min(left_valid, key=lambda key: self.timings[left, key])
-                    )
-                    right_sel = (
-                        self.points[right].selected
-                        if right in self.points
-                        else min(right_valid, key=lambda key: self.timings[right, key])
-                    )
-                    resolved.append((left - 1, midpoint, left_sel, {left_sel: 0.0}))
-                    resolved.append((midpoint, right, right_sel, {right_sel: 0.0}))
-                else:
-                    needs_tune = midpoint not in self.points and self._has_new_midpoint_candidates(
-                        midpoint, covered
-                    )
-                    if needs_tune:
-                        midpoints_to_tune.append(midpoint)
-                    pending_splits.append((left, right, midpoint, keys, covered, needs_tune))
-
-            if midpoints_to_tune:
-                self._tune_many(midpoints_to_tune, refine=False)
-
-            for left, right, midpoint, keys, covered, needs_tune in pending_splits:
-                expanded = keys
-                next_covered = covered
-                if needs_tune or midpoint in self.points:
-                    expanded = tuple(dict.fromkeys((*keys, *self.points[midpoint].finalists)))
-                    next_covered = covered | frozenset(self._proposed_keys_by_m.get(midpoint, ()))
-                next_active.append((left, midpoint, expanded, next_covered))
-                next_active.append((midpoint + 1, right, expanded, next_covered))
-
-            active = next_active
-
-        resolved.sort(key=lambda item: item[0])
-        coalesced: list[tuple[int, int, str]] = []
-        for lower, upper, key, losses in resolved:
-            if coalesced and coalesced[-1][1] == lower:
-                prev_key = coalesced[-1][2]
-                if prev_key == key or losses.get(prev_key, math.inf) <= self.options.relative_tolerance:
-                    coalesced[-1] = coalesced[-1][0], upper, prev_key
-                    continue
-            coalesced.append((lower, upper, key))
-        merged = self._merge_intervals(coalesced)
         if self.options.refine:
-            merged = self._merge_intervals(self._refine_intervals(merged))
-        return [(lower, upper, config_from_key(key)) for lower, upper, key in merged]
+            intervals = self._intervals_from_points(min_m, grid_ms, selected_by_m)
+            refined = self._refine_intervals(intervals)
+            for _, _, best_key, interval_ms in refined:
+                for shape_m in interval_ms:
+                    selected_by_m[shape_m] = best_key
+            grid_ms = self._swap_boundary_configs(
+                min_m, grid_ms, selected_by_m, max_passes=2, refine_wide_gaps=True
+            )
+        else:
+            grid_ms = self._swap_boundary_configs(
+                min_m, grid_ms, selected_by_m, max_passes=1, refine_wide_gaps=True
+            )
+
+        final_intervals = self._intervals_from_points(min_m, grid_ms, selected_by_m)
+        return [(lower, upper, config_from_key(key)) for lower, upper, key, _ in final_intervals]
