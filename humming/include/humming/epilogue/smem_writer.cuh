@@ -101,6 +101,7 @@ private:
   static constexpr uint32_t M_WARPS = BlockShape::M / WarpShape::M;
   static constexpr uint32_t N_WARPS = BlockShape::N / WarpShape::N;
   static constexpr uint32_t K_WARPS = BlockShape::K / WarpShape::K;
+  static_assert(BlockShape::N >= 64);
 
 public:
   Ctx &ctx;

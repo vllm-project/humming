@@ -263,6 +263,7 @@ Usually retain the backend's recommended values. Try smaller warp M/N dimensions
 Main shape constraints:
 
 - For ordinary MMA/WGMMA, each block dimension must be a power-of-two multiple of the corresponding warp dimension, with the required instruction, quantization group, and layout alignment.
+- `block_shape_n` must be a power of two of at least `64` (matching the 64-column epilogue swizzle and packing tiles).
 - WGMMA requires complete groups of four warps along N: `block_shape_n / warp_shape_n` must be a multiple of `4`.
 - UMMA requires block M/K to equal warp M/K, warp N to be `32`, and block N to be `128`, `256`, or `512`. Each activation row must contain at least 64 bytes across block K.
 - Packed-K requires warp K to be `128`. Input scale groups must cover warp K, as must weight scale groups unless fused E8M0 conversion is enabled.

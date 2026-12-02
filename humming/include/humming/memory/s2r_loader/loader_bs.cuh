@@ -172,6 +172,7 @@ public:
 
   CUDA_INLINE
   void load_layout1(const int4 *smem_ptr, uint32_t *regs_ptr, int32_t iter_id) {
+    static_assert(BlockShape::N >= 64);
     uint32_t lane_id = ctx.lane_id();
     uint32_t n_warp_id = ctx.n_warp_id();
 

@@ -47,6 +47,7 @@ private:
 
   static constexpr uint32_t kNumMathThreads = Ctx::kNumMathThreads;
   static constexpr uint32_t kOutputRows = SharedStorage::kOutputRows;
+  static_assert(BlockShape::N >= 64);
   static constexpr bool kUseTma3d = (ProblemShape::N - PadShape::N) % 64 == 0;
   uint32_t descriptor_rows = 0;
 

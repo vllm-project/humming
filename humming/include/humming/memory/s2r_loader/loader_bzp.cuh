@@ -35,6 +35,7 @@ public:
 
   CUDA_INLINE
   void load(const int4 *smem_ptr, uint32_t *regs_ptr, int32_t iter_id) {
+    static_assert(BlockShape::N >= 64);
     constexpr uint32_t kNumLoadBlockEvery64Rows = (64 * kNumZPBits) / kLoadBytes;
     constexpr uint32_t kNumWarpsEvery64Rows = 64 / WarpShape::N;
     uint32_t warp_id = ctx.warp_id();
