@@ -703,8 +703,6 @@ def test_compile_many_obeys_worker_limit(monkeypatch, limit):
 
 
 def test_nvrtc_pch_key_tracks_marker_version_and_flags(tmp_path, monkeypatch):
-    from humming.jit import compiler as compiler_module
-
     src_with_marker = tmp_path / "with_marker.cu"
     src_with_marker.write_text("#include <common.cuh>\nstruct _HummingPchStop {};\nint x;\n")
     src_plain = tmp_path / "plain.cu"
@@ -732,8 +730,7 @@ def test_nvrtc_pch_key_tracks_marker_version_and_flags(tmp_path, monkeypatch):
     assert compiler_module.NVRTCCompiler._compute_pch_key(str(src_with_marker), "120a", ["-O3"]) is None
 
 
-def test_nvrtc_worker_pool_reuses_pch_and_cleans_up(tmp_path):
-    from humming.jit import compiler as compiler_module
+def test_nvrtc_worker_pool_reuses_pch_and_cleans_up(tmp_path, monkeypatch):
     from humming.utils import nvrtc
 
     try:
@@ -745,6 +742,8 @@ def test_nvrtc_worker_pool_reuses_pch_and_cleans_up(tmp_path):
 
     if nvrtc_version < (12, 8):
         pytest.skip(f"NVRTC PCH requires CUDA 12.8+, found {nvrtc_version}")
+
+    monkeypatch.setattr(jit_utils, "get_humming_tmp_dir", lambda: str(tmp_path / "jit_tmp"))
 
     (tmp_path / "shared.cuh").write_text(
         "#pragma once\ntemplate <int N> struct Helper { static constexpr int value = N; };\n"

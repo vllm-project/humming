@@ -12,6 +12,7 @@
 #include <nvrtc.h>
 
 #include <algorithm>
+#include <cerrno>
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
@@ -188,7 +189,7 @@ struct Args {
   std::string log_path;
   std::string pch_file;
   bool emit_ptx = false;
-  bool worker_mode = false;
+  bool is_worker_mode = false;
   std::vector<std::string> name_exprs;
   std::vector<std::pair<std::string, std::string>> headers; // name -> file path
   std::vector<std::string> nvrtc_flags;
@@ -210,7 +211,7 @@ bool parse_args(const std::vector<std::string> &argv, bool require_io, Args &a, 
       ++i;
       break;
     } else if (s == "--worker") {
-      a.worker_mode = true;
+      a.is_worker_mode = true;
     } else if (s == "--nvrtc-path") {
       if (!need("--nvrtc-path", a.nvrtc_path)) return false;
     } else if (s == "-i" || s == "--input") {
@@ -281,13 +282,39 @@ struct WorkerPchState {
   ~WorkerPchState() { clear(); }
 };
 
+struct ProgramGuard {
+  nvrtcProgram prog = nullptr;
+
+  ~ProgramGuard() {
+    if (prog != nullptr) nvrtcDestroyProgram(&prog);
+  }
+};
+
+#ifdef _WIN32
+bool has_non_ascii(const std::string &value) {
+  return std::any_of(value.begin(), value.end(), [](unsigned char c) { return c >= 0x80; });
+}
+#endif
+
+bool parse_non_negative_int(const std::string &text, long &out_value) {
+  if (text.empty()) return false;
+  errno = 0;
+  char *end = nullptr;
+  long value = std::strtol(text.c_str(), &end, 10);
+  if (errno == ERANGE || end != text.c_str() + text.size() || value < 0) {
+    return false;
+  }
+  out_value = value;
+  return true;
+}
+
 int run_compile_once(
     const Args &args,
     const std::string &src,
     const std::vector<const char *> &header_names_c,
     const std::vector<const char *> &header_sources_c,
     const std::string &pch_flag,
-    bool creating_pch,
+    bool is_creating_pch,
     std::string &out_log,
     bool &pch_created_ok,
     size_t &pch_required_heap) {
@@ -297,14 +324,11 @@ int run_compile_once(
   const char *program_name = args.input.c_str();
 #ifdef _WIN32
   // NVRTC's in-memory source lookup rejects non-ASCII program names on Windows.
-  bool has_non_ascii_name = std::any_of(args.input.begin(), args.input.end(), [](unsigned char c) {
-    return c >= 0x80;
-  });
-  if (has_non_ascii_name) program_name = nullptr;
+  if (has_non_ascii(args.input)) program_name = nullptr;
 #endif
-  nvrtcProgram prog;
+  ProgramGuard guard;
   nvrtcResult r = nvrtcCreateProgram(
-      &prog, src.c_str(), program_name,
+      &guard.prog, src.c_str(), program_name,
       static_cast<int>(header_names_c.size()),
       header_sources_c.empty() ? nullptr : header_sources_c.data(),
       header_names_c.empty() ? nullptr : header_names_c.data());
@@ -314,9 +338,8 @@ int run_compile_once(
   }
 
   for (const auto &e : args.name_exprs) {
-    r = nvrtcAddNameExpression(prog, e.c_str());
+    r = nvrtcAddNameExpression(guard.prog, e.c_str());
     if (r != NVRTC_SUCCESS) {
-      nvrtcDestroyProgram(&prog);
       out_log = std::string("nvrtc_compile: nvrtcAddNameExpression failed: ") + nvrtcGetErrorString(r) + "\n";
       return 2;
     }
@@ -329,28 +352,27 @@ int run_compile_once(
   if (!pch_flag.empty()) opts.push_back(pch_flag.c_str());
 
   nvrtcResult compile_r = nvrtcCompileProgram(
-      prog, static_cast<int>(opts.size()), opts.empty() ? nullptr : opts.data());
+      guard.prog, static_cast<int>(opts.size()), opts.empty() ? nullptr : opts.data());
 
   size_t log_size = 0;
-  nvrtcGetProgramLogSize(prog, &log_size);
+  nvrtcGetProgramLogSize(guard.prog, &log_size);
   out_log.assign(log_size, '\0');
-  if (log_size > 0) nvrtcGetProgramLog(prog, out_log.data());
+  if (log_size > 0) nvrtcGetProgramLog(guard.prog, out_log.data());
   if (!out_log.empty() && out_log.back() == '\0') out_log.pop_back();
 
-  if (creating_pch && has_pch_support()) {
-    nvrtcResult pch_status = p_nvrtcGetPCHCreateStatus(prog);
+  if (is_creating_pch && has_pch_support()) {
+    nvrtcResult pch_status = p_nvrtcGetPCHCreateStatus(guard.prog);
     if (pch_status == NVRTC_SUCCESS) {
       pch_created_ok = true;
     } else if (static_cast<int>(pch_status) == kNvrtcErrorPchCreateHeapExhausted) {
       size_t required = 0;
-      if (p_nvrtcGetPCHHeapSizeRequired(prog, &required) == NVRTC_SUCCESS) {
+      if (p_nvrtcGetPCHHeapSizeRequired(guard.prog, &required) == NVRTC_SUCCESS) {
         pch_required_heap = required;
       }
     }
   }
 
   if (compile_r != NVRTC_SUCCESS) {
-    nvrtcDestroyProgram(&prog);
     out_log += "\nnvrtc_compile: compile failed for " + args.input + ": " + nvrtcGetErrorString(compile_r) + "\n";
     return 1;
   }
@@ -358,51 +380,43 @@ int run_compile_once(
   std::string io_err;
   size_t out_size = 0;
   if (args.emit_ptx) {
-    r = nvrtcGetPTXSize(prog, &out_size);
+    r = nvrtcGetPTXSize(guard.prog, &out_size);
     if (r != NVRTC_SUCCESS) {
-      nvrtcDestroyProgram(&prog);
       out_log += std::string("\nnvrtc_compile: nvrtcGetPTXSize failed: ") + nvrtcGetErrorString(r) + "\n";
       return 2;
     }
     std::string buf(out_size, '\0');
-    r = nvrtcGetPTX(prog, buf.data());
+    r = nvrtcGetPTX(guard.prog, buf.data());
     if (r != NVRTC_SUCCESS) {
-      nvrtcDestroyProgram(&prog);
       out_log += std::string("\nnvrtc_compile: nvrtcGetPTX failed: ") + nvrtcGetErrorString(r) + "\n";
       return 2;
     }
     if (!write_file(args.output, buf.data(), out_size, io_err)) {
-      nvrtcDestroyProgram(&prog);
       out_log += io_err;
       return 2;
     }
   } else {
-    r = nvrtcGetCUBINSize(prog, &out_size);
+    r = nvrtcGetCUBINSize(guard.prog, &out_size);
     if (r != NVRTC_SUCCESS) {
-      nvrtcDestroyProgram(&prog);
       out_log += std::string("\nnvrtc_compile: nvrtcGetCUBINSize failed: ") + nvrtcGetErrorString(r) + "\n";
       return 2;
     }
     if (out_size == 0) {
-      nvrtcDestroyProgram(&prog);
       out_log += "nvrtc_compile: empty CUBIN (missing --gpu-architecture=sm_XX?)\n";
       return 1;
     }
     std::string buf(out_size, '\0');
-    r = nvrtcGetCUBIN(prog, buf.data());
+    r = nvrtcGetCUBIN(guard.prog, buf.data());
     if (r != NVRTC_SUCCESS) {
-      nvrtcDestroyProgram(&prog);
       out_log += std::string("\nnvrtc_compile: nvrtcGetCUBIN failed: ") + nvrtcGetErrorString(r) + "\n";
       return 2;
     }
     if (!write_file(args.output, buf.data(), out_size, io_err)) {
-      nvrtcDestroyProgram(&prog);
       out_log += io_err;
       return 2;
     }
   }
 
-  nvrtcDestroyProgram(&prog);
   return 0;
 }
 
@@ -425,30 +439,36 @@ int compile_job(const Args &args, WorkerPchState *pch_state, std::string &out_lo
   }
 
   std::string pch_flag;
-  bool using_pch = false;
-  bool creating_pch = false;
-  if (pch_state != nullptr && !args.pch_file.empty() && has_pch_support()) {
+  bool is_using_pch = false;
+  bool is_creating_pch = false;
+  bool can_use_pch = pch_state != nullptr && !args.pch_file.empty() && has_pch_support();
+#ifdef _WIN32
+  can_use_pch = can_use_pch && !has_non_ascii(args.pch_file);
+#endif
+  if (can_use_pch) {
     std::error_code ec;
     if (pch_state->active_pch_file == args.pch_file &&
-        std::filesystem::exists(std::filesystem::u8path(args.pch_file), ec)) {
+        std::filesystem::exists(std::filesystem::u8path(args.pch_file), ec) && !ec) {
       pch_flag = "--use-pch=" + args.pch_file;
-      using_pch = true;
+      is_using_pch = true;
     } else {
       pch_state->clear();
       auto parent = std::filesystem::u8path(args.pch_file).parent_path();
       if (!parent.empty()) std::filesystem::create_directories(parent, ec);
-      pch_flag = "--create-pch=" + args.pch_file;
-      creating_pch = true;
+      if (!ec) {
+        pch_flag = "--create-pch=" + args.pch_file;
+        is_creating_pch = true;
+      }
     }
   }
 
   bool pch_created_ok = false;
   size_t pch_required_heap = 0;
   int rc = run_compile_once(
-      args, src, header_names_c, header_sources_c, pch_flag, creating_pch,
+      args, src, header_names_c, header_sources_c, pch_flag, is_creating_pch,
       out_log, pch_created_ok, pch_required_heap);
 
-  if (creating_pch) {
+  if (is_creating_pch) {
     if (pch_created_ok) {
       pch_state->active_pch_file = args.pch_file;
     } else {
@@ -459,7 +479,7 @@ int compile_job(const Args &args, WorkerPchState *pch_state, std::string &out_lo
         p_nvrtcSetPCHHeapSize(target_heap);
       }
     }
-  } else if (using_pch && rc != 0) {
+  } else if (is_using_pch && rc == 1) {
     // If a cached PCH ever fails to load/apply, discard it and retry once without PCH.
     pch_state->clear();
     rc = run_compile_once(
@@ -469,7 +489,10 @@ int compile_job(const Args &args, WorkerPchState *pch_state, std::string &out_lo
 
   if (!args.log_path.empty()) {
     std::string io_err;
-    write_file(args.log_path, out_log.data(), out_log.size(), io_err);
+    if (!write_file(args.log_path, out_log.data(), out_log.size(), io_err)) {
+      out_log += io_err;
+      if (rc == 0) rc = 2;
+    }
   }
   return rc;
 }
@@ -479,10 +502,9 @@ bool read_worker_request(std::vector<std::string> &job_argv) {
   std::string count_line;
   if (!std::getline(std::cin, count_line)) return false;
   if (!count_line.empty() && count_line.back() == '\r') count_line.pop_back();
-  if (count_line.empty()) return false;
 
-  long count = std::strtol(count_line.c_str(), nullptr, 10);
-  if (count <= 0) return false;
+  long count = 0;
+  if (!parse_non_negative_int(count_line, count) || count <= 0) return false;
 
   job_argv.reserve(static_cast<size_t>(count) + 1);
   job_argv.emplace_back("nvrtc_compile");
@@ -490,8 +512,8 @@ bool read_worker_request(std::vector<std::string> &job_argv) {
     std::string len_line;
     if (!std::getline(std::cin, len_line)) return false;
     if (!len_line.empty() && len_line.back() == '\r') len_line.pop_back();
-    long len = std::strtol(len_line.c_str(), nullptr, 10);
-    if (len < 0) return false;
+    long len = 0;
+    if (!parse_non_negative_int(len_line, len)) return false;
     std::string arg(static_cast<size_t>(len), '\0');
     if (len > 0) {
       std::cin.read(arg.data(), len);
@@ -523,6 +545,7 @@ int run_worker_loop() {
       std::cout.write(out_log.data(), static_cast<std::streamsize>(out_log.size()));
     }
     std::cout.flush();
+    if (!std::cout) break;
   }
   return 0;
 }
@@ -548,7 +571,7 @@ int main(int argc, char **argv) {
   if (args.nvrtc_path.empty()) die("--nvrtc-path is required");
   load_nvrtc(args.nvrtc_path);
 
-  if (args.worker_mode) {
+  if (args.is_worker_mode) {
     return run_worker_loop();
   }
 

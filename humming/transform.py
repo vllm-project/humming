@@ -543,14 +543,16 @@ def transform_humming_weight(
     return repacked_weight if is_moe else repacked_weight.squeeze(0)
 
 
+def _has_native_weight_scale(config: LayerConfig) -> bool:
+    return config.use_block_scaled_mma and (config.is_group_weight_scale or config.is_block_weight_scale)
+
+
 def prepare_fp16_e8m0_scale(
     config: LayerConfig, tensors: dict[str, torch.Tensor]
 ) -> tuple[LayerConfig, dict[str, torch.Tensor]]:
     """Extract a tensor scale only when E8M0 exceeds the padded E5M0 range."""
     use_e5m0 = config.bs_dtype == dtypes.float8e8m0 and config.c_dtype == dtypes.float16
-    has_native_weight_scale = config.use_block_scaled_mma and (
-        config.is_group_weight_scale or config.is_block_weight_scale
-    )
+    has_native_weight_scale = _has_native_weight_scale(config)
     use_e5m0 &= not config.use_fused_e8m0_scale and not has_native_weight_scale
     if not use_e5m0 or config.is_tensor_weight_scale:
         return config, tensors
@@ -762,9 +764,7 @@ def transform_humming_tensors(
         allow_inplace=allow_inplace,
     )
 
-    has_native_weight_scale = config.use_block_scaled_mma and (
-        config.is_group_weight_scale or config.is_block_weight_scale
-    )
+    has_native_weight_scale = _has_native_weight_scale(config)
     if weight_scale is not None and config.bs_dtype == dtypes.float8e8m0:
         uses_software_scale = not config.use_fused_e8m0_scale and not has_native_weight_scale
         if config.c_dtype == dtypes.float16 and uses_software_scale:

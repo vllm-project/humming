@@ -123,10 +123,9 @@ public:
       constexpr uint32_t kMinSliceIters = MAX(MIN(kStreamKBlocks, 2u), CEIL_DIV(kStreamKBlocks - 1, kMaxSlices - 1));
       streamk_mnk_total_iters = MAX(streamk_mnk_total_iters, kMinSliceIters);
 
-      constexpr uint32_t bpg = kStreamKBlockAlignment;
-      if constexpr (bpg > 1) {
-        streamk_mnk_total_iters = bpg * CEIL_DIV(streamk_mnk_total_iters, bpg);
-      };
+      if constexpr (kStreamKBlockAlignment > 1) {
+        streamk_mnk_total_iters = kStreamKBlockAlignment * CEIL_DIV(streamk_mnk_total_iters, kStreamKBlockAlignment);
+      }
 
       streamk_mnk_next_index = kNumCtaGroups * dp_mn_iters * kStreamKBlocks + streamk_mnk_total_iters * (blockIdx.x / kCtaGroupSize);
 

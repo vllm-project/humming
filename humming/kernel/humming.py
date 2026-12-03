@@ -30,12 +30,15 @@ from humming.config.mma import (
     uses_undocumented_fp_operand,
 )
 from humming.device import current_device, get_device_index
+from humming.jit.compiler import PCH_STOP_MARKER
 from humming.jit.runtime import KernelRuntime
 from humming.tune import get_heuristics_config
 from humming.utils.smem import estimate_smem_size_config
 
-CODE_TEMPLATE = jinja2.Template("""#include <humming/kernel/common.cuh>
-struct _HummingPchStop {};
+CODE_TEMPLATE = jinja2.Template(
+    f"""#include <humming/kernel/common.cuh>
+{PCH_STOP_MARKER}"""
+    + """
 
 {{layer_config_macro}}
 
@@ -76,7 +79,7 @@ public:
 class TuningConfig {
 public:
 {{tuning_config}}
-static constexpr bool kUseNativeLdmatrixDequant = {{use_native_ldmatrix_dequant | int}};
+  static constexpr bool kUseNativeLdmatrixDequant = {{ 'true' if use_native_ldmatrix_dequant else 'false' }};
 };
 
 using SharedStorageType = SharedStorage<
@@ -124,7 +127,8 @@ extern "C" __constant__ uint32_t BS_DTYPE_ID = {{bs_dtype}}::kId;
 
 {{tuning_config_extern}}
 
-""")
+"""
+)
 
 
 @dataclasses.dataclass(kw_only=True)
@@ -743,20 +747,23 @@ class HummingKernel(KernelRuntime, LayerConfig, ComputeConfig, TuningConfig):
         mma_type = kernel_args.get("mma_type")
         mma_type_value = mma_type.value if isinstance(mma_type, MmaType) else str(mma_type or "")
         use_warp_spec = bool(kernel_args.get("use_warp_spec", False)) or mma_type_value == "umma"
-        ws_multiplier = 1.6 if use_warp_spec else 1.0
-        sk_multiplier = 1.25 if kernel_args.get("use_stream_k", False) else 1.0
-        dequant_multiplier = 1.3 if str(b_dtype) != str(a_dtype) else 1.0
+        warp_spec_multiplier = 1.6 if use_warp_spec else 1.0
+        stream_k_multiplier = 1.25 if kernel_args.get("use_stream_k", False) else 1.0
+        has_mixed_dtypes = a_dtype is not None and b_dtype is not None and str(b_dtype) != str(a_dtype)
+        dequant_multiplier = 1.3 if has_mixed_dtypes else 1.0
         odd_bit_multiplier = 1.35 if b_bits in (3, 5, 6, 7) else 1.0
+        consumer_unroll = kernel_args.get("consumer_stage_unroll")
+        producer_unroll = kernel_args.get("producer_stage_unroll")
         unroll = max(
             1,
-            int(kernel_args.get("consumer_stage_unroll", 1)),
-            int(kernel_args.get("producer_stage_unroll", 1)),
+            int(consumer_unroll) if consumer_unroll is not None else 1,
+            int(producer_unroll) if producer_unroll is not None else 1,
         )
         unroll_multiplier = 1.0 + 0.05 * (unroll - 1)
         return (
             mma_work
-            * ws_multiplier
-            * sk_multiplier
+            * warp_spec_multiplier
+            * stream_k_multiplier
             * dequant_multiplier
             * odd_bit_multiplier
             * unroll_multiplier

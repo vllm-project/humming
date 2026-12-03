@@ -38,9 +38,9 @@ class KernelRuntime:
                 return existing
             instance = super().__new__(cls)
             instance.inited = False
+            instance._instance_signature = signature
             instance._context_kernels = {}
             instance._kernel_load_lock = threading.Lock()
-            cls._instances[signature] = instance
             return instance
 
     def __post_init__(self):
@@ -54,6 +54,8 @@ class KernelRuntime:
         else:
             for key, value in self._vars.items():
                 setattr(self, key, value)
+        with type(self)._instances_lock:
+            type(self)._instances.setdefault(self._instance_signature, self)
 
     def init_kernel(self):
         raise NotImplementedError
