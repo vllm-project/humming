@@ -8,6 +8,11 @@ from humming.utils.math import ceil_div
 from humming.utils.smem import estimate_smem_size_layer
 
 
+def _nests_with_scale_groups(layer_config: LayerConfig, block_k: int) -> bool:
+    groups = (layer_config.input_scale_group_size, layer_config.weight_scale_group_size)
+    return all(not group or group % block_k == 0 or block_k % group == 0 for group in groups)
+
+
 class Sm80Heuristics(DeviceHeuristics):
     max_smem_size: int = 163 * 1024
     sm_version: int = 80
@@ -70,10 +75,10 @@ class Sm80Heuristics(DeviceHeuristics):
         )
         if cls._should_use_decode_tile(layer_config, shape_m, use_f16_accum, use_batch_invariant, gemm_type):
             config = cls._get_decode_tile_config(config, layer_config, shape_m)
-        elif cls._should_use_w8a16_m64_tile(
-            layer_config, config, shape_m, use_f16_accum, use_batch_invariant, gemm_type
-        ):
-            config = cls._get_w8a16_m64_tile_config(config, layer_config)
+        else:
+            config = cls._get_w8a16_m64_tile_config(
+                config, layer_config, use_f16_accum, use_batch_invariant, gemm_type
+            )
 
         tokens_per_expert = shape_m / (layer_config.num_experts or 1)
         block_m = config["block_shape"][0]
@@ -98,21 +103,12 @@ class Sm80Heuristics(DeviceHeuristics):
         is_int8_w8a16 = (
             is_dense_a16 and layer_config.b_dtype in (dtypes.int8, dtypes.uint8) and group_size in (0, 128)
         )
-        if is_w4a16_g128:
-            is_decode_size = (shape_m <= 16 and shape_k <= 5120) or (shape_m <= 32 and shape_k <= 4096)
-        elif is_int8_w8a16:
-            # At M <= 16 a 64-col DP tile wins even below half an SM wave; at M <= 32
-            # require >=55% SM occupancy so narrow BF16 channelwise layers keep Stream-K.
-            min_m32_tiles = math.ceil(0.55 * current_device.sm_count)
-            is_decode_size = (shape_m <= 16 and shape_k <= 5120) or (
-                shape_m <= 32 and shape_k <= 4096 and layer_config.shape_n // 64 >= min_m32_tiles
-            )
-        else:
-            is_decode_size = False
+        is_supported_dtype = is_w4a16_g128 or is_int8_w8a16
+        is_decode_size = (shape_m <= 16 and shape_k <= 5120) or (shape_m <= 32 and shape_k <= 4096)
         is_tile_aligned = layer_config.shape_n % 64 == 0 and shape_k % 128 == 0
         uses_default_math = not use_f16_accum and not use_batch_invariant
         is_sm80 = cls.sm_version == 80
-        return is_sm80 and is_decode_size and is_tile_aligned and uses_default_math
+        return is_sm80 and is_supported_dtype and is_decode_size and is_tile_aligned and uses_default_math
 
     @classmethod
     def _get_decode_tile_config(cls, config: dict, layer_config: LayerConfig, shape_m: int) -> dict:
@@ -145,36 +141,25 @@ class Sm80Heuristics(DeviceHeuristics):
         else:
             return config
 
+        is_int8_weight = layer_config.b_dtype in (dtypes.int8, dtypes.uint8)
+        if is_int8_weight and shape_n % 64 == 0 and shape_n // 64 <= max_num_tiles:
+            block_n = 64
+
         block_m = 8 if shape_m <= 8 else 16 if shape_m <= 16 else 32
         warp_n = 64
         block_k = 128
         warp_k = block_k * (block_n // warp_n) // 4
         block_shape = (block_m, block_n, block_k)
         warp_shape = (block_m, warp_n, warp_k)
-        if layer_config.b_dtype in (dtypes.int8, dtypes.uint8):
-            # INT8 uses 2x the SMEM of INT4 per stage; 64-col 5-stage (or 4 at M=32 g128) is optimal on A100.
-            if layer_config.shape_n % 64 == 0 and layer_config.shape_n // 64 <= max_num_tiles:
-                block_n = 64
-                warp_k = block_k * (block_n // warp_n) // 4
-                block_shape = (block_m, block_n, block_k)
-                warp_shape = (block_m, warp_n, warp_k)
-            stage_candidates = (5, 4) if block_n == 64 else (4,)
-        else:
-            stage_candidates = (6 if block_n == 64 else 4,)
-
-        num_stages = None
-        for cand_stages in stage_candidates:
-            smem_size = estimate_smem_size_layer(
-                layer_config,
-                block_shape,
-                GemmType.DENSE,
-                cand_stages,
-                warp_shape=warp_shape,
-                output_chunk_rows=config.get("output_chunk_rows", 0),
-            )
-            if smem_size * num_ctas_per_sm <= cls.max_smem_size:
-                num_stages = cand_stages
-                break
+        stage_candidates = (5, 4) if is_int8_weight and block_n == 64 else (6 if block_n == 64 else 4,)
+        num_stages = cls._fit_num_stages(
+            layer_config,
+            block_shape,
+            warp_shape,
+            stage_candidates,
+            num_ctas_per_sm,
+            config.get("output_chunk_rows", 0),
+        )
         if num_stages is None:
             return config
 
@@ -190,38 +175,16 @@ class Sm80Heuristics(DeviceHeuristics):
         return config
 
     @classmethod
-    def _should_use_w8a16_m64_tile(
+    def _fit_num_stages(
         cls,
         layer_config: LayerConfig,
-        config: dict,
-        shape_m: int,
-        use_f16_accum: bool,
-        use_batch_invariant: bool,
-        gemm_type: GemmType,
-    ) -> bool:
-        if cls.sm_version != 80 or gemm_type != GemmType.DENSE:
-            return False
-        if use_f16_accum or use_batch_invariant:
-            return False
-        if layer_config.a_dtype.num_bits != 16 or layer_config.b_dtype.num_bits != 8:
-            return False
-        # Base heuristic halves block_k to 32 on wide N (b_load_iters >= 4), creating
-        # a 1-CTA (64, 256, 32) tile that lags 2-CTA (64, 128, 64) by 24-51%.
-        return (
-            config["block_shape"] == (64, 256, 32)
-            and config["num_ctas_per_sm"] == 1
-            and layer_config.shape_n % 128 == 0
-            and layer_config.shape_k % 64 == 0
-            and layer_config.shape_n // 128 >= current_device.sm_count
-        )
-
-    @classmethod
-    def _get_w8a16_m64_tile_config(cls, config: dict, layer_config: LayerConfig) -> dict:
-        block_shape = (64, 128, 64)
-        warp_shape = (64, 32, 64)
-        num_ctas_per_sm = 2
-        output_chunk_rows = config.get("output_chunk_rows", 0)
-        for num_stages in (4, 3, 2):
+        block_shape: tuple[int, int, int],
+        warp_shape: tuple[int, int, int],
+        stage_candidates: tuple[int, ...],
+        num_ctas_per_sm: int,
+        output_chunk_rows: int,
+    ) -> int | None:
+        for num_stages in stage_candidates:
             smem_size = estimate_smem_size_layer(
                 layer_config,
                 block_shape,
@@ -231,19 +194,61 @@ class Sm80Heuristics(DeviceHeuristics):
                 output_chunk_rows=output_chunk_rows,
             )
             if smem_size * num_ctas_per_sm <= cls.max_smem_size:
-                updated = dict(config)
-                updated.update(
-                    block_shape=block_shape,
-                    warp_shape=warp_shape,
-                    use_stream_k=False,
-                    num_stages=num_stages,
-                    num_ctas_per_sm=num_ctas_per_sm,
-                    num_sms=min(
-                        current_device.sm_count, ceil_div(layer_config.shape_n // 128, num_ctas_per_sm)
-                    ),
-                )
-                return updated
-        return config
+                return num_stages
+        return None
+
+    @classmethod
+    def _get_w8a16_m64_tile_config(
+        cls,
+        config: dict,
+        layer_config: LayerConfig,
+        use_f16_accum: bool,
+        use_batch_invariant: bool,
+        gemm_type: GemmType,
+    ) -> dict:
+        """Replace wide-N 1-CTA (64, 256, 32) 8-bit tiles with 2-CTA (64, 128, 64) on SM80."""
+        is_dense_w8a16 = (
+            cls.sm_version == 80
+            and gemm_type == GemmType.DENSE
+            and layer_config.a_dtype.num_bits == 16
+            and layer_config.b_dtype.num_bits == 8
+        )
+        uses_default_math = not use_f16_accum and not use_batch_invariant
+        is_k32_wide_tile = (
+            config["block_shape"] == (64, 256, 32)
+            and config["num_ctas_per_sm"] == 1
+            and layer_config.shape_n % 128 == 0
+            and layer_config.shape_k % 64 == 0
+            and layer_config.shape_n // 128 >= current_device.sm_count
+            and _nests_with_scale_groups(layer_config, 64)
+        )
+        if not (is_dense_w8a16 and uses_default_math and is_k32_wide_tile):
+            return config
+
+        block_shape = (64, 128, 64)
+        warp_shape = (64, 32, 64)
+        num_ctas_per_sm = 2
+        num_stages = cls._fit_num_stages(
+            layer_config,
+            block_shape,
+            warp_shape,
+            (4, 3, 2),
+            num_ctas_per_sm,
+            config.get("output_chunk_rows", 0),
+        )
+        if num_stages is None:
+            return config
+        return {
+            **config,
+            "block_shape": block_shape,
+            "warp_shape": warp_shape,
+            "use_stream_k": False,
+            "num_stages": num_stages,
+            "num_ctas_per_sm": num_ctas_per_sm,
+            "num_sms": min(
+                current_device.sm_count, ceil_div(layer_config.shape_n // 128, num_ctas_per_sm)
+            ),
+        }
 
 
 class Sm86Heuristics(DeviceHeuristics):

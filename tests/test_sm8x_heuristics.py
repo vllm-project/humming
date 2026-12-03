@@ -294,3 +294,21 @@ def test_sm80_w8a16_m64_wide_n_avoids_k32_tile(shape_n, shape_k, b_dtype, bs_dty
     assert config["num_ctas_per_sm"] == 2
     assert not config["use_stream_k"]
     _assert_legal_on_a100(layer_config, 64, config)
+
+
+@pytest.mark.usefixtures("_mock_a100_device")
+def test_sm80_w8a16_m64_keeps_k32_when_scale_group_does_not_nest():
+    layer_config = LayerConfig(
+        sm_version=80,
+        shape_n=16384,
+        shape_k=3072,
+        a_dtype=dtypes.bfloat16,
+        b_dtype=dtypes.float8e4m3,
+        c_dtype=dtypes.bfloat16,
+        bs_dtype=dtypes.float32,
+        weight_scale_group_size=96,
+        weight_scale_group_size_n=128,
+    )
+    config = Sm80Heuristics.get_config(layer_config, shape_m=64, gemm_type=GemmType.DENSE)
+    assert config["block_shape"] == (64, 256, 32)
+    _assert_legal_on_a100(layer_config, 64, config)
