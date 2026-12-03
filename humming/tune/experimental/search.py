@@ -11,9 +11,22 @@ from humming import dtypes
 from humming.config import ComputeConfig, GemmType, MmaType, TuningConfig
 from humming.config.mma import get_mxmma_scale_config
 from humming.kernel.humming import HummingKernel
+from humming.tune import can_load_row_major_input_scale_with_tma
 from humming.tune.candidate import TuningProblem
 from humming.tune.sm100 import Sm100UmmaHeuristics
 from humming.tune.strategies import Strategy, get_default_strategies
+
+__all__ = [
+    "CandidateRejected",
+    "PointResult",
+    "SearchBudgetExceeded",
+    "SearchOptions",
+    "Tuner",
+    "build_range_grid",
+    "config_from_key",
+    "config_key",
+    "normalize_config",
+]
 
 
 class _PreflightKernel(HummingKernel):
@@ -42,10 +55,7 @@ def _apply_layout_constraints(problem: TuningProblem, config: dict) -> dict:
     if problem.gemm_type == GemmType.INDEXED:
         config |= {"use_tma_a": False, "use_tma_c": False, "use_tma_as": False, "use_tma_as2": False}
     elif config.get("use_tma", False) and layer.is_group_input_scale:
-        scale_word_k = 4 * layer.input_scale_group_size
-        has_aligned_words = config["block_shape"][2] % scale_word_k == 0
-        has_aligned_rows = math.ceil((layer.shape_k - layer.pad_shape_k) / scale_word_k) % 4 == 0
-        can_load_rows = config["mma_type"] == "umma" and has_aligned_words and has_aligned_rows
+        can_load_rows = can_load_row_major_input_scale_with_tma(config, layer)
         config.setdefault("use_tma_as", problem.use_m_major_input_scale or can_load_rows)
     return config
 
@@ -60,6 +70,11 @@ def normalize_config(problem: TuningProblem, config: dict) -> dict:
     unknown_fields = config.keys() - set(TuningConfig.get_field_names()) - {"num_sms"}
     if unknown_fields:
         raise ValueError(f"strategies may only set tuning fields: {sorted(unknown_fields)}")
+    if "mma_type" not in config:
+        raise ValueError("strategies must explicitly select an MMA backend")
+    if "block_shape" not in config or "warp_shape" not in config:
+        raise ValueError("strategies must specify block_shape and warp_shape")
+
     layer = problem.layer_config
     if layer.has_zero_point and layer.is_fp_zero_point and layer.a_dtype.num_bits != 16:
         raise ValueError("floating zero points require 16-bit activations")
@@ -70,8 +85,7 @@ def normalize_config(problem: TuningProblem, config: dict) -> dict:
             raise ValueError("WGMMA warp K exceeds the shared-memory swizzle width")
     if current_device.sm_version != problem.device.sm_version:
         raise ValueError("tuning problem must describe the active device")
-    if "mma_type" not in config:
-        raise ValueError("strategies must explicitly select an MMA backend")
+
     config = _apply_layout_constraints(problem, config)
     num_sms = config.pop("num_sms", 0)
     if type(num_sms) is not int or num_sms < 0:
@@ -89,40 +103,27 @@ def normalize_config(problem: TuningProblem, config: dict) -> dict:
         scale_vectors, _ = get_mxmma_scale_config(layer)
         if scale_vectors != 4:
             raise ValueError("E0M3 MXMMA requires four scale vectors per instruction")
+
     stages, residency = kernel.num_stages, kernel.num_ctas_per_sm
     if stages < 2 or residency < 1:
         raise ValueError("pipeline stages and residency must be positive")
     if kernel.estimated_smem_size > problem.device.max_smem_size:
         raise ValueError("candidate exceeds per-block shared memory")
-    if kernel.estimated_smem_size * residency > problem.device.resident_smem_size:
+    smem_per_cta = kernel.estimated_smem_size + problem.device.reserved_smem_per_block
+    if residency > 1 and smem_per_cta * residency > problem.device.resident_smem_size:
         raise ValueError("candidate exceeds shared memory at requested residency")
     if kernel.num_threads * residency > problem.device.max_threads_per_sm:
         raise ValueError("candidate exceeds threads at requested residency")
     if kernel.mma_type == MmaType.UMMA:
-        tmem_columns = Sm100UmmaHeuristics._get_tmem_columns(
+        tmem_columns = Sm100UmmaHeuristics.get_tmem_columns(
             layer, kernel.block_shape, stages, residency, kernel.umma_cta_group_size
         )
         if tmem_columns * residency > 512:
             raise ValueError("candidate exceeds tensor memory at requested residency")
+
     normalized = kernel.to_dict(TuningConfig)
     normalized.pop("use_pdl")
     return normalized | {"num_sms": num_sms}
-
-
-def refine_config(config: dict) -> Iterable[dict]:
-    """Small fallback changes around measured seeds; each one is normalized and validated."""
-    if config.get("mma_type") in ("umma", MmaType.UMMA):
-        return
-    for stages in (config["num_stages"] - 1, config["num_stages"] + 1):
-        if 2 <= stages <= 8:
-            yield config | {"num_stages": stages}
-    ctas = config["num_ctas_per_sm"]
-    for residency in (ctas - 1, ctas + 1):
-        if 1 <= residency <= 4:
-            yield config | {"num_ctas_per_sm": residency}
-    yield config | {"evict_weights_first": not config.get("evict_weights_first", False)}
-    if config.get("mma_type") == "wgmma":
-        yield config | {"wgmma_split_issue_wait": not config.get("wgmma_split_issue_wait", False)}
 
 
 class CandidateRejected(ValueError):
@@ -152,6 +153,40 @@ class SearchOptions:
                 raise ValueError(f"{name} must be positive")
         if not math.isfinite(self.relative_tolerance) or self.relative_tolerance < 0:
             raise ValueError("relative_tolerance must be finite and nonnegative")
+
+
+def _get_adaptive_m_step(current_m: int, base_small_step: int, wave_m: float, k_scale: float) -> int:
+    if current_m < 64:
+        return base_small_step
+    if current_m < 256:
+        return 16
+
+    effective_waves = (current_m / wave_m) * k_scale
+    if effective_waves < 1.5:
+        wave_step = 16 if current_m < 512 else 32
+    elif effective_waves < 3.0:
+        wave_step = 64
+    elif effective_waves < 6.0:
+        wave_step = 128
+    elif effective_waves < 12.0:
+        wave_step = 256
+    else:
+        wave_step = 512
+
+    m_floor_thresholds = (
+        (32768, 1024),
+        (16384, 512),
+        (8192, 256),
+        (4096, 128),
+        (2048, 64),
+        (512, 32),
+    )
+    m_floor = 16
+    for threshold, floor_step in m_floor_thresholds:
+        if current_m >= threshold:
+            m_floor = floor_step
+            break
+    return max(wave_step, m_floor)
 
 
 def build_range_grid(
@@ -205,41 +240,7 @@ def build_range_grid(
     while current_m < max_m:
         if current_m >= min_m:
             points.add(current_m)
-
-        if current_m < 64:
-            step = base_small_step
-        elif current_m < 256:
-            step = 16
-        else:
-            effective_waves = (current_m / wave_m) * k_scale
-            if effective_waves < 1.5:
-                wave_step = 16 if current_m < 512 else 32
-            elif effective_waves < 3.0:
-                wave_step = 64
-            elif effective_waves < 6.0:
-                wave_step = 128
-            elif effective_waves < 12.0:
-                wave_step = 256
-            else:
-                wave_step = 512
-
-            if current_m >= 32768:
-                m_floor = 1024
-            elif current_m >= 16384:
-                m_floor = 512
-            elif current_m >= 8192:
-                m_floor = 256
-            elif current_m >= 4096:
-                m_floor = 128
-            elif current_m >= 2048:
-                m_floor = 64
-            elif current_m >= 512:
-                m_floor = 32
-            else:
-                m_floor = 16
-            step = max(wave_step, m_floor)
-
-        step = max(step, options.min_step)
+        step = max(_get_adaptive_m_step(current_m, base_small_step, wave_m, k_scale), options.min_step)
         current_m = ((current_m // step) + 1) * step
 
     return sorted(points)
@@ -308,7 +309,6 @@ class Tuner:
         self.proposal_counts: dict[tuple[int, str], dict[str, int]] = {}
         self._is_m_independent_normalize = normalize is normalize_config
         self._normalized_cache: dict[str, tuple[str | None, str | None]] = {}
-        self._proposed_keys_by_m: dict[int, tuple[str, ...]] = {}
 
     def _problem_at(self, shape_m: int) -> TuningProblem:
         return dataclasses.replace(self.problem, shape_m=shape_m)
@@ -380,17 +380,49 @@ class Tuner:
         if len(results) != len(pending):
             raise ValueError("batch measurement returned the wrong number of results")
         for key, elapsed in zip(pending, results, strict=True):
-            invalid_time = not isinstance(elapsed, CandidateRejected)
-            invalid_time = invalid_time and (not math.isfinite(elapsed) or elapsed <= 0)
-            if invalid_time:
-                elapsed = CandidateRejected("measurement must be finite and positive")
             if isinstance(elapsed, CandidateRejected):
                 self.rejections.append({"shape_m": shape_m, "config": key, "reason": str(elapsed)})
-                elapsed = math.inf
-            self.timings[shape_m, key] = elapsed
+                recorded_time = math.inf
+            elif not math.isfinite(elapsed) or elapsed <= 0:
+                self.rejections.append(
+                    {"shape_m": shape_m, "config": key, "reason": "measurement must be finite and positive"}
+                )
+                recorded_time = math.inf
+            else:
+                recorded_time = elapsed
+            self.timings[shape_m, key] = recorded_time
         self._timing_batch_number += 1
         for key in pending:
             self._timing_batches[shape_m, key] = self._timing_batch_number
+
+    def _plan_pending_batches(
+        self,
+        normalized_requests: list[tuple[int, tuple[str, ...]]],
+        *,
+        require_same_batch: bool = False,
+    ) -> tuple[list[tuple[int, list[str]]], list[tuple[int, tuple[str, ...]]], int]:
+        pending_by_request: list[tuple[int, list[str]]] = []
+        refresh_targets: list[tuple[int, tuple[str, ...]]] = []
+        seen_pending: set[tuple[int, tuple[str, ...]]] = set()
+        total_pending = 0
+        for shape_m, keys in normalized_requests:
+            if not keys:
+                continue
+            needs_refresh = self._needs_refresh(shape_m, keys, require_same_batch=require_same_batch)
+            if needs_refresh:
+                refresh_targets.append((shape_m, keys))
+                pending = list(keys)
+            else:
+                pending = [key for key in keys if (shape_m, key) not in self.timings]
+            if not pending:
+                continue
+            dedup_key = (shape_m, tuple(pending))
+            if dedup_key in seen_pending:
+                continue
+            seen_pending.add(dedup_key)
+            pending_by_request.append((shape_m, pending))
+            total_pending += len(pending)
+        return pending_by_request, refresh_targets, total_pending
 
     def _rank(
         self,
@@ -404,14 +436,18 @@ class Tuner:
         if self._needs_refresh(shape_m, unique_keys, require_same_batch=require_same_batch):
             refresh = True
         if refresh:
+            pending = list(unique_keys)
+        else:
+            pending = [key for key in unique_keys if (shape_m, key) not in self.timings]
+        if pending and self.measurement_count + len(pending) > self.options.max_measurements:
+            raise SearchBudgetExceeded("batch exceeds the remaining measurement budget")
+        if refresh:
             for key in unique_keys:
                 self.timings.pop((shape_m, key), None)
                 self._timing_batches.pop((shape_m, key), None)
-        pending = [key for key in unique_keys if (shape_m, key) not in self.timings]
+
         measure_many = getattr(self.measure, "measure_many", None)
         if pending and measure_many is not None:
-            if self.measurement_count + len(pending) > self.options.max_measurements:
-                raise SearchBudgetExceeded("batch exceeds the remaining measurement budget")
             self.measurement_count += len(pending)
             configs = [config_from_key(key) for key in pending]
             results = measure_many(self._problem_at(shape_m), configs)
@@ -441,30 +477,16 @@ class Tuner:
                 for shape_m, keys in normalized_requests
             ]
 
-        pending_by_request: list[tuple[int, list[str]]] = []
-        seen_pending: set[tuple[int, tuple[str, ...]]] = set()
-        total_pending = 0
-        for shape_m, keys in normalized_requests:
-            if not keys:
-                continue
-            needs_refresh = self._needs_refresh(shape_m, keys, require_same_batch=require_same_batch)
-            if needs_refresh:
-                for key in keys:
-                    self.timings.pop((shape_m, key), None)
-                    self._timing_batches.pop((shape_m, key), None)
-            pending = [key for key in keys if (shape_m, key) not in self.timings]
-            if not pending:
-                continue
-            dedup_key = (shape_m, tuple(pending))
-            if dedup_key in seen_pending:
-                continue
-            seen_pending.add(dedup_key)
-            pending_by_request.append((shape_m, pending))
-            total_pending += len(pending)
-
+        pending_by_request, refresh_targets, total_pending = self._plan_pending_batches(
+            normalized_requests, require_same_batch=require_same_batch
+        )
         if pending_by_request:
             if self.measurement_count + total_pending > self.options.max_measurements:
                 raise SearchBudgetExceeded("batch exceeds the remaining measurement budget")
+            for shape_m, keys in refresh_targets:
+                for key in keys:
+                    self.timings.pop((shape_m, key), None)
+                    self._timing_batches.pop((shape_m, key), None)
             self.measurement_count += total_pending
             problem_requests = [
                 (self._problem_at(shape_m), [config_from_key(key) for key in pending])
@@ -514,8 +536,28 @@ class Tuner:
                 first_candidates.append(strategy_keys[0])
             keys.extend(strategy_keys)
         unique_keys = list(dict.fromkeys(keys))
-        self._proposed_keys_by_m[shape_m] = tuple(unique_keys)
         return unique_keys, first_candidates
+
+    def _expand_refinement_keys(self, problem: TuningProblem, seed_key: str) -> list[str]:
+        seed_config = config_from_key(seed_key)
+        if self.refine is not None:
+            refinements = list(self.refine(seed_config))
+        else:
+            refinements = []
+            source_names = sorted(self.sources.get(seed_key, set()) - {"refine"})
+            for source_name in source_names:
+                source_strategy = self._strategies_by_name.get(source_name)
+                if source_strategy is not None:
+                    refinements.extend(source_strategy.refine(problem, seed_config))
+
+        refined_keys: list[str] = []
+        seed_sources = self.sources.get(seed_key, set()) - {"refine"}
+        for config in refinements:
+            key = self._candidate(problem, config, "refine")
+            if key is not None:
+                refined_keys.append(key)
+                self.refinement_sources.setdefault(key, set()).update(seed_sources)
+        return refined_keys
 
     def _collect_refinement_keys(
         self,
@@ -534,25 +576,16 @@ class Tuner:
         for seed_index, seed in enumerate(seeds):
             if seed_index > 0 and self.refine is None and self.timings[shape_m, seed] > seed_cutoff:
                 continue
-            seed_config = config_from_key(seed)
-            if self.refine is not None:
-                refinements = list(self.refine(seed_config))
-            else:
-                refinements = []
-                source_names = sorted(self.sources.get(seed, set()) - {"refine"})
-                for source_name in source_names:
-                    source_strategy = self._strategies_by_name.get(source_name)
-                    if source_strategy is not None:
-                        refinements.extend(source_strategy.refine(problem, seed_config))
-            for config in refinements:
-                key = self._candidate(problem, config, "refine")
-                if key is not None:
-                    keys.append(key)
-                    sources = self.sources[seed] - {"refine"}
-                    self.refinement_sources.setdefault(key, set()).update(sources)
+            keys.extend(self._expand_refinement_keys(problem, seed))
         return list(dict.fromkeys(keys))
 
-    def _tune_many(self, shape_ms: Iterable[int], *, refine: bool | None = None) -> dict[int, PointResult]:
+    def _tune_many(
+        self,
+        shape_ms: Iterable[int],
+        *,
+        refine: bool | None = None,
+        publish_points: bool = True,
+    ) -> dict[int, PointResult]:
         use_refine = self.options.refine if refine is None else refine
         ordered_ms = list(dict.fromkeys(shape_ms))
         pending_ms = [shape_m for shape_m in ordered_ms if shape_m not in self.points]
@@ -585,8 +618,7 @@ class Tuner:
                 ranked = ranked_by_m[shape_m]
                 seeds = ranked[: self.options.finalists]
                 refine_keys = self._collect_refinement_keys(shape_m, ranked, firsts_by_m[shape_m])
-                has_extra_keys = len(refine_keys) > len(seeds) or any(key not in seeds for key in refine_keys)
-                if has_extra_keys:
+                if set(refine_keys) - set(seeds):
                     refine_requests.append((shape_m, refine_keys))
             if refine_requests:
                 refined_lists = self._rank_many(refine_requests, require_same_batch=True)
@@ -595,11 +627,17 @@ class Tuner:
                         raise ValueError(f"no valid measured candidates after refinement at M={shape_m}")
                     ranked_by_m[shape_m] = refined
 
+        results: dict[int, PointResult] = {
+            shape_m: self.points[shape_m] for shape_m in ordered_ms if shape_m in self.points
+        }
         for shape_m in pending_ms:
             ranked = ranked_by_m[shape_m]
             finalists = tuple(ranked[: self.options.finalists])
-            self.points[shape_m] = PointResult(shape_m, ranked[0], finalists)
-        return {shape_m: self.points[shape_m] for shape_m in ordered_ms}
+            point = PointResult(shape_m, ranked[0], finalists)
+            results[shape_m] = point
+            if publish_points:
+                self.points[shape_m] = point
+        return {shape_m: results[shape_m] for shape_m in ordered_ms}
 
     def tune(self, shape_m: int) -> PointResult:
         if shape_m in self.points:
@@ -607,44 +645,16 @@ class Tuner:
         self._check_point_budget(shape_m)
         return self._tune_many([shape_m])[shape_m]
 
-    def _probe(self, shape_m: int, keys: Iterable[str]) -> PointResult:
-        """Check existing finalists at an intermediate M without expanding strategies."""
-        if shape_m in self.points:
-            return self.points[shape_m]
-        self._check_point_budget(shape_m)
-        self.probe_ms.add(shape_m)
-        problem = self._problem_at(shape_m)
-        valid = [self._validate_interval_key(problem, key) for key in keys]
-        ranked = self._rank(shape_m, (key for key in valid if key is not None), require_same_batch=True)
-        if not ranked:
-            return self.tune(shape_m)
-        finalists = tuple(ranked[: self.options.finalists])
-        return PointResult(shape_m, ranked[0], finalists)
-
     def _estimate_pending_measurements(
         self,
         requests: list[tuple[int, Iterable[str]]],
         *,
         require_same_batch: bool = False,
     ) -> int:
-        seen_pending: set[tuple[int, tuple[str, ...]]] = set()
-        total_pending = 0
-        for shape_m, keys in requests:
-            unique_keys = tuple(dict.fromkeys(keys))
-            if not unique_keys:
-                continue
-            needs_refresh = self._needs_refresh(shape_m, unique_keys, require_same_batch=require_same_batch)
-            pending = (
-                list(unique_keys)
-                if needs_refresh
-                else [key for key in unique_keys if (shape_m, key) not in self.timings]
-            )
-            if not pending:
-                continue
-            dedup_key = (shape_m, tuple(pending))
-            if dedup_key not in seen_pending:
-                seen_pending.add(dedup_key)
-                total_pending += len(pending)
+        normalized_requests = [(shape_m, tuple(dict.fromkeys(keys))) for shape_m, keys in requests]
+        _, _, total_pending = self._plan_pending_batches(
+            normalized_requests, require_same_batch=require_same_batch
+        )
         return total_pending
 
     def _coalesce_point_assignments(self, grid_ms: list[int], selected_by_m: dict[int, str]) -> None:
@@ -687,22 +697,14 @@ class Tuner:
             lower = shape_m
         return intervals
 
-    def _swap_boundary_configs(
+    def _cross_evaluate_boundaries(
         self,
         min_m: int,
         grid_ms: list[int],
         selected_by_m: dict[int, str],
         *,
-        max_passes: int = 2,
-        refine_wide_gaps: bool = False,
-    ) -> list[int]:
-        """Cross-evaluate neighbor winners across interval transitions.
-
-        At each boundary between adjacent intervals, test both configs on both
-        adjacent grid points in one batch (zero extra compiles). This recovers
-        winning configs not proposed at a neighbor M, absorbs noisy single-point
-        islands, and optionally sharpens wide transitions at their midpoint.
-        """
+        max_passes: int,
+    ) -> None:
         for _ in range(max_passes):
             intervals = self._intervals_from_points(min_m, grid_ms, selected_by_m)
             if len(intervals) <= 1:
@@ -774,12 +776,15 @@ class Tuner:
             if not updated_ms:
                 break
 
-        if not refine_wide_gaps:
-            return grid_ms
-
+    def _probe_wide_boundary_gaps(
+        self,
+        min_m: int,
+        grid_ms: list[int],
+        selected_by_m: dict[int, str],
+    ) -> list[int]:
         intervals = self._intervals_from_points(min_m, grid_ms, selected_by_m)
         mid_requests: list[tuple[int, list[str]]] = []
-        used_points = set(self.probe_ms | self.points.keys())
+        used_points = set(self.probe_ms | self.points.keys() | set(grid_ms))
         planned_measurements = self.measurement_count
         for idx in range(len(intervals) - 1):
             _, _, left_key, left_ms = intervals[idx]
@@ -829,6 +834,27 @@ class Tuner:
 
         return sorted([*grid_ms, *added_ms]) if added_ms else grid_ms
 
+    def _swap_boundary_configs(
+        self,
+        min_m: int,
+        grid_ms: list[int],
+        selected_by_m: dict[int, str],
+        *,
+        max_passes: int = 2,
+        refine_wide_gaps: bool = False,
+    ) -> list[int]:
+        """Cross-evaluate neighbor winners across interval transitions.
+
+        At each boundary between adjacent intervals, test both configs on both
+        adjacent grid points in one batch (zero extra compiles). This recovers
+        winning configs not proposed at a neighbor M, absorbs noisy single-point
+        islands, and optionally sharpens wide transitions at their midpoint.
+        """
+        self._cross_evaluate_boundaries(min_m, grid_ms, selected_by_m, max_passes=max_passes)
+        if not refine_wide_gaps:
+            return grid_ms
+        return self._probe_wide_boundary_gaps(min_m, grid_ms, selected_by_m)
+
     def _refine_intervals(
         self,
         intervals: list[tuple[int, int, str, list[int]]],
@@ -847,25 +873,9 @@ class Tuner:
             rep_ms = list(dict.fromkeys(rep_ms))
 
             rep_problem = self._problem_at(upper)
-            seed_config = config_from_key(winner_key)
-            if self.refine is not None:
-                refinements = list(self.refine(seed_config))
-            else:
-                refinements = []
-                source_names = sorted(self.sources.get(winner_key, set()) - {"refine"})
-                for source_name in source_names:
-                    source_strategy = self._strategies_by_name.get(source_name)
-                    if source_strategy is not None:
-                        refinements.extend(source_strategy.refine(rep_problem, seed_config))
-
-            candidate_keys = [winner_key]
-            for config in refinements:
-                key = self._candidate(rep_problem, config, "refine")
-                if key is not None:
-                    candidate_keys.append(key)
-                    sources = self.sources[winner_key] - {"refine"}
-                    self.refinement_sources.setdefault(key, set()).update(sources)
-            candidate_keys = list(dict.fromkeys(candidate_keys))
+            candidate_keys = list(
+                dict.fromkeys([winner_key, *self._expand_refinement_keys(rep_problem, winner_key)])
+            )
             if len(candidate_keys) <= 1:
                 continue
 
@@ -921,7 +931,7 @@ class Tuner:
             raise ValueError("expected 1 <= min_m <= max_m")
 
         grid_ms = build_range_grid(self.problem, min_m, max_m, self.options, anchors=anchors)
-        coarse = self._tune_many(grid_ms, refine=False)
+        coarse = self._tune_many(grid_ms, refine=False, publish_points=False)
         selected_by_m = {shape_m: coarse[shape_m].selected for shape_m in grid_ms}
 
         self._coalesce_point_assignments(grid_ms, selected_by_m)
@@ -943,5 +953,6 @@ class Tuner:
                 min_m, grid_ms, selected_by_m, max_passes=1, refine_wide_gaps=True
             )
 
+        self.probe_ms.update(grid_ms)
         final_intervals = self._intervals_from_points(min_m, grid_ms, selected_by_m)
         return [(lower, upper, config_from_key(key)) for lower, upper, key, _ in final_intervals]

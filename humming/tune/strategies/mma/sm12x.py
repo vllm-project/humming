@@ -1,8 +1,8 @@
 import math
 from collections.abc import Iterator
+from typing import Any, ClassVar
 
 from humming import dtypes
-from humming.config import GemmType
 from humming.tune.candidate import TuningProblem
 from humming.tune.strategies.mma.base import BaseMmaStrategy
 from humming.utils.math import round_up
@@ -13,9 +13,9 @@ _SM12X_CLEAN_M_STEPS = (8, 16, 24, 32, 48, 64, 80, 96, 128, 160)
 class Sm12xMmaStrategy(BaseMmaStrategy):
     """Dense MMA / MXMMA strategy for Blackwell GeForce/Workstation SM120/121."""
 
-    name = "sm12x_mma"
-    architectures: tuple[int, ...] = (120, 121)
-    evict_l2_ratio: float = 0.20
+    name: ClassVar[str] = "sm12x_mma"
+    architectures: ClassVar[tuple[int, ...]] = (120, 121)
+    evict_l2_ratio: ClassVar[float] = 0.20
 
     @staticmethod
     def _has_supported_dtypes_and_scales(problem: TuningProblem) -> bool:
@@ -57,19 +57,13 @@ class Sm12xMmaStrategy(BaseMmaStrategy):
         has_non_fused_group_weight = layer.is_group_weight_scale and not layer.use_fused_e8m0_scale
         return layer.shape_n >= 64 or not has_non_fused_group_weight
 
-    @staticmethod
-    def _has_supported_accum(problem: TuningProblem) -> bool:
+    @classmethod
+    def _has_supported_accum(cls, problem: TuningProblem) -> bool:
         if not problem.use_f16_accum:
             return True
-        layer = problem.layer_config
-        if layer.use_block_scaled_mma:
+        if problem.layer_config.use_block_scaled_mma:
             return False
-        if layer.a_dtype == dtypes.float16:
-            return True
-        if layer.a_dtype == dtypes.float8e4m3:
-            has_valid_b = layer.b_dtype.is_integer_type or layer.b_dtype.exponent_bits <= 4
-            return layer.c_dtype == dtypes.float16 and has_valid_b
-        return False
+        return cls._has_supported_f16_accum(problem)
 
     @staticmethod
     def _min_block_m(problem: TuningProblem) -> int:
@@ -97,7 +91,7 @@ class Sm12xMmaStrategy(BaseMmaStrategy):
     def _mma_type_str(problem: TuningProblem) -> str:
         return "mxmma" if problem.layer_config.mxmma_supported else "mma"
 
-    def _disallows_stream_k(self, problem: TuningProblem, config: dict) -> bool:
+    def _disallows_stream_k(self, problem: TuningProblem, config: dict[str, Any]) -> bool:
         return config.get("mma_type") == "mxmma" and problem.layer_config.has_zero_point
 
     def is_applicable(self, problem: TuningProblem) -> bool:
@@ -107,7 +101,7 @@ class Sm12xMmaStrategy(BaseMmaStrategy):
             and self._has_supported_accum(problem)
         )
 
-    def _fits_config(self, problem: TuningProblem, config: dict) -> bool:
+    def _fits_config(self, problem: TuningProblem, config: dict[str, Any]) -> bool:
         layer = problem.layer_config
         block, warp = config["block_shape"], config["warp_shape"]
         if any(b % w != 0 for b, w in zip(block, warp, strict=True)):
@@ -121,13 +115,9 @@ class Sm12xMmaStrategy(BaseMmaStrategy):
         if layer.a_dtype.num_bits < 16:
             min_warp_m = self._min_block_m(problem)
             min_warp_k = 32 * self._k_scale(problem)
-            if (
-                warp[0] < min_warp_m
-                or warp[0] % min_warp_m != 0
-                or warp[1] < 16
-                or warp[1] > 64
-                or warp[2] < min_warp_k
-            ):
+            has_valid_warp_m = warp[0] >= min_warp_m and warp[0] % min_warp_m == 0
+            has_valid_warp_nk = 16 <= warp[1] <= 64 and warp[2] >= min_warp_k
+            if not (has_valid_warp_m and has_valid_warp_nk):
                 return False
         accum_div = 64 if problem.use_f16_accum else 32
         accum_regs = ((warp[0] * warp[1]) // accum_div) * (2 if self._has_partial_accum(problem) else 1)
@@ -147,9 +137,7 @@ class Sm12xMmaStrategy(BaseMmaStrategy):
         wn: int,
         wk: int,
         ctas: int,
-        max_stages: int = 8,
-        raster: int | None = None,
-    ) -> dict | None:
+    ) -> dict[str, Any] | None:
         layer = problem.layer_config
         if layer.shape_n % bn != 0 or layer.shape_k % bk != 0:
             return None
@@ -160,76 +148,66 @@ class Sm12xMmaStrategy(BaseMmaStrategy):
         ):
             return None
 
-        use_ws = mode == "WS"
-        use_tma = mode in ("TM", "WS")
+        use_warp_spec = mode == "warp_spec"
+        use_tma = mode in ("tma", "warp_spec")
         math_warps = (bm // wm) * (bn // wn) * (bk // wk)
         if math_warps not in (4, 8):
             return None
-        if use_ws and wk != bk:
+        if use_warp_spec and wk != bk:
             return None
 
         k_iters = math.ceil((layer.shape_k - layer.pad_shape_k) / bk)
-        top_stages = max(2, min(max_stages, k_iters))
+        top_stages = max(2, min(8, k_iters))
         mma_type = self._mma_type_str(problem)
         evict_weights = self._default_evict_weights(problem, bm)
-        check_raster = 1 if raster is None else raster
         is_a16 = layer.a_dtype.num_bits == 16
         is_plain_mxfp8 = (
-            not use_ws
+            not use_warp_spec
             and layer.mxmma_supported
             and layer.is_group_input_scale
             and layer.a_dtype.num_bits == 8
         )
-        cap_unroll = is_plain_mxfp8 and (wk == 64 or wn == 64)
+        should_cap_unroll = is_plain_mxfp8 and (wk == 64 or wn == 64)
 
-        use_tma_c = use_tma and problem.gemm_type != GemmType.INDEXED and bm >= 32
-        default_oc = 32 if (use_ws and not is_a16 and bm >= 64 and bn >= 128) else 0
-        reuse_order = (
-            ("last_stage", "all_stages", "none")
-            if (use_ws and (layer.is_group_input_scale or layer.mxmma_supported))
-            else (("all_stages", "last_stage", "none") if use_ws else ("all_stages",))
-        )
+        use_tma_c = use_tma and bm >= 32
+        default_chunk_rows = 32 if (use_warp_spec and not is_a16 and bm >= 64 and bn >= 128) else 0
+        if not use_warp_spec:
+            reuse_order: tuple[str, ...] = ("all_stages",)
+        elif layer.is_group_input_scale or layer.mxmma_supported:
+            reuse_order = ("last_stage", "all_stages", "none")
+        else:
+            reuse_order = ("all_stages", "last_stage", "none")
 
-        extra_fields: dict = {}
-        if use_ws:
+        extra_fields: dict[str, Any] = {}
+        if use_warp_spec:
             extra_fields["producer_registers"] = 24 if is_a16 else 40
         if use_tma and layer.is_group_input_scale:
             extra_fields["use_tma_as"] = bool(problem.use_m_major_input_scale)
 
         for reuse in reuse_order:
-            for cur_stg in range(top_stages, 1, -1):
-                unroll = 1 if cap_unroll else cur_stg
-                cfg = {
+            for num_stages in range(top_stages, 1, -1):
+                unroll = 1 if should_cap_unroll else num_stages
+                candidate = {
                     "mma_type": mma_type,
                     "block_shape": (bm, bn, bk),
                     "warp_shape": (wm, wn, wk),
                     "num_ctas_per_sm": ctas,
-                    "num_stages": cur_stg,
-                    "output_chunk_rows": default_oc,
+                    "num_stages": num_stages,
+                    "output_chunk_rows": default_chunk_rows,
                     "evict_weights_first": evict_weights,
-                    "raster_group_m": check_raster,
+                    "raster_group_m": 1,
                     "producer_stage_unroll": unroll,
                     "consumer_stage_unroll": unroll,
                     "use_tma": use_tma,
                     "use_tma_c": use_tma_c,
-                    "use_warp_spec": use_ws,
+                    "use_warp_spec": use_warp_spec,
                     "smem_reuse_mode": reuse,
                 } | extra_fields
-                if self._fits_config(problem, cfg):
-                    return cfg | {"raster_group_m": raster}
+                if self._fits_config(problem, candidate):
+                    return candidate | {"raster_group_m": None}
         return None
 
-    @staticmethod
-    def _has_partial_accum(problem: TuningProblem) -> bool:
-        layer = problem.layer_config
-        if layer.a_dtype.num_bits >= 16 or layer.use_block_scaled_mma:
-            return False
-        has_group_weight = (
-            layer.is_group_weight_scale or layer.is_block_weight_scale
-        ) and not layer.use_fused_e8m0_scale
-        return bool(layer.is_group_input_scale or has_group_weight)
-
-    def _score_sm12x_config(self, problem: TuningProblem, config: dict) -> float:
+    def _score_sm12x_config(self, problem: TuningProblem, config: dict[str, Any]) -> float:
         """Physical SM-cycle latency estimator for SM120/121 MMA/MXMMA (smaller = faster)."""
         layer, device = problem.layer_config, problem.device
         assert device.num_sms is not None
@@ -249,7 +227,7 @@ class Sm12xMmaStrategy(BaseMmaStrategy):
 
         warps_m = bm // wm
         math_warps = warps_m * (bn // wn) * (bk // wk)
-        tiles, _, _, _ = self._tile_geometry(problem, config)
+        tiles, _, _ = self._tile_geometry(problem, config)
         active_ctas = ctas if use_sk else min(ctas, max(1, math.ceil(tiles / device.num_sms)))
         total_warps = math_warps * active_ctas
 
@@ -305,10 +283,10 @@ class Sm12xMmaStrategy(BaseMmaStrategy):
     def _iter_plain_warps(
         self, problem: TuningProblem, bm: int, bn: int, bk: int, min_wk: int
     ) -> list[tuple[int, int, int]]:
-        is_bi = problem.use_batch_invariant
+        is_batch_invariant = problem.use_batch_invariant
         min_bm = self._min_block_m(problem)
         half_k = bk // 2
-        can_split_k = not is_bi and half_k >= min_wk
+        can_split_k = not is_batch_invariant and half_k >= min_wk
         warps: list[tuple[int, int, int]] = []
         if bn == 256:
             if bm >= 128 and bm % (2 * min_bm) == 0:
@@ -362,7 +340,7 @@ class Sm12xMmaStrategy(BaseMmaStrategy):
                     warps.append((bm // 2, 32, bk))
         return list(dict.fromkeys(warps))
 
-    def _build_candidate_pool(self, problem: TuningProblem) -> list[dict]:
+    def _build_candidate_pool(self, problem: TuningProblem) -> list[dict[str, Any]]:
         layer, device = problem.layer_config, problem.device
         assert device.num_sms is not None
         shape_m = problem.shape_m
@@ -386,10 +364,10 @@ class Sm12xMmaStrategy(BaseMmaStrategy):
             step = 16 if rows >= 16 or min_bm >= 16 else 8
             return min(max_bm, max(min_bm, round_up(rows, step)))
 
-        pool: list[dict] = []
+        pool: list[dict[str, Any]] = []
         seen_keys: set[tuple] = set()
 
-        def push_tile(tile: dict | None) -> None:
+        def append_if_no_multi_cta_spill(tile: dict[str, Any] | None) -> None:
             if tile is None:
                 return
             if (
@@ -397,13 +375,7 @@ class Sm12xMmaStrategy(BaseMmaStrategy):
                 and self._mma_spill_excess(problem, tile, has_partial=has_partial) > 0
             ):
                 return
-            schedules = self._get_schedules(problem, tile)
-            for use_sk in schedules:
-                cfg = self._apply_schedule(problem, tile, use_sk)
-                key = self._config_key(cfg)
-                if key not in seen_keys:
-                    seen_keys.add(key)
-                    pool.append(cfg)
+            self._append_scheduled_tile(problem, tile, pool, seen_keys)
 
         for bn in (64, 128, 256):
             if layer.shape_n % bn != 0:
@@ -422,7 +394,7 @@ class Sm12xMmaStrategy(BaseMmaStrategy):
                 clean_steps=_SM12X_CLEAN_M_STEPS,
             )
             for bm in block_ms:
-                plain_modes = ("PL", "TM") if bm <= 64 else ("PL",)
+                plain_modes = ("plain", "tma") if bm <= 64 else ("plain",)
                 plain_ctas = (
                     (4, 2, 1) if (bm <= 32 and bn == 64) else ((2, 1) if (bm <= 96 or bn <= 128) else (1,))
                 )
@@ -431,7 +403,7 @@ class Sm12xMmaStrategy(BaseMmaStrategy):
                         for mode in plain_modes:
                             for wm, wn, wk in self._iter_plain_warps(problem, bm, bn, bk, min_wk_plain):
                                 for ctas in plain_ctas:
-                                    push_tile(
+                                    append_if_no_multi_cta_spill(
                                         self._make_tile(
                                             problem,
                                             mode=mode,
@@ -448,10 +420,10 @@ class Sm12xMmaStrategy(BaseMmaStrategy):
                         ws_ctas = (2, 1) if (bm <= 128 and (bn <= 128 or bm <= 64)) else (1,)
                         for wm, wn, wk in self._iter_ws_warps(problem, bm, bn, bk):
                             for ctas in ws_ctas:
-                                push_tile(
+                                append_if_no_multi_cta_spill(
                                     self._make_tile(
                                         problem,
-                                        mode="WS",
+                                        mode="warp_spec",
                                         bm=bm,
                                         bn=bn,
                                         bk=bk,
@@ -463,7 +435,7 @@ class Sm12xMmaStrategy(BaseMmaStrategy):
                                 )
         return pool
 
-    def propose(self, problem: TuningProblem) -> Iterator[dict]:
+    def propose(self, problem: TuningProblem) -> Iterator[dict[str, Any]]:
         if not self.is_applicable(problem):
             return
         pool = self._build_candidate_pool(problem)
@@ -473,8 +445,8 @@ class Sm12xMmaStrategy(BaseMmaStrategy):
         device = problem.device
         assert device.num_sms is not None
 
-        def regime_key(cfg: dict) -> tuple:
-            tiles, _, _, _ = self._tile_geometry(problem, cfg)
+        def get_regime_key(cfg: dict[str, Any]) -> tuple:
+            tiles, _, _ = self._tile_geometry(problem, cfg)
             eff_cta = cfg["num_ctas_per_sm"] if (cfg["use_stream_k"] or tiles > device.num_sms) else 1
             return (
                 cfg["block_shape"],
@@ -485,7 +457,7 @@ class Sm12xMmaStrategy(BaseMmaStrategy):
 
         selected = self._select_diverse_top_k(
             scored,
-            regime_key_fn=regime_key,
+            regime_key_fn=get_regime_key,
             axis_fn=lambda cfg: bool(cfg.get("use_warp_spec", False)),
             top_k=self.max_candidates,
             diverse_prefix=4,
@@ -493,7 +465,7 @@ class Sm12xMmaStrategy(BaseMmaStrategy):
         )
         yield from selected
 
-    def refine(self, problem: TuningProblem, config: dict) -> Iterator[dict]:
+    def refine(self, problem: TuningProblem, config: dict[str, Any]) -> Iterator[dict[str, Any]]:
         if not self.is_applicable(problem):
             return
         layer, device = problem.layer_config, problem.device
@@ -505,10 +477,10 @@ class Sm12xMmaStrategy(BaseMmaStrategy):
         m_tiles = math.ceil(problem.shape_m / block_m)
         n_tiles = math.ceil(shape_n / block_n)
         k_iters = math.ceil(shape_k / block_k)
-        is_ws = bool(config.get("use_warp_spec", False))
+        is_warp_spec = bool(config.get("use_warp_spec", False))
         seen = {self._config_key(config)}
 
-        def valid(candidate: dict) -> dict | None:
+        def validate(candidate: dict[str, Any]) -> dict[str, Any] | None:
             key = self._config_key(candidate)
             if key in seen or not self._fits_config(problem, candidate):
                 return None
@@ -516,20 +488,23 @@ class Sm12xMmaStrategy(BaseMmaStrategy):
             return candidate
 
         if self._can_flip_stream_k_in_refine(problem, config):
-            flipped = valid(self._apply_schedule(problem, config, not config["use_stream_k"]))
+            flipped = validate(self._apply_schedule(problem, config, not config["use_stream_k"]))
             if flipped is not None:
                 yield flipped
 
         is_plain_mxfp8 = (
-            not is_ws and layer.mxmma_supported and layer.is_group_input_scale and layer.a_dtype.num_bits == 8
+            not is_warp_spec
+            and layer.mxmma_supported
+            and layer.is_group_input_scale
+            and layer.a_dtype.num_bits == 8
         )
-        cap_unroll = is_plain_mxfp8 and (warp_k == 64 or warp_n == 64)
+        should_cap_unroll = is_plain_mxfp8 and (warp_k == 64 or warp_n == 64)
         max_stages = min(8, max(2, k_iters))
         for delta in (1, -1):
             next_stages = config["num_stages"] + delta
             if 2 <= next_stages <= max_stages:
-                next_unroll = 1 if cap_unroll else next_stages
-                staged = valid(
+                next_unroll = 1 if should_cap_unroll else next_stages
+                staged = validate(
                     config
                     | {
                         "num_stages": next_stages,
@@ -540,79 +515,63 @@ class Sm12xMmaStrategy(BaseMmaStrategy):
                 if staged is not None:
                     yield staged
 
-        # Residency toggle (catches c=1 <-> c=2 occupancy wins on SM120/121).
+        # Toggle per-SM CTA residency to explore higher or lower occupancy.
         for delta in (1, -1):
-            next_cta = config["num_ctas_per_sm"] + delta
-            if 1 <= next_cta <= (2 if block_m >= 64 else 4):
-                cta_base = config | {"num_ctas_per_sm": next_cta, "raster_group_m": None}
-                cta_cfg = valid(self._apply_schedule(problem, cta_base, config["use_stream_k"]))
+            next_ctas = config["num_ctas_per_sm"] + delta
+            if 1 <= next_ctas <= (2 if block_m >= 64 else 4):
+                cta_base = config | {"num_ctas_per_sm": next_ctas, "raster_group_m": None}
+                cta_cfg = validate(self._apply_schedule(problem, cta_base, config["use_stream_k"]))
                 if cta_cfg is not None:
                     yield cta_cfg
 
-        if is_ws:
-            # Verified WS knobs: producer_registers (+3-11%), smem_reuse_mode (+4-11%), output_chunk (+6%).
-            cur_pr = config.get("producer_registers", 40)
-            for alt_pr in (24, 32, 56, 40):
-                if alt_pr == cur_pr:
+        if is_warp_spec:
+            current_producer_regs = config.get("producer_registers", 40)
+            for next_producer_regs in (24, 32, 56, 40):
+                if next_producer_regs == current_producer_regs:
                     continue
-                pr_cfg = valid(config | {"producer_registers": alt_pr})
-                if pr_cfg is not None:
-                    yield pr_cfg
+                producer_regs_cfg = validate(config | {"producer_registers": next_producer_regs})
+                if producer_regs_cfg is not None:
+                    yield producer_regs_cfg
 
-            cur_reuse = config.get("smem_reuse_mode", "last_stage")
+            current_reuse = config.get("smem_reuse_mode", "last_stage")
             for alt_reuse in ("all_stages", "none", "last_stage"):
-                if alt_reuse == cur_reuse:
+                if alt_reuse == current_reuse:
                     continue
-                reuse_cfg = valid(config | {"smem_reuse_mode": alt_reuse})
+                reuse_cfg = validate(config | {"smem_reuse_mode": alt_reuse})
                 if reuse_cfg is not None:
                     yield reuse_cfg
 
-        if config["num_stages"] >= 3 and not cap_unroll:
-            for alt_pu in (1, 2):
-                if alt_pu != config.get("producer_stage_unroll"):
-                    pu_cfg = valid(config | {"producer_stage_unroll": alt_pu})
-                    if pu_cfg is not None:
-                        yield pu_cfg
+        if config["num_stages"] >= 3 and not should_cap_unroll:
+            for alt_producer_unroll in (1, 2):
+                if alt_producer_unroll != config.get("producer_stage_unroll"):
+                    unroll_cfg = validate(config | {"producer_stage_unroll": alt_producer_unroll})
+                    if unroll_cfg is not None:
+                        yield unroll_cfg
 
         if block_m >= 32:
-            cur_oc = config.get("output_chunk_rows", 0)
-            for alt_oc in (0, 32, 64):
-                if alt_oc == cur_oc or alt_oc > block_m:
+            current_chunk_rows = config.get("output_chunk_rows", 0)
+            for alt_chunk_rows in (0, 32, 64):
+                if alt_chunk_rows == current_chunk_rows or alt_chunk_rows > block_m:
                     continue
-                oc_cfg = valid(config | {"output_chunk_rows": alt_oc})
-                if oc_cfg is not None:
-                    yield oc_cfg
+                chunk_cfg = validate(config | {"output_chunk_rows": alt_chunk_rows})
+                if chunk_cfg is not None:
+                    yield chunk_cfg
 
-        l2_bytes = device.l2_cache_size or 0
-        weight_bytes = shape_n * shape_k * (layer.b_dtype.num_bits / 8.0)
-        can_flip_evict = m_tiles <= 4 and (
-            not l2_bytes or weight_bytes > 0.15 * l2_bytes or config["evict_weights_first"]
-        )
-        if can_flip_evict:
-            evicted = valid(config | {"evict_weights_first": not config["evict_weights_first"]})
+        if self._can_flip_evict_weights(problem, config, m_tiles=m_tiles, max_m_tiles=4):
+            evicted = validate(config | {"evict_weights_first": not config["evict_weights_first"]})
             if evicted is not None:
                 yield evicted
 
         for raster in self._iter_refine_rasters(problem, config, m_groups=m_tiles, n_groups=n_tiles):
-            raster_cfg = valid(config | {"raster_group_m": raster})
+            raster_cfg = validate(config | {"raster_group_m": raster})
             if raster_cfg is not None:
                 yield raster_cfg
-
-
-class Sm120MmaStrategy(Sm12xMmaStrategy):
-    name = "sm120_mma"
-    architectures = (120,)
-
-
-class Sm121MmaStrategy(Sm12xMmaStrategy):
-    name = "sm121_mma"
-    architectures = (121,)
 
 
 class BatchInvariantSm12xMmaStrategy(Sm12xMmaStrategy):
     """Batch-invariant Dense MMA/MXMMA strategy for Blackwell GeForce/Workstation SM120/121."""
 
-    name = "sm12x_batch_invariant_mma"
+    name: ClassVar[str] = "sm12x_batch_invariant_mma"
 
     def is_applicable(self, problem: TuningProblem) -> bool:
         return (
@@ -621,10 +580,10 @@ class BatchInvariantSm12xMmaStrategy(Sm12xMmaStrategy):
             and self._has_supported_accum(problem)
         )
 
-    def _disallows_stream_k(self, problem: TuningProblem, config: dict) -> bool:
+    def _disallows_stream_k(self, problem: TuningProblem, config: dict[str, Any]) -> bool:
         return True
 
-    def _fits_config(self, problem: TuningProblem, config: dict) -> bool:
+    def _fits_config(self, problem: TuningProblem, config: dict[str, Any]) -> bool:
         block, warp = config["block_shape"], config["warp_shape"]
         if config.get("use_stream_k", False) or warp[2] != block[2]:
             return False

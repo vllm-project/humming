@@ -36,6 +36,8 @@ class DeviceProfile:
                 raise ValueError(f"{name} must be positive")
         if self.max_smem_per_sm is not None and self.max_smem_per_sm <= 0:
             raise ValueError("max_smem_per_sm must be positive")
+        if self.l2_cache_size < 0:
+            raise ValueError("l2_cache_size must be nonnegative")
         if self.reserved_smem_per_block < 0:
             raise ValueError("reserved_smem_per_block must be nonnegative")
         if not math.isfinite(self.memory_bandwidth_gbps) or self.memory_bandwidth_gbps < 0:
@@ -273,12 +275,8 @@ def _config_bool(
     config: Mapping[str, Any],
     name: str,
     default: bool,
-    *,
-    allow_none: bool = False,
 ) -> bool:
     value = config.get(name, default)
-    if value is None and allow_none:
-        return default
     if not isinstance(value, bool):
         raise ValueError(f"{name} must be a boolean")
     return value

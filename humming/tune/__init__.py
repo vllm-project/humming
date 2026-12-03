@@ -58,8 +58,10 @@ def get_heuristics_class(device: int | torch.device | None = None) -> type[Devic
     return heuristics_map[sm_version_base]
 
 
-def _can_load_row_major_input_scale_with_tma(config: dict, layer_config: LayerConfig) -> bool:
-    if config.get("mma_type") != MmaType.UMMA.value or not layer_config.is_group_input_scale:
+def can_load_row_major_input_scale_with_tma(config: dict, layer_config: LayerConfig) -> bool:
+    mma_type = config.get("mma_type")
+    is_umma = mma_type in (MmaType.UMMA, MmaType.UMMA.value)
+    if not is_umma or not layer_config.is_group_input_scale:
         return False
     scale_words = 4 * layer_config.input_scale_group_size
     block_k = config["block_shape"][2]
@@ -76,7 +78,7 @@ def _apply_input_scale_tma(
     use_tma = config.get("use_tma", False)
     if not use_tma or layer_config.input_scale_group_size == 0 or gemm_type == GemmType.INDEXED:
         return
-    can_use_tma = use_m_major_input_scale or _can_load_row_major_input_scale_with_tma(config, layer_config)
+    can_use_tma = use_m_major_input_scale or can_load_row_major_input_scale_with_tma(config, layer_config)
     if can_use_tma:
         config["use_tma_as"] = True
 

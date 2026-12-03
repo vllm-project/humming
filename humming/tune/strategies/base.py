@@ -1,6 +1,6 @@
 from abc import ABC, abstractmethod
 from collections.abc import Iterable
-from typing import ClassVar
+from typing import Any, ClassVar
 
 from humming.config import MmaType
 from humming.tune.candidate import TuningProblem
@@ -15,9 +15,9 @@ class Strategy(ABC):
         raise NotImplementedError
 
     @abstractmethod
-    def propose(self, problem: TuningProblem) -> Iterable[dict]:
+    def propose(self, problem: TuningProblem) -> Iterable[dict[str, Any]]:
         raise NotImplementedError
 
     @abstractmethod
-    def refine(self, problem: TuningProblem, config: dict) -> Iterable[dict]:
+    def refine(self, problem: TuningProblem, config: dict[str, Any]) -> Iterable[dict[str, Any]]:
         raise NotImplementedError

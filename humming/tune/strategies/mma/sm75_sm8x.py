@@ -1,25 +1,23 @@
 import math
 from collections.abc import Iterator
+from typing import Any, ClassVar
 
 from humming import dtypes
-from humming.config import GemmType, TuningConfig
-from humming.config.mma import get_register_budget_error
 from humming.tune.candidate import TuningProblem
 from humming.tune.strategies.mma.base import BaseMmaStrategy
 from humming.utils.math import round_up
-from humming.utils.smem import estimate_smem_size_layer
 
 _CLEAN_M_STEPS = (8, 16, 32, 48, 64, 80, 96, 112, 128)
 
 
 class Sm75Sm8xMmaStrategy(BaseMmaStrategy):
-    architectures: tuple[int, ...] = (75, 80, 86, 87, 89)
+    architectures: ClassVar[tuple[int, ...]] = (75, 80, 86, 87, 89)
 
     def is_applicable(self, problem: TuningProblem) -> bool:
         return (
             self._is_dense_device_match(problem, batch_invariant=False)
             and self._has_supported_dtypes_and_scales(problem)
-            and self._has_supported_accum(problem)
+            and self._has_supported_f16_accum(problem)
         )
 
     def _has_supported_dtypes_and_scales(self, problem: TuningProblem) -> bool:
@@ -77,64 +75,9 @@ class Sm75Sm8xMmaStrategy(BaseMmaStrategy):
         return layer.shape_n >= 64 or not has_non_fused_group_weight
 
     @staticmethod
-    def _has_partial_accum(problem: TuningProblem) -> bool:
-        layer = problem.layer_config
-        if layer.a_dtype.num_bits >= 16 or layer.use_block_scaled_mma:
-            return False
-        has_group_weight = (
-            layer.is_group_weight_scale or layer.is_block_weight_scale
-        ) and not layer.use_fused_e8m0_scale
-        return bool(layer.is_group_input_scale or has_group_weight)
-
-    @staticmethod
-    def _has_supported_accum(problem: TuningProblem) -> bool:
-        if not problem.use_f16_accum:
-            return True
-        layer = problem.layer_config
-        if layer.a_dtype == dtypes.float16:
-            return True
-        return (
-            layer.a_dtype == dtypes.float8e4m3
-            and layer.c_dtype == dtypes.float16
-            and (layer.b_dtype.is_integer_type or layer.b_dtype.exponent_bits <= 4)
-        )
-
-    @staticmethod
     def _min_block_m(problem: TuningProblem) -> int:
         a_dtype = problem.layer_config.a_dtype
         return 16 if a_dtype.is_floating_point_type and a_dtype.num_bits < 16 else 8
-
-    def _fits_resources(self, problem: TuningProblem, config: dict) -> bool:
-        device = problem.device
-        block, warp = config["block_shape"], config["warp_shape"]
-        warps = math.prod(size // part for size, part in zip(block, warp, strict=True))
-        if warps * 32 * config["num_ctas_per_sm"] > device.max_threads_per_sm:
-            return False
-        shared = estimate_smem_size_layer(
-            problem.layer_config,
-            block,
-            GemmType.DENSE,
-            config["num_stages"],
-            warp_shape=warp,
-            output_chunk_rows=config["output_chunk_rows"],
-            mma_accum_bits=16 if problem.use_f16_accum else 32,
-        )
-        if shared > device.max_smem_size:
-            return False
-        if config["num_ctas_per_sm"] == 1:
-            return shared <= device.resident_smem_size
-        resident = (shared + device.reserved_smem_per_block) * config["num_ctas_per_sm"]
-        return resident <= device.resident_smem_size
-
-    def _has_register_error(self, problem: TuningProblem, config: dict) -> bool:
-        fields = {key: value for key, value in config.items() if key != "num_sms"}
-        error = get_register_budget_error(
-            problem.layer_config,
-            TuningConfig(**fields),
-            use_f16_accum=problem.use_f16_accum,
-            registers_per_sm=problem.device.max_registers_per_sm,
-        )
-        return error is not None
 
     def _make_tile(
         self,
@@ -147,7 +90,7 @@ class Sm75Sm8xMmaStrategy(BaseMmaStrategy):
         wn: int,
         wk: int,
         ctas: int,
-    ) -> dict | None:
+    ) -> dict[str, Any] | None:
         layer = problem.layer_config
         if layer.shape_n % bn != 0 or layer.shape_k % bk != 0:
             return None
@@ -161,25 +104,25 @@ class Sm75Sm8xMmaStrategy(BaseMmaStrategy):
         evict_weights = self._default_evict_weights(problem, bm)
 
         # Prefer the deepest pipeline that fits SMEM, using output_chunk_rows=32 only when needed.
-        for cur_stg in range(top_stages, 1, -1):
-            for oc in (0, 32):
-                cfg = {
+        for num_stages in range(top_stages, 1, -1):
+            for output_chunk_rows in (0, 32):
+                candidate = {
                     "mma_type": "mma",
                     "block_shape": (bm, bn, bk),
                     "warp_shape": (wm, wn, wk),
                     "num_ctas_per_sm": ctas,
-                    "num_stages": cur_stg,
-                    "output_chunk_rows": oc,
+                    "num_stages": num_stages,
+                    "output_chunk_rows": output_chunk_rows,
                     "evict_weights_first": evict_weights,
                     "raster_group_m": 1,
-                    "producer_stage_unroll": cur_stg,
-                    "consumer_stage_unroll": cur_stg,
+                    "producer_stage_unroll": num_stages,
+                    "consumer_stage_unroll": num_stages,
                 }
-                if self._fits_resources(problem, cfg) and not self._has_register_error(problem, cfg):
-                    return cfg | {"raster_group_m": None}
+                if self._fits_tuning_resources(problem, candidate):
+                    return candidate | {"raster_group_m": None}
         return None
 
-    def _score_config(self, problem: TuningProblem, config: dict) -> float:
+    def _score_config(self, problem: TuningProblem, config: dict[str, Any]) -> float:
         """Physical SM-cycle latency estimator for SM75/SM8x MMA (smaller = faster)."""
         layer, device = problem.layer_config, problem.device
         assert device.num_sms is not None
@@ -195,17 +138,20 @@ class Sm75Sm8xMmaStrategy(BaseMmaStrategy):
 
         warps_m = bm // wm
         math_warps = warps_m * (bn // wn) * (bk // wk)
-        tiles, _, _, _ = self._tile_geometry(problem, config)
+        tiles, _, _ = self._tile_geometry(problem, config)
         active_ctas = ctas if use_sk else min(ctas, max(1, math.ceil(tiles / device.num_sms)))
         total_warps = math_warps * active_ctas
 
         sat_warps = (device.max_threads_per_sm // 32) / 4.0
         occ_ratio = total_warps / max(1.0, sat_warps)
-        occ_factor = (
-            1.0
-            if occ_ratio >= 1.0
-            else (1.08 if occ_ratio >= 0.75 else (1.24 if occ_ratio >= 0.50 else 1.55))
-        )
+        if occ_ratio >= 1.0:
+            occ_factor = 1.0
+        elif occ_ratio >= 0.75:
+            occ_factor = 1.08
+        elif occ_ratio >= 0.50:
+            occ_factor = 1.24
+        else:
+            occ_factor = 1.55
         per_cta_eff = 1.75 if math_warps < 4 else 1.0
         mem_warp_eff = per_cta_eff * (1.0 if total_warps >= 8 else (1.12 if total_warps >= 4 else 1.32))
         alu_warp_eff = min(1.0, total_warps / 4.0) / per_cta_eff
@@ -250,7 +196,53 @@ class Sm75Sm8xMmaStrategy(BaseMmaStrategy):
             epilogue_base_clk=150.0,
         )
 
-    def _propose_scheme_c(self, problem: TuningProblem, *, batch_invariant: bool) -> Iterator[dict]:
+    @staticmethod
+    def _iter_candidate_warps(
+        *,
+        bm: int,
+        bn: int,
+        bk: int,
+        a_bits: int,
+        k_scale: int,
+        batch_invariant: bool,
+    ) -> list[tuple[int, int, int]]:
+        wm_main = 64 if bm == 128 else bm
+        min_wk = 32 * k_scale
+        half_k = bk // 2
+        can_split_k = not batch_invariant and half_k >= min_wk
+        warps: list[tuple[int, int, int]] = []
+
+        if bn == 256:
+            warps.append((wm_main, 64, bk))
+            if a_bits < 16 and bm <= 96:
+                warps.append((bm, 32, bk))
+        elif bn == 128:
+            warps.append((wm_main, 32, bk))
+            warps.append((wm_main, 64, bk))
+            if bm <= 96 and a_bits < 16:
+                warps.append((bm, 16, bk))
+            if can_split_k and bk >= 128 * k_scale:
+                warps.append((wm_main, 64, half_k))
+                if a_bits < 16:
+                    warps.append((wm_main, 32, half_k))
+        else:  # bn == 64
+            if a_bits < 16:
+                warps.append((wm_main, 16, bk))
+            if can_split_k and bk >= 128 * k_scale:
+                warps.append((bm, 64, min_wk))
+            if bm >= 32 and bm % 32 == 0:
+                warps.append((bm // 2, 32, bk))
+            warps.append((wm_main, 32, bk))
+            if can_split_k:
+                if a_bits < 16 and bm <= 64:
+                    warps.append((bm, 16, half_k))
+                warps.append((bm, 32, half_k))
+                warps.append((bm, 64, half_k))
+        return list(dict.fromkeys(warps))
+
+    def _propose_candidates(
+        self, problem: TuningProblem, *, batch_invariant: bool
+    ) -> Iterator[dict[str, Any]]:
         layer, device = problem.layer_config, problem.device
         assert device.num_sms is not None
         shape_m = problem.shape_m
@@ -271,7 +263,7 @@ class Sm75Sm8xMmaStrategy(BaseMmaStrategy):
             and self._is_depth_aligned_to_scales(problem, bk_a16 * k_scale)
             and (
                 not (batch_invariant and has_partial)
-                or BatchInvariantSm75Sm8xMmaStrategy._bi_partial_accum_depth_ok(problem, bk_a16 * k_scale)
+                or self._is_bi_partial_accum_depth_valid(problem, bk_a16 * k_scale)
             )
         ]
         if not bks:
@@ -281,21 +273,11 @@ class Sm75Sm8xMmaStrategy(BaseMmaStrategy):
             step = 16 if (rows >= 16 or min_bm >= 16) else 8
             return min(128, max(min_bm, round_up(rows, step)))
 
-        pool: list[dict] = []
+        pool: list[dict[str, Any]] = []
         seen_keys: set[tuple] = set()
-
-        def push_tile(tile: dict | None) -> None:
-            if tile is None:
-                return
-            schedules = [False] if batch_invariant else self._get_schedules(problem, tile)
-            for use_sk in schedules:
-                cfg = self._apply_schedule(problem, tile, use_sk)
-                key = self._config_key(cfg)
-                if key not in seen_keys:
-                    seen_keys.add(key)
-                    pool.append(cfg)
-
+        fixed_schedules = (False,) if batch_invariant else None
         max_accum_regs = 96 if (has_partial and b_bits < 8 and is_large_smem) else 128
+
         for bn in (64, 128, 256):
             if layer.shape_n % bn != 0:
                 continue
@@ -314,7 +296,6 @@ class Sm75Sm8xMmaStrategy(BaseMmaStrategy):
             if not batch_invariant and shape_m <= 37 and bn <= 128 and min_bm not in block_ms:
                 block_ms = [min_bm, *block_ms]
             for bm in block_ms:
-                wm_main = 64 if bm == 128 else bm
                 if bm <= 48 and bn <= 128:
                     cta_opts: tuple[int, ...] = (1, 2, 3, 4)
                 elif bm <= 64 and bn <= 128:
@@ -325,39 +306,15 @@ class Sm75Sm8xMmaStrategy(BaseMmaStrategy):
                     cta_opts = (1,)
 
                 for bk in bks:
-                    warps: list[tuple[int, int, int]] = []
-                    min_wk = 32 * k_scale
-                    half_k = bk // 2
-                    can_split_k = not batch_invariant and half_k >= min_wk
-
-                    if bn == 256:
-                        warps.append((wm_main, 64, bk))
-                        if a_bits < 16 and bm <= 96:
-                            warps.append((bm, 32, bk))
-                    elif bn == 128:
-                        warps.append((wm_main, 32, bk))
-                        warps.append((wm_main, 64, bk))
-                        if bm <= 96 and a_bits < 16:
-                            warps.append((bm, 16, bk))
-                        if can_split_k and bk >= 128 * k_scale:
-                            warps.append((wm_main, 64, half_k))
-                            if a_bits < 16:
-                                warps.append((wm_main, 32, half_k))
-                    else:  # bn == 64
-                        if a_bits < 16:
-                            warps.append((wm_main, 16, bk))
-                        if can_split_k and bk >= 128 * k_scale:
-                            warps.append((bm, 64, min_wk))
-                        if bm >= 32 and bm % 32 == 0:
-                            warps.append((bm // 2, 32, bk))
-                        warps.append((wm_main, 32, bk))
-                        if can_split_k:
-                            if a_bits < 16 and bm <= 64:
-                                warps.append((bm, 16, half_k))
-                            warps.append((bm, 32, half_k))
-                            warps.append((bm, 64, half_k))
-
-                    for wm, wn, wk in dict.fromkeys(warps):
+                    warps = self._iter_candidate_warps(
+                        bm=bm,
+                        bn=bn,
+                        bk=bk,
+                        a_bits=a_bits,
+                        k_scale=k_scale,
+                        batch_invariant=batch_invariant,
+                    )
+                    for wm, wn, wk in warps:
                         math_warps = (bm // wm) * (bn // wn) * (bk // wk)
                         accum_regs = (wm * wn) // (64 if problem.use_f16_accum else 32)
                         total_accum = accum_regs * (2 if has_partial else 1)
@@ -372,22 +329,25 @@ class Sm75Sm8xMmaStrategy(BaseMmaStrategy):
                             )
                             if ctas >= 2 and needed_regs >= avail_regs:
                                 continue
-                            push_tile(
-                                self._make_tile(problem, bm=bm, bn=bn, bk=bk, wm=wm, wn=wn, wk=wk, ctas=ctas)
+                            tile = self._make_tile(
+                                problem, bm=bm, bn=bn, bk=bk, wm=wm, wn=wn, wk=wk, ctas=ctas
+                            )
+                            self._append_scheduled_tile(
+                                problem, tile, pool, seen_keys, schedules=fixed_schedules
                             )
 
         if not pool:
             return
         scored = [(self._score_config(problem, cfg), cfg) for cfg in pool]
 
-        def regime_key(cfg: dict) -> tuple:
-            tiles, _, _, _ = self._tile_geometry(problem, cfg)
+        def get_regime_key(cfg: dict[str, Any]) -> tuple:
+            tiles, _, _ = self._tile_geometry(problem, cfg)
             eff_cta = cfg["num_ctas_per_sm"] if (cfg["use_stream_k"] or tiles > device.num_sms) else 1
             return (cfg["block_shape"], bool(cfg["use_stream_k"]), eff_cta)
 
         ranked = self._select_diverse_top_k(
             scored,
-            regime_key_fn=regime_key,
+            regime_key_fn=get_regime_key,
             axis_fn=lambda cfg: (bool(cfg["use_stream_k"]), cfg["block_shape"][1] >= 128),
             top_k=self.max_candidates,
             diverse_prefix=4,
@@ -395,12 +355,12 @@ class Sm75Sm8xMmaStrategy(BaseMmaStrategy):
         )
         yield from ranked
 
-    def propose(self, problem: TuningProblem) -> Iterator[dict]:
+    def propose(self, problem: TuningProblem) -> Iterator[dict[str, Any]]:
         if not self.is_applicable(problem):
             return
-        yield from self._propose_scheme_c(problem, batch_invariant=False)
+        yield from self._propose_candidates(problem, batch_invariant=False)
 
-    def refine(self, problem: TuningProblem, config: dict) -> Iterator[dict]:
+    def refine(self, problem: TuningProblem, config: dict[str, Any]) -> Iterator[dict[str, Any]]:
         if not self.is_applicable(problem):
             return
         layer, device = problem.layer_config, problem.device
@@ -413,24 +373,22 @@ class Sm75Sm8xMmaStrategy(BaseMmaStrategy):
         k_iters = math.ceil(shape_k / block_k)
         seen = {self._config_key(config)}
 
-        def valid(candidate: dict) -> dict | None:
+        def validate(candidate: dict[str, Any]) -> dict[str, Any] | None:
             key = self._config_key(candidate)
-            if key in seen or not self._fits_resources(problem, candidate):
-                return None
-            if self._has_register_error(problem, candidate):
+            if key in seen or not self._fits_tuning_resources(problem, candidate):
                 return None
             seen.add(key)
             return candidate
 
         if not problem.use_batch_invariant and self._can_flip_stream_k_in_refine(problem, config):
-            flipped = valid(self._apply_schedule(problem, config, not config["use_stream_k"]))
+            flipped = validate(self._apply_schedule(problem, config, not config["use_stream_k"]))
             if flipped is not None:
                 yield flipped
 
         for delta in (1, -1):
             next_stages = config["num_stages"] + delta
             if 2 <= next_stages <= max(2, k_iters):
-                staged = valid(
+                staged = validate(
                     config
                     | {
                         "num_stages": next_stages,
@@ -441,17 +399,15 @@ class Sm75Sm8xMmaStrategy(BaseMmaStrategy):
                 if staged is not None:
                     yield staged
 
-        l2_bytes = device.l2_cache_size or 0
-        weight_bytes = shape_n * shape_k * (layer.b_dtype.num_bits / 8.0)
-        if m_tiles <= 4 and (not l2_bytes or weight_bytes > 0.15 * l2_bytes or config["evict_weights_first"]):
-            evicted = valid(config | {"evict_weights_first": not config["evict_weights_first"]})
+        if self._can_flip_evict_weights(problem, config, m_tiles=m_tiles, max_m_tiles=4):
+            evicted = validate(config | {"evict_weights_first": not config["evict_weights_first"]})
             if evicted is not None:
                 yield evicted
 
         for delta in (1, -1):
             next_cta = config["num_ctas_per_sm"] + delta
             if 1 <= next_cta <= (2 if block_m > 64 else 4):
-                cta_cfg = valid(
+                cta_cfg = validate(
                     self._apply_schedule(
                         problem, config | {"num_ctas_per_sm": next_cta}, config["use_stream_k"]
                     )
@@ -460,33 +416,33 @@ class Sm75Sm8xMmaStrategy(BaseMmaStrategy):
                     yield cta_cfg
 
         for raster in self._iter_refine_rasters(problem, config, m_groups=m_tiles, n_groups=n_tiles):
-            raster_cfg = valid(config | {"raster_group_m": raster})
+            raster_cfg = validate(config | {"raster_group_m": raster})
             if raster_cfg is not None:
                 yield raster_cfg
 
 
 class BatchInvariantSm75Sm8xMmaStrategy(Sm75Sm8xMmaStrategy):
-    name = "sm75_sm8x_batch_invariant_mma"
-    architectures: tuple[int, ...] = (75, 80, 86, 87, 89)
+    name: ClassVar[str] = "sm75_sm8x_batch_invariant_mma"
+    architectures: ClassVar[tuple[int, ...]] = (75, 80, 86, 87, 89)
 
     def is_applicable(self, problem: TuningProblem) -> bool:
         return (
             self._is_dense_device_match(problem, batch_invariant=True)
             and self._has_supported_dtypes_and_scales(problem)
-            and self._has_supported_accum(problem)
+            and self._has_supported_f16_accum(problem)
         )
 
     @classmethod
-    def _bi_partial_accum_depth_ok(cls, problem: TuningProblem, block_k: int) -> bool:
+    def _is_bi_partial_accum_depth_valid(cls, problem: TuningProblem, block_k: int) -> bool:
         """Keep partial-accum flush cadence identical across M for batch invariance."""
         layer = problem.layer_config
         groups = []
         if layer.is_group_input_scale and layer.input_scale_group_size:
             groups.append(layer.input_scale_group_size)
-        has_group_w = (layer.is_group_weight_scale or layer.is_block_weight_scale) and not (
-            layer.use_fused_e8m0_scale
-        )
-        if has_group_w and layer.weight_scale_group_size:
+        has_group_weight = (
+            layer.is_group_weight_scale or layer.is_block_weight_scale
+        ) and not layer.use_fused_e8m0_scale
+        if has_group_weight and layer.weight_scale_group_size:
             groups.append(layer.weight_scale_group_size)
         if not groups:
             return True
@@ -498,17 +454,17 @@ class BatchInvariantSm75Sm8xMmaStrategy(Sm75Sm8xMmaStrategy):
             return block_k >= max_group and block_k % max_group == 0
         return block_k == 64 * k_scale
 
-    def propose(self, problem: TuningProblem) -> Iterator[dict]:
+    def propose(self, problem: TuningProblem) -> Iterator[dict[str, Any]]:
         if not self.is_applicable(problem):
             return
-        yield from self._propose_scheme_c(problem, batch_invariant=True)
+        yield from self._propose_candidates(problem, batch_invariant=True)
 
 
 class Sm75MmaStrategy(Sm75Sm8xMmaStrategy):
-    name = "sm75_mma"
-    architectures: tuple[int, ...] = (75,)
+    name: ClassVar[str] = "sm75_mma"
+    architectures: ClassVar[tuple[int, ...]] = (75,)
 
 
 class Sm8xMmaStrategy(Sm75Sm8xMmaStrategy):
-    name = "sm8x_mma"
-    architectures: tuple[int, ...] = (80, 86, 87, 89)
+    name: ClassVar[str] = "sm8x_mma"
+    architectures: ClassVar[tuple[int, ...]] = (80, 86, 87, 89)

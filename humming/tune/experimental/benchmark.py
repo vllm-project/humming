@@ -7,7 +7,9 @@ import time
 from collections import defaultdict, deque
 from collections.abc import Callable
 from concurrent.futures import FIRST_COMPLETED, Future, ThreadPoolExecutor, wait
+from enum import Enum
 from pathlib import Path
+from typing import Any
 
 import torch
 
@@ -17,54 +19,71 @@ from humming.tune.candidate import TuningProblem
 from humming.tune.experimental.search import CandidateRejected
 from humming.utils.cpu import get_parallel_build_workers
 
+__all__ = ["CuptiBenchmark"]
 
-def _collect_range_kernel_times(trace: dict, prefix: str) -> dict[str, float]:
-    by_thread = defaultdict(list)
-    timings = {}
-    expected = defaultdict(set)
-    for event in trace["traceEvents"]:
-        if event.get("cat") == "user_annotation" and event["name"].startswith(prefix):
-            by_thread[event.get("pid"), event.get("tid")].append(event)
-            timings[event["name"]] = 0.0
-    indices = {}
-    for key, ranges in by_thread.items():
-        ranges.sort(key=lambda value: value["ts"])
-        indices[key] = [value["ts"] for value in ranges]
-    correlations = {}
-    for event in trace["traceEvents"]:
-        if event.get("cat") not in ("cuda_runtime", "cuda_driver"):
+
+def _correlate_range_kernel_times(
+    ranges_by_thread: dict[Any, list[tuple[int | float, int | float, str]]],
+    launches: list[tuple[Any, int | float, int, str]],
+    kernels: list[tuple[int, float]],
+) -> dict[str, float]:
+    timings: dict[str, float] = {}
+    start_indices: dict[Any, list[int | float]] = {}
+    for thread_key, ranges in ranges_by_thread.items():
+        ranges.sort(key=lambda item: item[0])
+        start_indices[thread_key] = [item[0] for item in ranges]
+        for _, _, region_name in ranges:
+            timings[region_name] = 0.0
+
+    correlations: dict[int, str] = {}
+    expected: dict[str, set[int]] = defaultdict(set)
+    for thread_key, timestamp, correlation, event_name in launches:
+        thread_starts = start_indices.get(thread_key)
+        if thread_starts is None:
             continue
-        key = event.get("pid"), event.get("tid")
-        if key not in indices:
-            continue
-        correlation = event.get("args", {}).get("correlation")
-        if correlation is None:
-            continue
-        index = bisect.bisect_right(indices[key], event["ts"]) - 1
+        index = bisect.bisect_right(thread_starts, timestamp) - 1
         if index < 0:
             continue
-        region = by_thread[key][index]
-        if event["ts"] >= region["ts"] + region["dur"]:
+        _, region_end, region_name = ranges_by_thread[thread_key][index]
+        if timestamp >= region_end:
             continue
-        correlations[correlation] = region["name"]
-        if "Launch" in event["name"] and "Kernel" in event["name"]:
-            expected[region["name"]].add(correlation)
-    recorded = set()
-    for event in trace["traceEvents"]:
-        if event.get("cat") != "kernel":
-            continue
-        correlation = event.get("args", {}).get("correlation")
-        if correlation in correlations:
-            timings[correlations[correlation]] += event["dur"] / 1000
+        correlations[correlation] = region_name
+        if "Launch" in event_name and "Kernel" in event_name:
+            expected[region_name].add(correlation)
+
+    recorded: set[int] = set()
+    for correlation, duration_ms in kernels:
+        region_name = correlations.get(correlation)
+        if region_name is not None:
+            timings[region_name] += duration_ms
             recorded.add(correlation)
-    for name, identifiers in expected.items():
+
+    for region_name, identifiers in expected.items():
         if not identifiers.issubset(recorded):
-            timings[name] = 0.0
+            timings[region_name] = 0.0
     return timings
 
 
-def _collect_kernel_times(trace: dict) -> dict[str, float]:
-    return _collect_range_kernel_times(trace, "humming_tune/")
+def _collect_range_kernel_times(trace: dict, prefix: str) -> dict[str, float]:
+    ranges_by_thread: dict[tuple[Any, Any], list[tuple[int | float, int | float, str]]] = defaultdict(list)
+    launches: list[tuple[tuple[Any, Any], int | float, int, str]] = []
+    kernels: list[tuple[int, float]] = []
+    for event in trace["traceEvents"]:
+        category = event.get("cat")
+        if category == "user_annotation" and event["name"].startswith(prefix):
+            thread_key = (event.get("pid"), event.get("tid"))
+            start = event["ts"]
+            ranges_by_thread[thread_key].append((start, start + event["dur"], event["name"]))
+        elif category in ("cuda_runtime", "cuda_driver"):
+            correlation = event.get("args", {}).get("correlation")
+            if correlation is not None:
+                thread_key = (event.get("pid"), event.get("tid"))
+                launches.append((thread_key, event["ts"], correlation, event["name"]))
+        elif category == "kernel":
+            correlation = event.get("args", {}).get("correlation")
+            if correlation is not None:
+                kernels.append((correlation, event["dur"] / 1000))
+    return _correlate_range_kernel_times(ranges_by_thread, launches, kernels)
 
 
 def _get_kineto_events(profiler) -> list | None:
@@ -79,56 +98,24 @@ def _get_kineto_events(profiler) -> list | None:
 
 
 def _collect_kineto_range_kernel_times(events: list, prefix: str) -> dict[str, float]:
-    by_thread: dict[int, list[tuple[int, int, str]]] = defaultdict(list)
-    timings: dict[str, float] = {}
-    expected: dict[str, set[int]] = defaultdict(set)
+    ranges_by_thread: dict[int, list[tuple[int | float, int | float, str]]] = defaultdict(list)
+    launches: list[tuple[int, int | float, int, str]] = []
+    kernels: list[tuple[int, float]] = []
     for event in events:
-        if event.activity_type() == "user_annotation":
+        activity = event.activity_type()
+        if activity == "user_annotation":
             name = event.name()
             if name.startswith(prefix):
-                by_thread[event.start_thread_id()].append((event.start_ns(), event.end_ns(), name))
-                timings[name] = 0.0
-
-    indices: dict[int, list[int]] = {}
-    for thread_id, ranges in by_thread.items():
-        ranges.sort(key=lambda value: value[0])
-        indices[thread_id] = [value[0] for value in ranges]
-
-    correlations: dict[int, str] = {}
-    for event in events:
-        if event.activity_type() not in ("cuda_runtime", "cuda_driver"):
-            continue
-        thread_id = event.start_thread_id()
-        if thread_id not in indices:
-            continue
-        correlation = event.correlation_id()
-        if not correlation:
-            continue
-        timestamp = event.start_ns()
-        index = bisect.bisect_right(indices[thread_id], timestamp) - 1
-        if index < 0:
-            continue
-        _, region_end, region_name = by_thread[thread_id][index]
-        if timestamp >= region_end:
-            continue
-        correlations[correlation] = region_name
-        name = event.name()
-        if "Launch" in name and "Kernel" in name:
-            expected[region_name].add(correlation)
-
-    recorded: set[int] = set()
-    for event in events:
-        if event.activity_type() != "kernel":
-            continue
-        correlation = event.correlation_id()
-        if correlation in correlations:
-            timings[correlations[correlation]] += event.duration_ns() / 1_000_000
-            recorded.add(correlation)
-
-    for name, identifiers in expected.items():
-        if not identifiers.issubset(recorded):
-            timings[name] = 0.0
-    return timings
+                ranges_by_thread[event.start_thread_id()].append((event.start_ns(), event.end_ns(), name))
+        elif activity in ("cuda_runtime", "cuda_driver"):
+            correlation = event.correlation_id()
+            if correlation:
+                launches.append((event.start_thread_id(), event.start_ns(), correlation, event.name()))
+        elif activity == "kernel":
+            correlation = event.correlation_id()
+            if correlation:
+                kernels.append((correlation, event.duration_ns() / 1_000_000))
+    return _correlate_range_kernel_times(ranges_by_thread, launches, kernels)
 
 
 class CuptiBenchmark:
@@ -191,8 +178,12 @@ class CuptiBenchmark:
     @staticmethod
     def _compile_config_signature(config: dict) -> str:
         # num_sms is a runtime launch parameter and does not affect the compiled CUBIN.
-        compile_config = {key: value for key, value in config.items() if key != "num_sms"}
-        return json.dumps(compile_config, sort_keys=True, default=str)
+        compile_config = {
+            key: value.value if isinstance(value, Enum) else value
+            for key, value in config.items()
+            if key != "num_sms"
+        }
+        return json.dumps(compile_config, sort_keys=True, separators=(",", ":"))
 
     def _compile_requests(self, requests: list[tuple[TuningProblem, list[dict]]]) -> None:
         if self.prepare_many is None:
@@ -222,19 +213,20 @@ class CuptiBenchmark:
     @staticmethod
     def _order_compile_keys_for_overlap(
         compile_items: dict[tuple[tuple, str], tuple[TuningProblem, dict, float]],
-        request_deps: dict[int, set[tuple[tuple, str]]],
+        request_dependencies: dict[int, set[tuple[tuple, str]]],
         max_workers: int,
     ) -> list[tuple[tuple, str]]:
         """Schedule heaviest stragglers at t=0 alongside a few fast early-unlock CUBINs."""
-        fast_slots = min(6, max(1, max_workers // 3), max(1, max_workers // 2), len(compile_items) // 2)
+        fast_slots = min(6, max(1, max_workers // 3), len(compile_items) // 2)
         request_order = sorted(
-            request_deps.keys(),
-            key=lambda idx: max(compile_items[key][2] for key in request_deps[idx]),
+            request_dependencies.keys(),
+            key=lambda idx: max(compile_items[key][2] for key in request_dependencies[idx]),
         )
         fast_keys: list[tuple[tuple, str]] = []
         fast_key_set: set[tuple[tuple, str]] = set()
-        for req_idx in request_order:
-            for compile_key in sorted(request_deps[req_idx], key=lambda key: compile_items[key][2]):
+        for request_index in request_order:
+            ordered_deps = sorted(request_dependencies[request_index], key=lambda key: compile_items[key][2])
+            for compile_key in ordered_deps:
                 if compile_key not in fast_key_set:
                     fast_key_set.add(compile_key)
                     fast_keys.append(compile_key)
@@ -282,6 +274,43 @@ class CuptiBenchmark:
                 jobs.append((config_index, run))
         return jobs
 
+    def _extract_session_timings(
+        self,
+        profiler,
+        *,
+        record_last_samples: bool,
+    ) -> tuple[dict[str, float], dict[str, float], dict | None]:
+        should_collect_clocks = record_last_samples and bool(self.sleep_cycles)
+        kineto_events = _get_kineto_events(profiler)
+        if kineto_events is not None:
+            measured = _collect_kineto_range_kernel_times(kineto_events, "humming_tune/")
+            sleep_times = (
+                _collect_kineto_range_kernel_times(kineto_events, "humming_clock/")
+                if should_collect_clocks
+                else {}
+            )
+            return measured, sleep_times, None
+
+        with tempfile.TemporaryDirectory(prefix="humming-cupti-") as directory:
+            path = Path(directory) / "trace.json"
+            profiler.export_chrome_trace(str(path))
+            trace = json.loads(path.read_text())
+        measured = _collect_range_kernel_times(trace, "humming_tune/")
+        sleep_times = _collect_range_kernel_times(trace, "humming_clock/") if should_collect_clocks else {}
+        return measured, sleep_times, trace
+
+    @staticmethod
+    def _save_diagnostic_trace(profiler, trace: dict | None) -> str:
+        with tempfile.NamedTemporaryFile(
+            mode="w", prefix="humming-cupti-error-", suffix=".json", delete=False
+        ) as file:
+            error_path = file.name
+        if trace is not None:
+            Path(error_path).write_text(json.dumps(trace))
+        else:
+            profiler.export_chrome_trace(error_path)
+        return error_path
+
     def _measure_session_chunk(
         self,
         chunk: list[tuple[int, list[tuple[int, Callable]]]],
@@ -320,23 +349,9 @@ class CuptiBenchmark:
                             run()
             torch.cuda.synchronize()
 
-        kineto_events = _get_kineto_events(profiler)
-        trace: dict | None = None
-        if kineto_events is not None:
-            measured = _collect_kineto_range_kernel_times(kineto_events, "humming_tune/")
-            sleep_times = (
-                _collect_kineto_range_kernel_times(kineto_events, "humming_clock/")
-                if self.sleep_cycles
-                else {}
-            )
-        else:
-            with tempfile.TemporaryDirectory(prefix="humming-cupti-") as directory:
-                path = Path(directory) / "trace.json"
-                profiler.export_chrome_trace(str(path))
-                trace = json.loads(path.read_text())
-            measured = _collect_kernel_times(trace)
-            sleep_times = _collect_range_kernel_times(trace, "humming_clock/") if self.sleep_cycles else {}
-
+        measured, sleep_times, trace = self._extract_session_timings(
+            profiler, record_last_samples=record_last_samples
+        )
         timings: dict[tuple[int, int], list[float]] = {
             (request_index, config_index): [
                 measured.get(f"humming_tune/{request_index}/{config_index}/{sample}", 0.0)
@@ -357,14 +372,7 @@ class CuptiBenchmark:
             self.missing_sample_count += self.samples - len(complete_values)
             minimum_samples = max(1, self.samples - 2)
             if len(complete_values) < minimum_samples:
-                with tempfile.NamedTemporaryFile(
-                    mode="w", prefix="humming-cupti-error-", suffix=".json", delete=False
-                ) as file:
-                    error_path = file.name
-                if trace is not None:
-                    Path(error_path).write_text(json.dumps(trace))
-                else:
-                    profiler.export_chrome_trace(error_path)
+                error_path = self._save_diagnostic_trace(profiler, trace)
                 raise RuntimeError(
                     f"CUPTI trace lacks correlated GPU timestamps; diagnostic trace: {error_path}"
                 )
@@ -377,6 +385,36 @@ class CuptiBenchmark:
                 self.last_estimated_clocks_mhz[config_index] = tuple(clocks)
             all_results[request_index][config_index] = statistics.median(complete_values)
 
+    def _build_overlap_compile_plan(
+        self,
+        requests: list[tuple[TuningProblem, list[dict]]],
+    ) -> tuple[
+        dict[tuple[tuple, str], tuple[TuningProblem, dict, float]],
+        dict[int, set[tuple[tuple, str]]],
+        dict[tuple[tuple, str], list[int]],
+    ]:
+        compile_items: dict[tuple[tuple, str], tuple[TuningProblem, dict, float]] = {}
+        request_dependencies: dict[int, set[tuple[tuple, str]]] = {}
+        waiters_by_compile_key: dict[tuple[tuple, str], list[int]] = defaultdict(list)
+        layer_dicts: dict[tuple, dict] = {}
+
+        for request_index, (problem, configs) in enumerate(requests):
+            if not configs:
+                continue
+            group_key = self._compile_group_key(problem)
+            layer_dict = layer_dicts.setdefault(group_key, problem.layer_config.to_dict())
+            dependencies: set[tuple[tuple, str]] = set()
+            for config in configs:
+                compile_key = (group_key, self._compile_config_signature(config))
+                if compile_key not in compile_items:
+                    estimated_cost = float(HummingKernel.estimate_compile_cost(layer_dict | config))
+                    compile_items[compile_key] = (problem, config, estimated_cost)
+                dependencies.add(compile_key)
+            request_dependencies[request_index] = dependencies
+            for compile_key in dependencies:
+                waiters_by_compile_key[compile_key].append(request_index)
+        return compile_items, request_dependencies, waiters_by_compile_key
+
     def _measure_with_overlapped_compile(
         self,
         requests: list[tuple[TuningProblem, list[dict]]],
@@ -388,28 +426,10 @@ class CuptiBenchmark:
         allowing the caller to use the synchronous path.
         """
         assert self.prepare_many is not None
-        compile_items: dict[tuple[tuple, str], tuple[TuningProblem, dict, float]] = {}
-        request_deps: dict[int, set[tuple[tuple, str]]] = {}
-        waiters_by_compile_key: dict[tuple[tuple, str], list[int]] = defaultdict(list)
-        layer_dicts: dict[tuple, dict] = {}
-
-        for request_index, (problem, configs) in enumerate(requests):
-            if not configs:
-                continue
-            group_key = self._compile_group_key(problem)
-            layer_dict = layer_dicts.setdefault(group_key, problem.layer_config.to_dict())
-            deps: set[tuple[tuple, str]] = set()
-            for config in configs:
-                compile_key = (group_key, self._compile_config_signature(config))
-                if compile_key not in compile_items:
-                    est_cost = float(HummingKernel.estimate_compile_cost(layer_dict | config))
-                    compile_items[compile_key] = (problem, config, est_cost)
-                deps.add(compile_key)
-            request_deps[request_index] = deps
-            for compile_key in deps:
-                waiters_by_compile_key[compile_key].append(request_index)
-
-        if len(compile_items) <= 1 or not request_deps:
+        compile_items, request_dependencies, waiters_by_compile_key = self._build_overlap_compile_plan(
+            requests
+        )
+        if len(compile_items) <= 1 or not request_dependencies:
             return False
 
         build_workers = get_parallel_build_workers()
@@ -417,16 +437,20 @@ class CuptiBenchmark:
         if cpu_count > 2:
             build_workers = min(build_workers, cpu_count - 1)
         max_workers = max(1, min(len(compile_items), build_workers))
-        ordered_keys = self._order_compile_keys_for_overlap(compile_items, request_deps, max_workers)
+        ordered_keys = self._order_compile_keys_for_overlap(compile_items, request_dependencies, max_workers)
 
         prepare_many = self.prepare_many
+        device_index = torch.cuda.current_device()
 
         def compile_one(compile_key: tuple[tuple, str]) -> None:
             problem_rep, config_rep, _ = compile_items[compile_key]
-            prepare_many(problem_rep, [config_rep])
+            with torch.cuda.device(device_index):
+                prepare_many(problem_rep, [config_rep])
 
         compile_errors: dict[tuple[tuple, str], CandidateRejected] = {}
-        remaining_deps = {req_idx: set(deps) for req_idx, deps in request_deps.items()}
+        remaining_dependencies = {
+            request_index: set(dependencies) for request_index, dependencies in request_dependencies.items()
+        }
         ready_queue: deque[int] = deque()
 
         with ThreadPoolExecutor(max_workers=max_workers) as executor:
@@ -450,55 +474,54 @@ class CuptiBenchmark:
                         future.result()
                     except CandidateRejected as error:
                         compile_errors[compile_key] = error
-                    except BaseException:
-                        for pending_future in in_flight:
-                            pending_future.cancel()
-                        raise
-                    for req_idx in waiters_by_compile_key[compile_key]:
-                        remaining_deps[req_idx].discard(compile_key)
-                        if not remaining_deps[req_idx]:
-                            newly_ready.append(req_idx)
+                    for request_index in waiters_by_compile_key[compile_key]:
+                        remaining_dependencies[request_index].discard(compile_key)
+                        if not remaining_dependencies[request_index]:
+                            newly_ready.append(request_index)
                 newly_ready.sort()
                 ready_queue.extend(newly_ready)
                 return len(done_futures)
 
-            while in_flight or ready_queue:
-                drain_completed(wait_timeout=0.0)
-                if not ready_queue:
-                    drain_completed(wait_timeout=None)
-                    continue
+            try:
+                while in_flight or ready_queue:
+                    drain_completed(wait_timeout=0.0)
+                    if not ready_queue:
+                        drain_completed(wait_timeout=None)
+                        continue
 
-                # Wait up to 20ms to coalesce fast warm-cache completions into
-                # full CUPTI chunks without stalling cold-cache GPU overlap.
-                ready_jobs = sum(len(requests[req_idx][1]) for req_idx in ready_queue)
-                if in_flight and ready_jobs < self.max_jobs_per_session:
-                    deadline = time.monotonic() + 0.02
-                    while in_flight and ready_jobs < self.max_jobs_per_session:
-                        remaining = deadline - time.monotonic()
-                        if remaining <= 0:
+                    # Wait up to 20ms to coalesce fast warm-cache completions into
+                    # full CUPTI chunks without stalling cold-cache GPU overlap.
+                    ready_jobs = sum(len(requests[request_index][1]) for request_index in ready_queue)
+                    if in_flight and ready_jobs < self.max_jobs_per_session:
+                        deadline = time.monotonic() + 0.02
+                        while in_flight and ready_jobs < self.max_jobs_per_session:
+                            remaining = deadline - time.monotonic()
+                            if remaining <= 0 or drain_completed(wait_timeout=remaining) == 0:
+                                break
+                            ready_jobs = sum(len(requests[request_index][1]) for request_index in ready_queue)
+
+                    chunk: list[tuple[int, list[tuple[int, Callable]]]] = []
+                    chunk_job_count = 0
+                    while ready_queue:
+                        next_index = ready_queue[0]
+                        next_job_count = len(requests[next_index][1])
+                        if chunk and chunk_job_count + next_job_count > self.max_jobs_per_session:
                             break
-                        if drain_completed(wait_timeout=remaining) == 0:
-                            break
-                        ready_jobs = sum(len(requests[req_idx][1]) for req_idx in ready_queue)
+                        request_index = ready_queue.popleft()
+                        problem, configs = requests[request_index]
+                        jobs = self._prepare_request_jobs(
+                            request_index, problem, configs, all_results, compile_errors=compile_errors
+                        )
+                        if jobs:
+                            chunk.append((request_index, jobs))
+                            chunk_job_count += len(jobs)
 
-                chunk: list[tuple[int, list[tuple[int, Callable]]]] = []
-                chunk_job_count = 0
-                while ready_queue:
-                    next_idx = ready_queue[0]
-                    next_job_count = len(requests[next_idx][1])
-                    if chunk and chunk_job_count + next_job_count > self.max_jobs_per_session:
-                        break
-                    req_idx = ready_queue.popleft()
-                    problem, configs = requests[req_idx]
-                    jobs = self._prepare_request_jobs(
-                        req_idx, problem, configs, all_results, compile_errors=compile_errors
-                    )
-                    if jobs:
-                        chunk.append((req_idx, jobs))
-                        chunk_job_count += len(jobs)
-
-                if chunk:
-                    self._measure_session_chunk(chunk, all_results, record_last_samples=False)
+                    if chunk:
+                        self._measure_session_chunk(chunk, all_results, record_last_samples=False)
+            except BaseException:
+                for pending_future in in_flight:
+                    pending_future.cancel()
+                raise
 
         return True
 
@@ -507,8 +530,7 @@ class CuptiBenchmark:
     ) -> list[list[float | CandidateRejected]]:
         if torch.cuda.is_current_stream_capturing():
             raise RuntimeError("autotuning must run outside CUDA graph capture")
-        activities = [torch.profiler.ProfilerActivity.CPU, torch.profiler.ProfilerActivity.CUDA]
-        if activities[1] not in torch.profiler.supported_activities():
+        if torch.profiler.ProfilerActivity.CUDA not in torch.profiler.supported_activities():
             raise RuntimeError("CUPTI/Kineto CUDA profiling is unavailable; no timing fallback is used")
 
         all_results: list[list[float | CandidateRejected]] = [
