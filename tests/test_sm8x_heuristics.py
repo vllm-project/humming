@@ -100,12 +100,12 @@ def _without_evict_hint(config):
     return {name: value for name, value in config.items() if name != "evict_weights_first"}
 
 
-def _assert_legal_on_a100(layer_config, shape_m, config):
+def _assert_legal_on_a100(layer_config, shape_m, config, gemm_type=GemmType.DENSE):
     device = DeviceProfile(
         name="A100", sm_version=80, num_sms=108, max_smem_size=Sm80Heuristics.max_smem_size
     )
     problem = TuningProblem(
-        layer_config=layer_config, shape_m=shape_m, gemm_type=GemmType.DENSE, device=device
+        layer_config=layer_config, shape_m=shape_m, gemm_type=gemm_type, device=device
     )
     schedule_fields = ("block_shape", "warp_shape", "use_stream_k", "num_stages", "num_ctas_per_sm")
     candidate = ScheduleCandidate.from_config("decode", {name: config[name] for name in schedule_fields})
@@ -270,14 +270,7 @@ def test_sm80_moe_uses_two_cta_four_warp_data_parallel_tiles(
     assert config["num_ctas_per_sm"] == 2
     assert (bm // wm) * (bn // wn) * (bk // wk) == 4
     assert not config["use_stream_k"]
-    smem_size = estimate_smem_size_layer(
-        layer_config,
-        config["block_shape"],
-        GemmType.INDEXED,
-        config["num_stages"],
-        warp_shape=config["warp_shape"],
-    )
-    assert smem_size * config["num_ctas_per_sm"] <= Sm80Heuristics.max_smem_size
+    _assert_legal_on_a100(layer_config, shape_m, config, gemm_type=GemmType.INDEXED)
 
 
 @pytest.mark.usefixtures("_mock_a100_device")

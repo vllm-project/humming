@@ -8,6 +8,11 @@ from humming.utils.math import ceil_div
 from humming.utils.smem import estimate_smem_size_layer
 
 
+def _nests_with_scale_groups(layer_config: LayerConfig, block_k: int) -> bool:
+    groups = (layer_config.input_scale_group_size, layer_config.weight_scale_group_size)
+    return all(not group or group % block_k == 0 or block_k % group == 0 for group in groups)
+
+
 class Sm80Heuristics(DeviceHeuristics):
     max_smem_size: int = 163 * 1024
     sm_version: int = 80
@@ -70,10 +75,10 @@ class Sm80Heuristics(DeviceHeuristics):
         )
         if cls._should_use_decode_tile(layer_config, shape_m, use_f16_accum, use_batch_invariant, gemm_type):
             config = cls._get_decode_tile_config(config, layer_config, shape_m)
-        elif cls._should_optimize_moe_tile(
-            layer_config, config, use_f16_accum, use_batch_invariant, gemm_type
-        ):
-            config = cls._get_moe_tile_config(config, layer_config, shape_m, gemm_type)
+        else:
+            config = cls._get_moe_tile_config(
+                config, layer_config, shape_m, use_f16_accum, use_batch_invariant, gemm_type
+            )
 
         tokens_per_expert = shape_m / (layer_config.num_experts or 1)
         block_m = config["block_shape"][0]
@@ -163,91 +168,94 @@ class Sm80Heuristics(DeviceHeuristics):
         return config
 
     @classmethod
-    def _should_optimize_moe_tile(
-        cls,
-        layer_config: LayerConfig,
-        config: dict,
-        use_f16_accum: bool,
-        use_batch_invariant: bool,
-        gemm_type: GemmType,
-    ) -> bool:
-        if cls.sm_version != 80 or gemm_type == GemmType.DENSE:
-            return False
-        if use_f16_accum or use_batch_invariant:
-            return False
-        if layer_config.a_dtype.num_bits != 16 or layer_config.b_dtype.num_bits >= 16:
-            return False
-        block_m, block_n, block_k = config["block_shape"]
-        if block_m > 64 or layer_config.shape_k % 64 != 0:
-            return False
-        if block_n == 64 and block_k > 64:
-            return False
-        if layer_config.shape_k > 4096 and (block_m == 8 or block_k >= 128):
-            return False
-        return block_n in (64, 128, 256)
-
-    @classmethod
     def _get_moe_tile_config(
         cls,
         config: dict,
         layer_config: LayerConfig,
         shape_m: int,
+        use_f16_accum: bool,
+        use_batch_invariant: bool,
         gemm_type: GemmType,
     ) -> dict:
-        """Prefer 2-CTA/SM 4-warp tiles and data-parallel grids for SM80 A16 MoE.
-
-        On A100 (SM80), halving 256-column 1-CTA tiles to 128-column 2-CTA
-        tiles keeps 8 warps/SM while halving accumulator register pressure and
-        doubling expert tile granularity. For 64-column shapes (N % 128 != 0,
-        block_k <= 64), splitting warps along N avoids 2-warp CTAs. When
-        K <= 4096, disabling Stream-K removes SM80 BF16 spinlock reduction
-        overhead across multi-wave expert grids.
-        """
+        """Prefer 2-CTA/SM 4-warp tiles and data-parallel grids for SM80 A16 MoE."""
         block_m, block_n, block_k = config["block_shape"]
-        use_stream_k = False if layer_config.shape_k <= 4096 else config["use_stream_k"]
+        is_sm80_quant_moe = (
+            cls.sm_version == 80
+            and gemm_type != GemmType.DENSE
+            and layer_config.a_dtype.num_bits == 16
+            and layer_config.b_dtype.num_bits < 16
+        )
+        uses_default_math = not use_f16_accum and not use_batch_invariant
+        in_tile_range = block_m <= 64 and block_n in (64, 128, 256) and layer_config.shape_k % 64 == 0
+        keeps_wide_k_or_narrow_n = (block_n == 64 and block_k > 64) or (
+            layer_config.shape_k > 4096 and (block_m == 8 or block_k >= 128)
+        )
+        if not (is_sm80_quant_moe and uses_default_math and in_tile_range) or keeps_wide_k_or_narrow_n:
+            return config
 
-        # At block_m == 8 with 256-col tiles: preserve already-2-CTA 1-wave
-        # decode tiles and 8-bit 256-col tiles (only drop Stream-K when K<=4096).
-        if (
+        use_stream_k = False if layer_config.shape_k <= 4096 else config["use_stream_k"]
+        keep_m8_wide_tile = (
             block_m == 8
             and block_n == 256
             and (config["num_ctas_per_sm"] >= 2 or layer_config.b_dtype.num_bits >= 8)
-        ):
+        )
+        if keep_m8_wide_tile:
             if use_stream_k == config["use_stream_k"]:
                 return config
-            updated = dict(config)
-            num_blocks_n = layer_config.shape_n // block_n
-            max_blocks_m = min(shape_m, math.ceil(shape_m / block_m) + layer_config.num_experts - 1)
-            num_sms = min(
-                current_device.sm_count,
-                ceil_div(num_blocks_n * max_blocks_m, config["num_ctas_per_sm"]),
-            )
-            updated.update(use_stream_k=use_stream_k, num_sms=num_sms)
-            return updated
-
-        target_block_n = min(block_n, 128)
-        if layer_config.shape_n % target_block_n != 0:
-            return config
-
-        num_ctas_per_sm = 2
-        output_chunk_rows = config.get("output_chunk_rows", 0)
-        candidates: list[tuple[tuple[int, int, int], tuple[int, int, int], int]] = []
-        if target_block_n == 128:
-            if block_m == 8:
-                if layer_config.b_dtype.num_bits <= 4 and layer_config.shape_k % 128 == 0:
-                    candidates.append(((8, 128, 128), (8, 64, 64), 4))
-                candidates.append(((8, 128, 64), (8, 64, 32), 5))
-            else:
-                max_stages = 4 if block_m == 64 else 5
-                candidates.append(((block_m, 128, 64), (block_m, 32, 64), max_stages))
+            block_shape, warp_shape = config["block_shape"], config["warp_shape"]
+            num_stages, num_ctas_per_sm = config["num_stages"], config["num_ctas_per_sm"]
         else:
-            if block_m <= 32:
-                candidates.append(((block_m, 64, 64), (block_m, 32, 32), 5))
+            target_n = min(block_n, 128)
+            if layer_config.shape_n % target_n != 0:
+                return config
+            num_ctas_per_sm = 2
+            if target_n == 128 and block_m == 8:
+                candidates = [((8, 128, 64), (8, 64, 32), 5)]
+                if layer_config.b_dtype.num_bits <= 4 and layer_config.shape_k % 128 == 0:
+                    candidates.insert(0, ((8, 128, 128), (8, 64, 64), 4))
+            elif target_n == 128:
+                candidates = [((block_m, 128, 64), (block_m, 32, 64), 4 if block_m == 64 else 5)]
+            elif block_m <= 32:
+                candidates = [((block_m, 64, 64), (block_m, 32, 32), 5)]
             else:
-                candidates.append(((64, 64, 64), (32, 64, 32), 4))
+                candidates = [((64, 64, 64), (32, 64, 32), 4)]
 
-        chosen = None
+            chosen = cls._pick_smem_fitting_tile(
+                layer_config, gemm_type, candidates, num_ctas_per_sm, config.get("output_chunk_rows", 0)
+            )
+            if chosen is None:
+                return config
+            block_shape, warp_shape, num_stages = chosen
+
+        num_sms = current_device.sm_count
+        if not use_stream_k:
+            num_blocks_n = layer_config.shape_n // block_shape[1]
+            # Expert boundaries can each add a partially filled M tile (matches DeviceHeuristics).
+            max_blocks_m = min(shape_m, math.ceil(shape_m / block_shape[0]) + layer_config.num_experts - 1)
+            num_sms = min(num_sms, ceil_div(num_blocks_n * max_blocks_m, num_ctas_per_sm))
+
+        return {
+            **config,
+            "block_shape": block_shape,
+            "warp_shape": warp_shape,
+            "use_stream_k": use_stream_k,
+            "num_stages": num_stages,
+            "num_ctas_per_sm": num_ctas_per_sm,
+            "num_sms": num_sms,
+        }
+
+    @classmethod
+    def _pick_smem_fitting_tile(
+        cls,
+        layer_config: LayerConfig,
+        gemm_type: GemmType,
+        candidates: list[tuple[tuple[int, int, int], tuple[int, int, int], int]],
+        num_ctas_per_sm: int,
+        output_chunk_rows: int,
+    ) -> tuple[tuple[int, int, int], tuple[int, int, int], int] | None:
         for block_shape, warp_shape, max_stages in candidates:
+            if not _nests_with_scale_groups(layer_config, block_shape[2]):
+                continue
             for num_stages in range(max_stages, 1, -1):
                 smem_size = estimate_smem_size_layer(
                     layer_config,
@@ -258,31 +266,8 @@ class Sm80Heuristics(DeviceHeuristics):
                     output_chunk_rows=output_chunk_rows,
                 )
                 if smem_size * num_ctas_per_sm <= cls.max_smem_size:
-                    chosen = (block_shape, warp_shape, num_stages)
-                    break
-            if chosen is not None:
-                break
-
-        if chosen is None:
-            return config
-
-        block_shape, warp_shape, num_stages = chosen
-        num_sms = current_device.sm_count
-        if not use_stream_k:
-            num_blocks_n = layer_config.shape_n // block_shape[1]
-            max_blocks_m = min(shape_m, math.ceil(shape_m / block_shape[0]) + layer_config.num_experts - 1)
-            num_sms = min(num_sms, ceil_div(num_blocks_n * max_blocks_m, num_ctas_per_sm))
-
-        updated = dict(config)
-        updated.update(
-            block_shape=block_shape,
-            warp_shape=warp_shape,
-            use_stream_k=use_stream_k,
-            num_stages=num_stages,
-            num_ctas_per_sm=num_ctas_per_sm,
-            num_sms=num_sms,
-        )
-        return updated
+                    return (block_shape, warp_shape, num_stages)
+        return None
 
 
 class Sm86Heuristics(DeviceHeuristics):
