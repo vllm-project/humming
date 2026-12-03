@@ -406,3 +406,76 @@ def test_streamk_scheduler_spill(num_stages, num_sms, multicast, monkeypatch):
     shapes = (1, 193)
     results = KernelTestRunner(case).run(shapes)
     assert_kernel_test_shape_coverage(results, shapes)
+
+
+def test_ordered_stream_k_repeatability():
+    from humming import ops
+    from humming.kernel import HummingKernel
+
+    if current_device.sm_version < 80:
+        pytest.skip("SM80+ ordered Stream-K test")
+    layer = LayerConfig(
+        shape_n=1024,
+        shape_k=8192,
+        a_dtype=dtypes.float16,
+        b_dtype=dtypes.uint4,
+        c_dtype=dtypes.float16,
+        bs_dtype=dtypes.float16,
+        weight_scale_group_size=128,
+    )
+    compute_cfg = ComputeConfig(gemm_type=GemmType.DENSE)
+    case = KernelTestCase(
+        name="ordered-stream-k-fp16", layer_config=layer, compute_config=compute_cfg, seed=2026
+    )
+    runner = KernelTestRunner(case)
+    # 16 output tiles across 108 SMs forces slice_count > 3 on SM80+.
+    tuning = dict(
+        mma_type="mma",
+        block_shape=(16, 64, 128),
+        warp_shape=(16, 64, 32),
+        use_stream_k=True,
+        use_ordered_stream_k=True,
+        num_stages=4,
+        num_ctas_per_sm=2,
+        num_sms=current_device.sm_count,
+    )
+    kcfg = HummingKernel.prepare_kernels(
+        runner.layer_config.to_str(), compute_cfg.to_str(), [(0, 1 << 30, tuning)], device=runner.device
+    ).reshape(-1, 4)[0]
+    inputs_ref, inputs, _, _ = runner.prepare_inputs(
+        torch.randn((16, 8192), dtype=torch.float32, device=runner.device) * 0.5
+    )
+    ref = runner.make_reference(inputs_ref, None, torch.arange(16, device=runner.device))
+    locks = torch.zeros((4096,), dtype=torch.int32, device=runner.device)
+    out0 = torch.empty((16, 1024), dtype=torch.float16, device=runner.device)
+    launch_kwargs = dict(configs=kcfg, locks=locks, top_k=1, inputs=inputs, **runner.kernel_tensors)
+    ops.launch_kernel(outputs=out0, **launch_kwargs)
+    torch.cuda.synchronize()
+    torch.testing.assert_close(out0, ref, rtol=1e-2, atol=5e-2)
+    for _ in range(50):
+        out = torch.empty_like(out0)
+        ops.launch_kernel(outputs=out, **launch_kwargs)
+        torch.cuda.synchronize()
+        assert torch.equal(out, out0), "ordered Stream-K produced non-repeatable FP16 output"
+
+
+def test_ordered_stream_k_requires_stream_k():
+    from humming.kernel import HummingKernel
+
+    with pytest.raises(AssertionError, match="use_ordered_stream_k requires use_stream_k=True"):
+        HummingKernel(
+            a_dtype=dtypes.float16,
+            b_dtype=dtypes.uint4,
+            c_dtype=dtypes.float16,
+            bs_dtype=dtypes.float16,
+            shape_n=1024,
+            shape_k=8192,
+            weight_scale_group_size=128,
+            gemm_type=GemmType.DENSE,
+            mma_type="mma",
+            block_shape=(8, 64, 128),
+            warp_shape=(8, 64, 32),
+            use_stream_k=False,
+            use_ordered_stream_k=True,
+            num_stages=4,
+        )
