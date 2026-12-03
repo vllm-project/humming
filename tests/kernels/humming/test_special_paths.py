@@ -425,43 +425,36 @@ def test_ordered_stream_k_repeatability():
     )
     compute_cfg = ComputeConfig(gemm_type=GemmType.DENSE)
     case = KernelTestCase(
-        name="ordered-stream-k-fp16",
-        layer_config=layer,
-        compute_config=compute_cfg,
-        seed=2026,
+        name="ordered-stream-k-fp16", layer_config=layer, compute_config=compute_cfg, seed=2026
     )
     runner = KernelTestRunner(case)
     # 16 output tiles across 108 SMs forces slice_count > 3 on SM80+.
-    tuning = {
-        "block_shape": (16, 64, 128),
-        "warp_shape": (16, 64, 32),
-        "use_stream_k": True,
-        "use_ordered_stream_k": True,
-        "num_stages": 4,
-        "num_ctas_per_sm": 2,
-        "num_sms": current_device.sm_count,
-    }
+    tuning = dict(
+        mma_type="mma",
+        block_shape=(16, 64, 128),
+        warp_shape=(16, 64, 32),
+        use_stream_k=True,
+        use_ordered_stream_k=True,
+        num_stages=4,
+        num_ctas_per_sm=2,
+        num_sms=current_device.sm_count,
+    )
     kcfg = HummingKernel.prepare_kernels(
-        runner.layer_config.to_str(),
-        compute_cfg.to_str(),
-        [(0, 1 << 30, tuning)],
-        device=runner.device,
+        runner.layer_config.to_str(), compute_cfg.to_str(), [(0, 1 << 30, tuning)], device=runner.device
     ).reshape(-1, 4)[0]
-    inputs_orig = torch.randn((16, 8192), dtype=torch.float32, device=runner.device) * 0.5
-    inputs_ref, inputs, _, _ = runner.prepare_inputs(inputs_orig)
+    inputs_ref, inputs, _, _ = runner.prepare_inputs(
+        torch.randn((16, 8192), dtype=torch.float32, device=runner.device) * 0.5
+    )
     ref = runner.make_reference(inputs_ref, None, torch.arange(16, device=runner.device))
     locks = torch.zeros((4096,), dtype=torch.int32, device=runner.device)
     out0 = torch.empty((16, 1024), dtype=torch.float16, device=runner.device)
-    ops.launch_kernel(
-        configs=kcfg, outputs=out0, locks=locks, top_k=1, inputs=inputs, **runner.kernel_tensors
-    )
+    launch_kwargs = dict(configs=kcfg, locks=locks, top_k=1, inputs=inputs, **runner.kernel_tensors)
+    ops.launch_kernel(outputs=out0, **launch_kwargs)
     torch.cuda.synchronize()
     torch.testing.assert_close(out0, ref, rtol=1e-2, atol=5e-2)
     for _ in range(50):
         out = torch.empty_like(out0)
-        ops.launch_kernel(
-            configs=kcfg, outputs=out, locks=locks, top_k=1, inputs=inputs, **runner.kernel_tensors
-        )
+        ops.launch_kernel(outputs=out, **launch_kwargs)
         torch.cuda.synchronize()
         assert torch.equal(out, out0), "ordered Stream-K produced non-repeatable FP16 output"
 
@@ -479,6 +472,7 @@ def test_ordered_stream_k_requires_stream_k():
             shape_k=8192,
             weight_scale_group_size=128,
             gemm_type=GemmType.DENSE,
+            mma_type="mma",
             block_shape=(8, 64, 128),
             warp_shape=(8, 64, 32),
             use_stream_k=False,
