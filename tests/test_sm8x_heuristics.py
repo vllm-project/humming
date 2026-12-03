@@ -234,3 +234,74 @@ def test_sm8x_dense_evicts_weights_when_one_m_block(
 
     assert config["evict_weights_first"] == should_evict
     assert (shape_m <= config["block_shape"][0]) == should_evict
+
+
+@pytest.mark.usefixtures("_mock_a100_device")
+@pytest.mark.parametrize(
+    "shape_n,shape_k,num_experts,b_dtype,bs_dtype,group_size,group_size_n,shape_m,exp_block_n",
+    [
+        (1536, 2048, 128, dtypes.uint4, dtypes.bfloat16, 128, 0, 8, 128),
+        (1536, 2048, 128, dtypes.uint4, dtypes.bfloat16, 128, 0, 3072, 128),
+        (1536, 2048, 128, dtypes.float8e4m3, dtypes.float32, 128, 128, 3072, 128),
+        (5760, 2880, 32, dtypes.float4e2m1, dtypes.float8e8m0, 32, 0, 512, 128),
+        (2880, 2880, 32, dtypes.float4e2m1, dtypes.float8e8m0, 32, 0, 4, 64),
+        (2880, 2880, 32, dtypes.float4e2m1, dtypes.float8e8m0, 32, 0, 4096, 64),
+    ],
+)
+def test_sm80_moe_uses_two_cta_four_warp_data_parallel_tiles(
+    shape_n, shape_k, num_experts, b_dtype, bs_dtype, group_size, group_size_n, shape_m, exp_block_n
+):
+    layer_config = LayerConfig(
+        sm_version=80,
+        shape_n=shape_n,
+        shape_k=shape_k,
+        num_experts=num_experts,
+        a_dtype=dtypes.bfloat16,
+        b_dtype=b_dtype,
+        c_dtype=dtypes.bfloat16,
+        bs_dtype=bs_dtype,
+        weight_scale_group_size=group_size,
+        weight_scale_group_size_n=group_size_n,
+    )
+    config = Sm80Heuristics.get_config(layer_config, shape_m=shape_m, gemm_type=GemmType.INDEXED)
+    bm, bn, bk = config["block_shape"]
+    wm, wn, wk = config["warp_shape"]
+    assert bn == exp_block_n
+    assert config["num_ctas_per_sm"] == 2
+    assert (bm // wm) * (bn // wn) * (bk // wk) == 4
+    assert not config["use_stream_k"]
+    smem_size = estimate_smem_size_layer(
+        layer_config,
+        config["block_shape"],
+        GemmType.INDEXED,
+        config["num_stages"],
+        warp_shape=config["warp_shape"],
+    )
+    assert smem_size * config["num_ctas_per_sm"] <= Sm80Heuristics.max_smem_size
+
+
+@pytest.mark.usefixtures("_mock_a100_device")
+def test_sm87_and_batch_invariant_moe_keep_base_heuristic():
+    layer_87 = LayerConfig(
+        sm_version=87,
+        shape_n=1536,
+        shape_k=2048,
+        num_experts=128,
+        a_dtype=dtypes.bfloat16,
+        b_dtype=dtypes.uint4,
+        c_dtype=dtypes.bfloat16,
+        bs_dtype=dtypes.bfloat16,
+        weight_scale_group_size=128,
+    )
+    cfg_87 = Sm87Heuristics.get_config(layer_87, shape_m=3072, gemm_type=GemmType.INDEXED)
+    base_87 = DeviceHeuristics.get_config.__func__(Sm87Heuristics, layer_87, 3072, gemm_type=GemmType.INDEXED)
+    assert _without_evict_hint(cfg_87) == base_87
+
+    layer_80 = dataclasses.replace(layer_87, sm_version=80)
+    cfg_bi = Sm80Heuristics.get_config(
+        layer_80, shape_m=3072, gemm_type=GemmType.INDEXED, use_batch_invariant=True
+    )
+    base_bi = DeviceHeuristics.get_config.__func__(
+        Sm80Heuristics, layer_80, 3072, gemm_type=GemmType.INDEXED, use_batch_invariant=True
+    )
+    assert _without_evict_hint(cfg_bi) == base_bi
