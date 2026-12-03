@@ -41,11 +41,13 @@ class AutoRoundWeightSchema(BaseWeightSchema):
                 zero_point=not self.sym,
             )
         elif "gptq" in fmt or "auto_round" in fmt:
-            # auto_gptq and native auto_round pack qzeros as (zp - 1) (GPTQ v1),
-            # whereas gptq_v2 stores true unsigned zero points directly.
+            # Only auto_gptq packs qzeros as (zp - 1) (GPTQ v1); native auto_round,
+            # auto_round:gptqmodel, and gptq_v2/gptqv2 store true zero points directly.
             fmt_lower = fmt.lower()
-            is_gptq_v2 = "gptq_v2" in fmt_lower or "gptqv2" in fmt_lower
-            checkpoint_format = self.checkpoint_format or ("gptq_v2" if is_gptq_v2 else "gptq")
+            has_direct_zp = any(tag in fmt_lower for tag in ("gptqmodel", "gptq_v2", "gptqv2"))
+            is_gptq_v1 = "gptq" in fmt_lower and not has_direct_zp
+            default_checkpoint_format = "gptq" if is_gptq_v1 else "gptq_v2"
+            checkpoint_format = self.checkpoint_format or default_checkpoint_format
             self._delegate = GPTQWeightSchema(
                 bits=self.bits,
                 group_size=self.group_size,

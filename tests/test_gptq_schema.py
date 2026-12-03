@@ -177,20 +177,33 @@ def test_gptq_from_config_checkpoint_format() -> None:
 
 
 def test_autoround_delegate_checkpoint_format() -> None:
-    auto_gptq = BaseWeightSchema.from_config(
+    default_auto_round = BaseWeightSchema.from_config(
         {
             "quant_method": "auto-round",
             "bits": 4,
             "group_size": 128,
             "sym": False,
-            "packing_format": "auto_round:auto_gptq",
         }
     )
-    assert isinstance(auto_gptq, AutoRoundWeightSchema)
-    assert isinstance(auto_gptq._delegate, GPTQWeightSchema)
-    assert auto_gptq._delegate.checkpoint_format == "gptq"
+    assert isinstance(default_auto_round, AutoRoundWeightSchema)
+    assert isinstance(default_auto_round._delegate, GPTQWeightSchema)
+    assert default_auto_round._delegate.checkpoint_format == "gptq"
 
-    for fmt in ("auto_round:gptq_v2", "auto_round:gptqv2"):
+    for fmt in ("auto_round:auto_gptq", "auto_gptq"):
+        v1_schema = BaseWeightSchema.from_config(
+            {
+                "quant_method": "auto-round",
+                "bits": 4,
+                "group_size": 128,
+                "sym": False,
+                "packing_format": fmt,
+            }
+        )
+        assert isinstance(v1_schema, AutoRoundWeightSchema)
+        assert isinstance(v1_schema._delegate, GPTQWeightSchema)
+        assert v1_schema._delegate.checkpoint_format == "gptq"
+
+    for fmt in ("auto_round", "auto_round:gptqmodel", "auto_round:gptq_v2", "auto_round:gptqv2"):
         v2_schema = BaseWeightSchema.from_config(
             {
                 "quant_method": "auto-round",
@@ -204,13 +217,27 @@ def test_autoround_delegate_checkpoint_format() -> None:
         assert isinstance(v2_schema._delegate, GPTQWeightSchema)
         assert v2_schema._delegate.checkpoint_format == "gptq_v2"
 
-    explicit_v2 = BaseWeightSchema.from_config(
+    explicit_v1 = BaseWeightSchema.from_config(
         {
             "quant_method": "auto-round",
             "bits": 4,
             "group_size": 128,
             "sym": False,
             "packing_format": "auto_round:gptqmodel",
+            "checkpoint_format": "gptq",
+        }
+    )
+    assert isinstance(explicit_v1, AutoRoundWeightSchema)
+    assert isinstance(explicit_v1._delegate, GPTQWeightSchema)
+    assert explicit_v1._delegate.checkpoint_format == "gptq"
+
+    explicit_v2 = BaseWeightSchema.from_config(
+        {
+            "quant_method": "auto-round",
+            "bits": 4,
+            "group_size": 128,
+            "sym": False,
+            "packing_format": "auto_round:auto_gptq",
             "checkpoint_format": "gptq_v2",
         }
     )
@@ -457,6 +484,30 @@ def test_gptq_symmetric_ignores_qzeros(checkpoint_format: str) -> None:
                 "packing_format": "auto_round:auto_gptq",
             },
             "gptq",
+            4,
+            torch.bfloat16,
+        ),
+        (
+            {
+                "quant_method": "auto-round",
+                "bits": 4,
+                "group_size": 64,
+                "sym": False,
+                "packing_format": "auto_round",
+            },
+            "gptq_v2",
+            4,
+            torch.bfloat16,
+        ),
+        (
+            {
+                "quant_method": "auto-round",
+                "bits": 4,
+                "group_size": 64,
+                "sym": False,
+                "packing_format": "auto_round:gptqmodel",
+            },
+            "gptq_v2",
             4,
             torch.bfloat16,
         ),
