@@ -556,6 +556,7 @@ class TuningConfig(BaseHummingConfig):
     warp_shape: tuple[int, int, int]
 
     use_stream_k: bool = True
+    use_ordered_stream_k: bool = False
 
     wgmma_use_late_as: bool = False
     wgmma_split_issue_wait: bool = False
