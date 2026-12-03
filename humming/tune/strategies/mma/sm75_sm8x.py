@@ -157,7 +157,7 @@ class Sm75Sm8xMmaStrategy(BaseMmaStrategy):
             return None
 
         k_iters = math.ceil((layer.shape_k - layer.pad_shape_k) / bk)
-        top_stages = max(2, min(6, k_iters))
+        top_stages = max(2, min(6, max(2, k_iters // 2) if k_iters <= 8 else k_iters))
         evict_weights = self._default_evict_weights(problem, bm)
 
         # Prefer the deepest pipeline that fits SMEM, using output_chunk_rows=32 only when needed.
@@ -180,7 +180,7 @@ class Sm75Sm8xMmaStrategy(BaseMmaStrategy):
         return None
 
     def _score_config(self, problem: TuningProblem, config: dict) -> float:
-        """Dimensionless Roofline + SM-wave latency proxy for SM75/SM8x MMA (smaller = faster)."""
+        """Physical SM-cycle latency estimator for SM75/SM8x MMA (smaller = faster)."""
         layer, device = problem.layer_config, problem.device
         assert device.num_sms is not None
         bm, bn, bk = config["block_shape"]
@@ -189,104 +189,66 @@ class Sm75Sm8xMmaStrategy(BaseMmaStrategy):
         stages = config["num_stages"]
         use_sk = bool(config["use_stream_k"])
 
-        shape_n = layer.shape_n - layer.pad_shape_n
-        shape_k = layer.shape_k - layer.pad_shape_k
         a_bits = layer.a_dtype.num_bits
-        b_bits = layer.b_dtype.num_bits
         k_scale = self._k_scale(problem)
-        math_warps = (bm // wm) * (bn // wn) * (bk // wk)
-
-        tiles, grid, waves, _ = self._tile_geometry(problem, config)
-        k_iters = math.ceil(shape_k / bk)
-
-        if use_sk:
-            stream_tiles = tiles if tiles <= grid else (tiles % grid)
-            dp_waves = (tiles - stream_tiles) // grid
-            slices_per_tile = max(1.0, grid / max(1, stream_tiles))
-            sk_iters = math.ceil(stream_tiles * k_iters / grid)
-            eff_k_work = float(dp_waves * k_iters + sk_iters)
-        else:
-            slices_per_tile = 1.0
-            eff_k_work = float(waves * k_iters)
-
-        # Compute-to-bandwidth ridge normalized to A800 (SM80/87 have 2x TC ops/clk/SM vs SM75/86/89).
-        tc_per_clk = 2.0 if device.sm_version in (80, 87) else 1.0
-        if device.memory_bandwidth_gbps and device.sm_clock_khz:
-            bw_per_sm = device.memory_bandwidth_gbps / device.num_sms
-            ridge = (device.sm_clock_khz / 1_000_000.0) * tc_per_clk / max(1e-6, bw_per_sm)
-            mem_pressure = min(2.2, max(0.55, ridge / 0.15))
-        else:
-            mem_pressure = 1.0
-        base_k = 32 * k_scale
-        k_ratio = bk / base_k
-
-        is_native = a_bits == b_bits
         has_partial = self._has_partial_accum(problem)
-        tc_rate = 4.0 if a_bits == 4 else (2.0 if a_bits == 8 else 1.0)
-        dequant_compute = 1.0 if is_native else 1.45
+
+        warps_m = bm // wm
+        math_warps = warps_m * (bn // wn) * (bk // wk)
+        tiles, _, _, _ = self._tile_geometry(problem, config)
+        active_ctas = ctas if use_sk else min(ctas, max(1, math.ceil(tiles / device.num_sms)))
+        total_warps = math_warps * active_ctas
 
         sat_warps = (device.max_threads_per_sm // 32) / 4.0
-        occ_ratio = (math_warps * ctas) / max(1.0, sat_warps)
+        occ_ratio = total_warps / max(1.0, sat_warps)
         occ_factor = (
             1.0
             if occ_ratio >= 1.0
-            else (1.06 if occ_ratio >= 0.75 else (1.16 if occ_ratio >= 0.50 else 1.40))
+            else (1.08 if occ_ratio >= 0.75 else (1.24 if occ_ratio >= 0.50 else 1.55))
         )
-        is_fp8_f16_acc = problem.use_f16_accum and a_bits == 8 and layer.a_dtype.is_floating_point_type
-        accum_scale = 0.55 if is_fp8_f16_acc else (0.85 if problem.use_f16_accum else 1.0)
-        sm_math = (
-            ctas
-            * (bm / 128.0)
-            * (bn / 128.0)
-            * k_ratio
-            * dequant_compute
-            * occ_factor
-            * accum_scale
-            / tc_rate
-        )
+        per_cta_eff = 1.75 if math_warps < 4 else 1.0
+        mem_warp_eff = per_cta_eff * (1.0 if total_warps >= 8 else (1.12 if total_warps >= 4 else 1.32))
+        alu_warp_eff = min(1.0, total_warps / 4.0) / per_cta_eff
 
-        scale_bits = (
-            layer.bs_dtype.num_bits / layer.weight_scale_group_size
-            if layer.is_group_weight_scale and layer.weight_scale_group_size > 0
-            else 0.0
-        )
-        weight_bits = b_bits + scale_bits
-        dequant_load = 1.0 if is_native else 1.32
-        b_load = (bn / 128.0) * k_ratio * (weight_bits / 8.0) * dequant_load * mem_pressure * 0.72
-        a_load = (bm / 128.0) * k_ratio * (a_bits / 8.0) * mem_pressure * 0.55
-        # Concurrent CTAs share L2-cached weights and overlap barrier stalls on dual-accum kernels.
-        l2_bytes = device.l2_cache_size or 0
-        weight_bytes = shape_n * shape_k * (weight_bits / 8.0)
-        b_l2_miss = min(1.0, max(0.20, weight_bytes / (0.65 * l2_bytes))) if l2_bytes > 0 else 1.0
-        b_contend = (0.35 + 0.25 * b_l2_miss) if has_partial else 0.78
-        sm_mem = ctas * a_load + (1.0 + b_contend * (ctas - 1)) * b_load
+        extra_iter_clk = 0.0
+        if has_partial and bk > 64 * k_scale:
+            extra_iter_clk += 150.0 * (bk / (64.0 * k_scale) - 1.0)
+        if has_partial and total_warps <= 4:
+            extra_iter_clk += 110.0 if total_warps == 4 else 200.0
+        if a_bits == 16 and (wk >= 256 or (bk >= 256 and bn >= 128)):
+            extra_iter_clk += 95.0
 
-        has_multi_cta_work = has_partial and (use_sk or tiles > device.num_sms)
-        raw_stage_stall = 0.45 if stages == 2 else (0.18 if stages == 3 else (0.06 if stages == 4 else 0.02))
-        stage_stall = raw_stage_stall / (1.0 + 0.65 * (ctas - 1)) if has_multi_cta_work else raw_stage_stall
-        cta_stall = (0.22 if ctas == 1 else (0.04 if ctas == 2 else 0.0)) if has_multi_cta_work else 0.0
-        sched_stall = 0.30 if (has_partial and (math_warps * ctas) < 4) else 0.0
-        # Dual-accum with bk > 128 inflates inner rescaling/register pressure and drops SMEM stages.
-        wide_partial_penalty = 0.50 * (bk / 128.0 - 1.0) if (has_partial and bk > 128) else 0.0
-        iter_time = max(sm_math, sm_mem) + 0.22 + stage_stall + cta_stall + sched_stall + wide_partial_penalty
-        if use_sk:
-            # Pipeline drain scales with iter_time; global fixup scales with per-base-K tile cost.
-            sk_drain = 1.8 * min(stages, 5) * iter_time
-            sk_fixup = (3.6 * min(stages, 5) + (4.2 * slices_per_tile if slices_per_tile > 1.25 else 0.0)) * (
-                iter_time / k_ratio
-            )
-        else:
-            sk_drain = 0.0
-            sk_fixup = 0.0
+        accum_div = 64 if problem.use_f16_accum else 32
+        total_acc = ((wm * wn) // accum_div) * (2 if has_partial else 1)
+        iter_mult = 1.0
+        if device.sm_version >= 80 and total_acc >= 96 and stages <= 2:
+            iter_mult *= 1.32
+        elif device.sm_version >= 80 and total_acc >= 112 and stages <= 3:
+            iter_mult *= 1.18
+        elif device.sm_version < 80 and total_acc >= 96 and math_warps <= 4 and active_ctas == 1:
+            iter_mult *= 1.20
 
-        b_global = (
-            (tiles * (bn / 128.0) * k_iters * k_ratio * (weight_bits / 8.0) / device.num_sms)
-            * 0.16
-            * mem_pressure
-            * b_l2_miss
+        is_a800 = device.sm_version in (80, 87)
+        mem_lat_clk = 240.0 if device.sm_version < 80 else (480.0 if is_a800 else 400.0)
+        return self._score_physical_cycles(
+            problem,
+            config,
+            mma_type="mma",
+            eff_bm_tc=float(max(bm, 16)),
+            warps_m_dequant=warps_m,
+            tc_warp_eff=occ_factor * per_cta_eff,
+            alu_warp_eff=alu_warp_eff,
+            mem_warp_eff=mem_warp_eff,
+            mem_lat_clk=mem_lat_clk,
+            loop_overhead_clk=95.0,
+            extra_iter_clk=extra_iter_clk,
+            iter_mult=iter_mult,
+            spill_excess=self._mma_spill_excess(problem, config, has_partial=has_partial),
+            math_warps=math_warps,
+            sk_drain_mult=1.70 if is_a800 else 1.30,
+            sk_barrier_clk=360.0 if is_a800 else 260.0,
+            epilogue_base_clk=150.0,
         )
-        epilogue = waves * (0.35 + 0.12 * (bm * bn) / (128.0 * 128.0))
-        return eff_k_work * iter_time + sk_drain + sk_fixup + b_global + epilogue
 
     def _propose_scheme_c(self, problem: TuningProblem, *, batch_invariant: bool) -> Iterator[dict]:
         layer, device = problem.layer_config, problem.device
@@ -299,10 +261,9 @@ class Sm75Sm8xMmaStrategy(BaseMmaStrategy):
         base_min_bm = self._min_block_m(problem)
         min_bm = max(16, base_min_bm) if (batch_invariant and device.sm_version != 75) else base_min_bm
         has_partial = self._has_partial_accum(problem)
-        is_native = a_bits == b_bits
         is_large_smem = device.max_smem_size > 128 * 1024
 
-        raw_bks_a16: tuple[int, ...] = (32, 64, 128, 256) if shape_m <= 16 else (32, 64, 128)
+        raw_bks_a16: tuple[int, ...] = (32, 64, 128, 256) if shape_m <= 48 else (32, 64, 128)
         bks = [
             bk_a16 * k_scale
             for bk_a16 in raw_bks_a16
@@ -350,6 +311,8 @@ class Sm75Sm8xMmaStrategy(BaseMmaStrategy):
                 anchors=(32, 48, 64, 80, 96, 128),
                 clean_steps=_CLEAN_M_STEPS,
             )
+            if not batch_invariant and shape_m <= 37 and bn <= 128 and min_bm not in block_ms:
+                block_ms = [min_bm, *block_ms]
             for bm in block_ms:
                 wm_main = 64 if bm == 128 else bm
                 if bm <= 48 and bn <= 128:
@@ -397,17 +360,17 @@ class Sm75Sm8xMmaStrategy(BaseMmaStrategy):
                     for wm, wn, wk in dict.fromkeys(warps):
                         math_warps = (bm // wm) * (bn // wn) * (bk // wk)
                         accum_regs = (wm * wn) // (64 if problem.use_f16_accum else 32)
-                        if accum_regs * (2 if has_partial else 1) > max_accum_regs:
+                        total_accum = accum_regs * (2 if has_partial else 1)
+                        if total_accum > max_accum_regs:
                             continue
-                        frag_regs = ((wm * a_bits) // 32 + (wn * b_bits) // 16) if has_partial else 0
-                        base_overhead = (
-                            (32 if is_native else 44) if has_partial else (36 if is_native else 48)
-                        )
-                        needed_regs = accum_regs * (2 if has_partial else 1) + frag_regs + base_overhead
+                        non_accum = 64 + (16 if a_bits != b_bits else 0) + (20 if has_partial else 0)
+                        needed_regs = total_accum + non_accum
                         for ctas in cta_opts:
-                            # Prevent local-memory register spills from dual accumulators or high residency.
-                            avail_regs = min(255, device.max_registers_per_sm // (math_warps * ctas * 32))
-                            if needed_regs > avail_regs:
+                            # Prevent local-memory register spills from high residency or dual accumulators.
+                            avail_regs = min(
+                                255, (device.max_registers_per_sm // (math_warps * ctas * 32)) // 8 * 8
+                            )
+                            if ctas >= 2 and needed_regs >= avail_regs:
                                 continue
                             push_tile(
                                 self._make_tile(problem, bm=bm, bn=bn, bk=bk, wm=wm, wn=wn, wk=wk, ctas=ctas)
@@ -416,9 +379,15 @@ class Sm75Sm8xMmaStrategy(BaseMmaStrategy):
         if not pool:
             return
         scored = [(self._score_config(problem, cfg), cfg) for cfg in pool]
+
+        def regime_key(cfg: dict) -> tuple:
+            tiles, _, _, _ = self._tile_geometry(problem, cfg)
+            eff_cta = cfg["num_ctas_per_sm"] if (cfg["use_stream_k"] or tiles > device.num_sms) else 1
+            return (cfg["block_shape"], bool(cfg["use_stream_k"]), eff_cta)
+
         ranked = self._select_diverse_top_k(
             scored,
-            regime_key_fn=lambda cfg: (cfg["block_shape"], cfg["num_ctas_per_sm"]),
+            regime_key_fn=regime_key,
             axis_fn=lambda cfg: (bool(cfg["use_stream_k"]), cfg["block_shape"][1] >= 128),
             top_k=self.max_candidates,
             diverse_prefix=4,

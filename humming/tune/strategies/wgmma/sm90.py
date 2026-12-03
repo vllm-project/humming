@@ -239,7 +239,19 @@ class Sm90WgmmaStrategy(BaseMmaStrategy):
             if not is_valid_mc_b:
                 return False
 
-        return self._fits_tuning_resources(problem, config)
+        if not self._fits_tuning_resources(problem, config):
+            return False
+        # Non-WS WGMMA unrolling >=4 fused-E8M0 scale groups per stage causes severe register spills (>10x).
+        if not is_ws and layer.use_fused_e8m0_scale and bk >= 128:
+            return False
+        # Guard against severe local-memory spills on dual-accum/RS tiles (both c=1 and c>=2).
+        accum_div = 64 if problem.use_f16_accum else 32
+        has_partial_a8 = self._has_partial_accum_a8(problem)
+        total_acc = ((bm * wn) // accum_div) * (2 if has_partial_a8 else 1)
+        non_accum = (40 if is_ss else 52) + (16 if not is_ws else 0) + (12 if has_partial_a8 else 0)
+        if total_acc + non_accum > self._math_register_budget(problem, config):
+            return False
+        return True
 
     def _make_tile(
         self,
@@ -265,7 +277,9 @@ class Sm90WgmmaStrategy(BaseMmaStrategy):
         a_bits = layer.a_dtype.num_bits
         is_ss = a_bits == layer.b_dtype.num_bits
         k_iters = math.ceil((layer.shape_k - layer.pad_shape_k) / bk)
-        top_stages = max(3, min(8, k_iters))
+        # Multi-CTA A16 RS-WGMMA achieves peak SK overlap at 4 stages (shorter drain & lower SMEM).
+        stage_cap = 4 if (a_bits == 16 and not is_ss and ctas >= 2) else 8
+        top_stages = max(3, min(stage_cap, k_iters))
         has_multicast = mc_a > 1 or mc_b > 1
         evict_weights = False if has_multicast else self._default_evict_weights(problem, bm)
         check_raster = 1 if raster is None else raster
@@ -320,13 +334,12 @@ class Sm90WgmmaStrategy(BaseMmaStrategy):
         return None
 
     def _score_wgmma_config(self, problem: TuningProblem, config: dict) -> float:
-        """Dimensionless Roofline + SM-wave latency proxy for Hopper SM90 (smaller = faster)."""
+        """Physical SM-cycle latency estimator for Hopper SM90 WGMMA (smaller = faster)."""
         layer, device = problem.layer_config, problem.device
         assert device.num_sms is not None
         bm, bn, bk = config["block_shape"]
         _, wn, wk = config["warp_shape"]
         ctas = config["num_ctas_per_sm"]
-        stages = config["num_stages"]
         use_ws = bool(config.get("use_warp_spec", False))
         use_tma = bool(config.get("use_tma", False))
         use_sk = bool(config["use_stream_k"])
@@ -334,113 +347,60 @@ class Sm90WgmmaStrategy(BaseMmaStrategy):
         mc_b = config.get("multi_cast_size_b", 1)
         cluster_size = mc_a * mc_b
 
-        shape_n = layer.shape_n - layer.pad_shape_n
-        shape_k = layer.shape_k - layer.pad_shape_k
-        a_bits = layer.a_dtype.num_bits
-        b_bits = layer.b_dtype.num_bits
-        is_ss = a_bits == b_bits
         k_scale = self._k_scale(problem)
+        k_ratio = bk / (64.0 * k_scale)
+        has_partial_a8 = self._has_partial_accum_a8(problem)
 
-        tiles, grid, waves, _ = self._tile_geometry(problem, config)
-        k_iters = math.ceil(shape_k / bk)
-
-        if use_sk:
-            tile_groups = tiles // cluster_size
-            cta_groups = max(1, grid // cluster_size)
-            stream_groups = tile_groups if tile_groups <= cta_groups else (tile_groups % cta_groups)
-            dp_waves = (tile_groups - stream_groups) // cta_groups
-            slices_per_tile = max(1.0, cta_groups / max(1, stream_groups))
-            sk_iters = math.ceil(stream_groups * k_iters / cta_groups)
-            sk_overhead = 1.8 * min(stages, 5) + (1.6 * slices_per_tile if slices_per_tile > 1.5 else 0.0)
-            eff_k_work = dp_waves * k_iters + sk_iters + sk_overhead
-        else:
-            eff_k_work = float(waves * k_iters)
-
-        # Reference Hopper HBM bandwidth per SM (~30 GB/s/SM on H100/H200; H20 is compute-heavier via scale).
-        mem_pressure = self._device_mem_pressure(problem, ref_bw_per_sm=30.0)
-        base_k = 64 * k_scale
-        k_ratio = bk / base_k
-
-        # WGMMA math throughput: 2 math warpgroups (8 warps) saturate tensor cores; 8-bit has 2x TC rate.
         math_warps = (bn // wn) * (bk // wk)
         num_wgs = max(1, math_warps // 4)
-        wg_eff = 1.0 if num_wgs >= 2 else (1.20 if bm <= 32 else 1.72)
-        tc_rate = 2.0 if a_bits == 8 else 1.0
-        if is_ss:
-            dequant_compute = 1.0
-        elif layer.use_packed_k_layout:
-            dequant_compute = 1.25
-        else:
-            dequant_compute = 1.45
-        accum_scale = 0.88 if problem.use_f16_accum else 1.0
-        math_time = (
-            (bm / 128.0)
-            * (bn / 128.0)
-            * k_ratio
-            * wg_eff
-            * dequant_compute
-            * accum_scale
-            * self.compute_to_bw_scale
-            / tc_rate
-        )
+        tiles, _, _, _ = self._tile_geometry(problem, config)
+        active_ctas = ctas if use_sk else min(ctas, max(1, math.ceil(tiles / device.num_sms)))
+        total_wgs = num_wgs * active_ctas
 
-        scale_bits = (
-            layer.bs_dtype.num_bits / layer.weight_scale_group_size
-            if layer.is_group_weight_scale and layer.weight_scale_group_size > 0
-            else 0.0
-        )
-        weight_bits = b_bits + scale_bits
-        dequant_load = 1.0 if is_ss else (1.18 if layer.use_packed_k_layout else 1.30)
-        tma_load_factor = 0.78 if use_ws else (0.90 if use_tma else 1.0)
-        mc_a_factor = 0.78 if mc_a > 1 else 1.0
-        mc_b_factor = 0.78 if mc_b > 1 else 1.0
-        b_load = (
-            (bn / 128.0)
-            * k_ratio
-            * (weight_bits / 8.0)
-            * dequant_load
-            * tma_load_factor
-            * mc_b_factor
-            * mem_pressure
-            * 1.35
-        )
-        a_load = (bm / 128.0) * k_ratio * (a_bits / 8.0) * tma_load_factor * mc_a_factor * mem_pressure * 0.85
-
-        # WGMMA pipelines >=5 stages hide TMA/cp.async latency best; 3-stage pipelines stall more.
-        stage_stall = (0.16 if use_ws else 0.20) if stages == 3 else (0.06 if stages == 4 else 0.02)
-        has_partial_accum = self._has_partial_accum_a8(problem)
+        # Two active math warpgroups per SM saturate Hopper WGMMA; 1 WG underutilizes Tensor Cores.
+        # Half-width WGMMA (wn <= 16 -> m64n64) incurs extra issue/wait overhead vs m64n128 (wn >= 32).
+        wg_eff = 1.0 if total_wgs >= 2 else (1.42 if bm <= 32 else 1.72)
+        wgmma_n_eff = 1.18 if (wn <= 16 and bm >= 96 and has_partial_a8) else 1.0
+        ws_tc_scale = 0.90 if (use_ws and bm >= 32) else 1.0
+        load_eff = 0.78 if use_ws else (0.90 if use_tma else 1.0)
+        extra_iter_clk = 0.0
         scale_group = max(layer.input_scale_group_size, layer.weight_scale_group_size)
-        sub_group_penalty = 0.25 if (has_partial_accum and scale_group > 0 and bk < scale_group) else 0.0
-        wide_k_penalty = 0.22 * (k_ratio - 1.0) if (k_ratio > 1.0 and bm >= 64) else 0.0
-        # Split-K inside a CTA (wk < bk) adds warp-level reduction overhead except on packed-K small-M.
-        warp_k_penalty = 0.12 if (wk < bk and not (layer.use_packed_k_layout and bm <= 64)) else 0.0
-        iter_time = (
-            max(math_time, b_load + a_load)
-            + 0.14
-            + stage_stall
-            + sub_group_penalty
-            + wide_k_penalty
-            + warp_k_penalty
+        if has_partial_a8 and scale_group > 0 and bk < scale_group:
+            extra_iter_clk += 100.0
+        if k_ratio > 1.0 and bm >= 64:
+            extra_iter_clk += 90.0 * (k_ratio - 1.0)
+        if wk < bk and not (layer.use_packed_k_layout and bm <= 64) and not (bn == 64 and num_wgs >= 2):
+            extra_iter_clk += 130.0 if bm >= 64 else 55.0
+        if cluster_size > 1:
+            extra_iter_clk += 35.0
+
+        # Two 1-WG CTAs fill Hopper's 2 SM WG slots; >=3 large CTAs contend for registers & SMEM.
+        iter_mult = 1.15 if (active_ctas >= 3 and bm > 32) else 1.0
+        cta_slice_div = math.sqrt(active_ctas) if active_ctas > 1 else 1.0
+        mode_epilogue = 280.0 if use_ws else (180.0 if use_tma else 120.0)
+        cluster_epilogue = 85.0 if cluster_size > 1 else 0.0
+        return self._score_physical_cycles(
+            problem,
+            config,
+            mma_type="wgmma",
+            eff_bm_tc=float(max(bm, 24)),
+            warps_m_dequant=1,
+            tc_warp_eff=wg_eff * wgmma_n_eff * ws_tc_scale,
+            alu_warp_eff=min(1.0, total_wgs * 0.65),
+            mem_warp_eff=math.sqrt(wg_eff),
+            load_eff=load_eff,
+            compute_to_bw_scale=self.compute_to_bw_scale,
+            mem_lat_clk=520.0,
+            loop_overhead_clk=50.0,
+            extra_iter_clk=extra_iter_clk,
+            iter_mult=iter_mult,
+            spill_excess=self._mma_spill_excess(problem, config, has_partial=has_partial_a8),
+            math_warps=math_warps,
+            sk_drain_mult=1.35,
+            sk_barrier_clk=300.0,
+            cta_slice_div=cta_slice_div,
+            epilogue_base_clk=mode_epilogue + cluster_epilogue,
         )
-
-        if ctas >= 2:
-            residency_scale = 1.66 if self.compute_to_bw_scale > 1.5 else 1.74
-            iter_time *= residency_scale * (ctas / 2.0)
-
-        l2_bytes = device.l2_cache_size or 0
-        weight_bytes = shape_n * shape_k * (weight_bits / 8.0)
-        b_l2_miss = min(1.0, max(0.20, weight_bytes / (0.65 * l2_bytes))) if l2_bytes > 0 else 1.0
-        b_global = (
-            (tiles * (bn / 128.0) * k_iters * k_ratio * (weight_bits / 8.0) * mc_b_factor / device.num_sms)
-            * 0.16
-            * mem_pressure
-            * b_l2_miss
-        )
-
-        mode_overhead = 0.62 if use_ws else (0.36 if use_tma else 0.20)
-        cluster_overhead = 0.18 if cluster_size > 1 else 0.0
-        epilogue = waves * (0.40 + mode_overhead + cluster_overhead + 0.12 * (bm * bn) / (128.0 * 128.0))
-        return eff_k_work * iter_time + b_global + epilogue
 
     def _build_candidate_pool(self, problem: TuningProblem) -> list[dict]:
         layer, device = problem.layer_config, problem.device
@@ -455,17 +415,18 @@ class Sm90WgmmaStrategy(BaseMmaStrategy):
         bns: tuple[int, ...] = (128, 256) if a_bits == 16 else (64, 128, 256)
         needs_a8_bk64 = (
             layer.shape_k < 1024
+            or shape_m >= 128
             or layer.input_scale_group_size == 64
             or (not layer.use_fused_e8m0_scale and layer.weight_scale_group_size == 64)
         )
         if a_bits == 16:
             raw_bks: tuple[int, ...] = (64, 128, 256)
         elif layer.use_packed_k_layout:
-            raw_bks = (128, 256)
+            raw_bks = (128, 256, 512) if shape_m <= 48 else (128, 256)
         elif needs_a8_bk64:
-            raw_bks = (64, 128, 256)
+            raw_bks = (64, 128, 256, 512) if shape_m <= 48 else (64, 128, 256)
         else:
-            raw_bks = (128, 256)
+            raw_bks = (128, 256, 512) if shape_m <= 48 else (128, 256)
 
         bks = [
             bk
@@ -543,21 +504,37 @@ class Sm90WgmmaStrategy(BaseMmaStrategy):
                         mc_options.append((1, 2))
 
                 for bk in bks:
+                    if a_bits == 8 and bk >= 512 and (bm > 32 or bn > 64):
+                        continue
+                    is_small_large_m_bk64 = (
+                        a_bits == 8
+                        and bk == 64
+                        and shape_m >= 128
+                        and bm * bn < 128 * 128
+                        and layer.shape_k >= 1024
+                    )
+                    if is_small_large_m_bk64:
+                        continue
                     if layer.use_packed_k_layout:
                         wks: tuple[int, ...] = (128,)
                     elif is_bi:
                         wks = (bk,)
                     else:
-                        half_k = bk // 2
+                        max_wk = 1024 // a_bits
                         min_wk = 512 // a_bits
-                        can_split_k = half_k >= min_wk and (
-                            a_bits == 16 or bm <= 64 or (layer.weight_scale_group_size == half_k)
-                        )
-                        wks = (bk, half_k) if can_split_k else (bk,)
+                        half_k = bk // 2
+                        if bk > max_wk:
+                            wks = (max_wk,)
+                        else:
+                            can_split_k = half_k >= min_wk and (
+                                a_bits == 16 or bm <= 64 or (layer.weight_scale_group_size == half_k)
+                            )
+                            wks = (bk, half_k) if can_split_k else (bk,)
 
+                    max_math_warps = 16 if (bm <= 32 and bn == 64 and bk >= 512) else 8
                     for wn in wns:
                         for wk in wks:
-                            if (bn // wn) * (bk // wk) > 8:
+                            if (bn // wn) * (bk // wk) > max_math_warps:
                                 continue
                             # Warp-specialized TMA tiles.
                             if bn == 256 and wn == 32:
@@ -615,10 +592,15 @@ class Sm90WgmmaStrategy(BaseMmaStrategy):
             return
         scored = [(self._score_wgmma_config(problem, cfg), cfg) for cfg in pool]
 
+        device = problem.device
+        assert device.num_sms is not None
+
         def regime_of(cfg: dict) -> tuple:
             mode = "WS" if cfg.get("use_warp_spec") else ("TM" if cfg.get("use_tma") else "PL")
             bm, bn, bk = cfg["block_shape"]
-            return (mode, bm, bn, bk, cfg["num_ctas_per_sm"])
+            tiles, _, _, _ = self._tile_geometry(problem, cfg)
+            eff_cta = cfg["num_ctas_per_sm"] if (cfg["use_stream_k"] or tiles > device.num_sms) else 1
+            return (mode, bool(cfg["use_stream_k"]), bm, bn, bk, eff_cta)
 
         ranked = self._select_diverse_top_k(
             scored,

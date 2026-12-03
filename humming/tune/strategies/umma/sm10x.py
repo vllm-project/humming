@@ -126,7 +126,8 @@ class Sm10xUmmaStrategy(BaseMmaStrategy):
         resident_ctas = (device.num_sms // cta_group) * ctas
         output_tiles = math.ceil(problem.shape_m / bm) * math.ceil(shape_n / (bn * cta_group))
 
-        if resident_ctas <= 0 or output_tiles % resident_ctas == 0 or k_iters <= 2 * stages:
+        bpg = self._stream_k_block_alignment(problem, bk)
+        if resident_ctas <= 0 or output_tiles % resident_ctas == 0 or k_iters < max(4, 2 * bpg):
             return (False,)
 
         waves = math.ceil(output_tiles / resident_ctas)
@@ -136,13 +137,11 @@ class Sm10xUmmaStrategy(BaseMmaStrategy):
 
         # A nearly full single data-parallel wave avoids Stream-K reduction/barrier overhead.
         is_dp_sm_saturated = waves == 1 and output_tiles >= 0.75 * resident_ctas
-        stream_work = Sm100UmmaHeuristics._get_stream_k_work(
-            layer, output_tiles, k_iters, bk, stages, resident_ctas
-        )
+        stream_work, sk_iters, slices_per_tile = self._simulate_stream_k(problem, config)
         dp_work = waves * k_iters
-        slices_per_tile = max(1.0, resident_ctas / max(1, output_tiles))
-        sk_overhead = 2.0 * stages + (2.0 * slices_per_tile if slices_per_tile > 1.5 else 0.0)
-        use_sk = not prefer_dp and not is_dp_sm_saturated and (stream_work + sk_overhead < dp_work)
+        sk_overhead = min(stages, 4) + (2.0 * slices_per_tile if slices_per_tile > 1.5 else 0.0)
+        can_amortize = sk_iters > 0 and (stream_work + sk_overhead < dp_work)
+        use_sk = not prefer_dp and not is_dp_sm_saturated and can_amortize
         return (use_sk, not use_sk)
 
     def _make_umma_tile(
@@ -209,86 +208,53 @@ class Sm10xUmmaStrategy(BaseMmaStrategy):
         return None
 
     def _score_umma_config(self, problem: TuningProblem, config: dict) -> float:
-        """Dimensionless analytical latency proxy for ranking UMMA tiles (smaller = faster)."""
-        layer, device = problem.layer_config, problem.device
-        assert device.num_sms is not None
+        """Physical SM-cycle latency estimator for Blackwell SM10x UMMA (smaller = faster)."""
+        layer = problem.layer_config
         bm, bn, bk = config["block_shape"]
-        cta_group = config.get("umma_cta_group_size", 1)
         ctas = config["num_ctas_per_sm"]
-        stages = config["num_stages"]
-        use_sk = bool(config["use_stream_k"])
+        cta_group = config.get("umma_cta_group_size", 1)
+        num_dq_wgs = config.get("umma_num_dequant_warpgroups", 1)
 
-        shape_m = problem.shape_m
-        shape_n = layer.shape_n - layer.pad_shape_n
         shape_k = layer.shape_k - layer.pad_shape_k
-        a_bits = layer.a_dtype.num_bits
-        b_bits = layer.b_dtype.num_bits
         is_ss = layer.use_raw_weight
-
         k_iters = math.ceil(shape_k / bk)
-        m_tiles = math.ceil(shape_m / bm)
-        n_groups = math.ceil(shape_n / (bn * cta_group))
-        output_tiles = m_tiles * n_groups
-        resident_groups = max(1, (device.num_sms // cta_group) * ctas)
-        waves = math.ceil(output_tiles / resident_groups)
 
-        if use_sk:
-            sk_work = Sm100UmmaHeuristics._get_stream_k_work(
-                layer, output_tiles, k_iters, bk, stages, resident_groups
-            )
-            slices_per_tile = max(1.0, resident_groups / max(1, output_tiles))
-            sk_penalty = 2.0 * stages + (2.5 * slices_per_tile if slices_per_tile > 1.5 else 0.0)
-            eff_k_work = sk_work + sk_penalty
-        else:
-            eff_k_work = float(waves * k_iters)
+        # Mirror umma.cuh TMEM double-buffering: bn=256 splits 512 cols into 2 output groups (256 cols
+        # each), leaving zero/partial spare TMEM cols for large bm so TC stalls during FP32 epilogue.
+        output_groups = max(1, bn // 128)
+        avail_cols = (512 // max(1, ctas)) // output_groups
+        acc_cols = round_up(bm, 32) if (is_ss and cta_group == 2) else bm
+        can_overlap_tmem = is_ss and config.get("smem_reuse_mode", "none") == "none"
+        spare_cols = max(0, avail_cols - acc_cols) if can_overlap_tmem else 0
+        overlap_rows = min(bm, (spare_cols // 32) * 32)
+        unoverlapped_frac = max(0.0, (bm - overlap_rows) / max(1, bm)) if is_ss else 0.0
+        tmem_epilogue_stall = unoverlapped_frac * (bm * bn * 4.0 / 16.0)
 
-        stage_k = 1024 // a_bits
-        k_ratio = bk / stage_k
-        scale_bits = (
-            layer.bs_dtype.num_bits / layer.weight_scale_group_size
-            if layer.is_group_weight_scale and layer.weight_scale_group_size > 0
-            else 0.0
-        )
-        weight_bits = b_bits + scale_bits
-        dequant_factor = 1.0 if is_ss else (2.2 if not layer.use_native_dequant else 1.3)
-        mem_pressure = self._device_mem_pressure(problem, ref_bw_per_sm=54.0)
-
-        # 2-CTA cooperative UMMA splits B and A loads across the pair, reducing per-CTA traffic.
-        b_share = 0.55 if cta_group == 2 else 1.0
-        a_share = 0.55 if cta_group == 2 else 1.0
-        b_load = (bn / 128.0) * k_ratio * (weight_bits / 16.0) * b_share * dequant_factor * mem_pressure
-        a_load = (bm / 128.0) * k_ratio * (a_bits / 16.0) * a_share * mem_pressure
-
-        # Tensor core issue time saturates near bm=128..256; tiny bm hits a fixed UMMA/TMEM floor.
-        eff_bm_math = max(bm, 64) if is_ss else max(bm, 48)
-        math_time = (eff_bm_math / 128.0) * (bn / 128.0) * k_ratio * (0.72 if cta_group == 2 else 1.0)
-        # Shallow pipelines (stages <= 2) cannot hide TMA load latency when K spans multiple stages.
-        stage_stall = (
-            0.55 if (stages <= 2 and k_iters > 2) else (0.18 if (stages == 3 and k_iters > 3) else 0.0)
-        )
-        stage_overhead = (0.45 if is_ss else 0.35) + stage_stall
-        iter_time = max(math_time, b_load + a_load) + stage_overhead
-        if ctas == 2:
-            iter_time *= 1.82
-
-        # Epilogue output-store volume scales with bm * bn, plus 2-CTA cluster synchronization overhead.
-        cluster_overhead = (1.8 if k_iters <= 4 else 0.5) if cta_group == 2 else 0.0
+        cluster_epilogue = (1100.0 if k_iters <= 4 else 180.0) if cta_group == 2 else 0.0
         if cta_group == 2 and bm < 64:
-            cluster_overhead += 3.5
-        epilogue = waves * (0.8 + 0.22 * math.ceil(bm / 32) * (bn / 128.0) + cluster_overhead)
+            cluster_epilogue += 1200.0
 
-        # Global DRAM/L2 B-traffic amplification across repeated M tiles.
-        total_b_work = (
-            output_tiles
-            * (bn * cta_group / 128.0)
-            * k_iters
-            * k_ratio
-            * (weight_bits / 16.0)
-            * dequant_factor
-        ) / device.num_sms
-        b_amplification = 0.35 * total_b_work * mem_pressure
-
-        return eff_k_work * iter_time + epilogue + b_amplification
+        # Dedicated dequant warpgroups run in parallel with async tcgen05 UMMA.
+        alu_warp_eff = 1.0 if num_dq_wgs >= 2 else 0.55
+        return self._score_physical_cycles(
+            problem,
+            config,
+            mma_type="umma",
+            eff_bm_tc=float(max(bm, 64 if is_ss else 48)),
+            warps_m_dequant=1,
+            tc_warp_eff=1.0,
+            alu_warp_eff=alu_warp_eff,
+            mem_warp_eff=1.0,
+            load_eff=0.88,
+            dequant_parallel_with_tc=True,
+            cta_group_tc_eff=0.85 if cta_group == 2 else 1.0,
+            mem_lat_clk=560.0,
+            loop_overhead_clk=120.0,
+            sk_drain_mult=1.35,
+            sk_barrier_clk=380.0,
+            epilogue_base_clk=280.0 + cluster_epilogue + tmem_epilogue_stall,
+            cold_fill_mult=0.75,
+        )
 
     def _build_candidate_pool(self, problem: TuningProblem) -> list[dict]:
         layer = problem.layer_config
@@ -371,7 +337,11 @@ class Sm10xUmmaStrategy(BaseMmaStrategy):
         scored = [(self._score_umma_config(problem, cfg), cfg) for cfg in pool]
         selected = self._select_diverse_top_k(
             scored,
-            regime_key_fn=lambda cfg: (cfg["block_shape"][:2], cfg.get("umma_cta_group_size", 1)),
+            regime_key_fn=lambda cfg: (
+                cfg["block_shape"],
+                bool(cfg["use_stream_k"]),
+                cfg.get("umma_cta_group_size", 1),
+            ),
             axis_fn=lambda cfg: cfg.get("umma_cta_group_size", 1),
             top_k=self.max_candidates,
             diverse_prefix=4,
