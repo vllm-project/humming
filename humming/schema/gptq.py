@@ -96,6 +96,7 @@ class GPTQWeightSchema(BaseWeightSchema):
         )
 
     def _add_zero_point_offset(self, qzeros: torch.Tensor) -> torch.Tensor:
+        assert 1 <= self.bits <= 8, f"GPTQ bits={self.bits} is not supported by humming"
         orig_device = qzeros.device
         orig_last_dim = qzeros.size(-1)
         pad_words = -orig_last_dim % self.bits
@@ -106,8 +107,7 @@ class GPTQWeightSchema(BaseWeightSchema):
         if pad_words > 0:
             packed = torch.nn.functional.pad(packed, (0, pad_words))
 
-        unpack_dtype = torch.uint8 if self.bits <= 8 else torch.int32
-        unpacked = ops.unpack_weight(packed, self.bits, dtype=unpack_dtype)
+        unpacked = ops.unpack_weight(packed, self.bits, dtype=torch.uint8)
         # GPTQ v1 checkpoints store packed (zp - 1); add 1 modulo 2^bits to recover true zp.
         max_code = (1 << self.bits) - 1
         adjusted = (unpacked + 1) & max_code

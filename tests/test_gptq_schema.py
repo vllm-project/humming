@@ -10,6 +10,7 @@ from humming.schema import BaseWeightSchema
 from humming.schema.autoround import AutoRoundWeightSchema
 from humming.schema.awq import AWQWeightSchema
 from humming.schema.gptq import GPTQWeightSchema
+from humming.testing.device import skip_if_unsupported
 
 
 def _pack_codes_cpu(codes: torch.Tensor, num_bits: int) -> torch.Tensor:
@@ -167,6 +168,11 @@ def test_gptq_from_config_checkpoint_format() -> None:
                 "sym": False,
                 "checkpoint_format": "marlin",
             }
+        )
+
+    with pytest.raises(AssertionError, match="bits=16"):
+        GPTQWeightSchema(bits=16, group_size=128, sym=False)._add_zero_point_offset(
+            torch.zeros((1, 16), dtype=torch.int32)
         )
 
 
@@ -368,7 +374,6 @@ def test_gptq_symmetric_ignores_qzeros(checkpoint_format: str) -> None:
     )
 
 
-@pytest.mark.skipif(not torch.cuda.is_available(), reason="CUDA is required")
 @pytest.mark.parametrize(
     ("quant_config", "checkpoint_format", "bits", "param_dtype"),
     [
@@ -489,6 +494,8 @@ def test_humming_layer_gptq_end_to_end_forward(
     bits: int,
     param_dtype: torch.dtype,
 ) -> None:
+    skip_if_unsupported(a_dtype=param_dtype)
+
     shape_n = 128
     shape_k = 256
     group_size = 64
