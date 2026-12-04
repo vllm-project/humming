@@ -406,3 +406,37 @@ def test_streamk_scheduler_spill(num_stages, num_sms, multicast, monkeypatch):
     shapes = (1, 193)
     results = KernelTestRunner(case).run(shapes)
     assert_kernel_test_shape_coverage(results, shapes)
+
+
+def test_tree_k_partial_reduction(monkeypatch):
+    if current_device.sm_version < 80:
+        pytest.skip("SM80+ MMA tree K-partial reduction test")
+    layer = LayerConfig(
+        shape_n=256,
+        shape_k=1024,
+        a_dtype=dtypes.bfloat16,
+        b_dtype=dtypes.uint4,
+        c_dtype=dtypes.bfloat16,
+        bs_dtype=dtypes.bfloat16,
+        weight_scale_group_size=128,
+    )
+    # K_WARPS = 256 / 32 = 8 (> 4) exercises the tree reduction in smem_reducer.cuh.
+    config = dict(
+        mma_type="mma",
+        block_shape=(16, 64, 256),
+        warp_shape=(16, 64, 32),
+        use_stream_k=False,
+        num_stages=2,
+        num_ctas_per_sm=1,
+        num_sms=4,
+    )
+    monkeypatch.setenv("HUMMING_TEST_TUNING_SOURCE", "heuristic")
+    monkeypatch.setattr("humming.testing.tuning.get_heuristics_config", lambda *args, **kwargs: config)
+    case = KernelTestCase(
+        name="tree-k-partial-reduction",
+        layer_config=layer,
+        compute_config=ComputeConfig(gemm_type=GemmType.DENSE),
+        seed=2026,
+    )
+    results = KernelTestRunner(case).run((16,))
+    assert_kernel_test_shape_coverage(results, (16,))

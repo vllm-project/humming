@@ -99,13 +99,11 @@ public:
         PRAGMA_UNROLL
         for (uint32_t i = 1; i < group_num_warps; i *= 2) {
           uint32_t buffer_id = group_warp_id % (group_num_warps / (2 * i));
-          if (group_warp_id >= group_num_warps / i) {
-            ctx.sync_math_threads();
-          } else if (group_warp_id >= group_num_warps / (2 * i)) {
+          if (group_warp_id < group_num_warps / i && group_warp_id >= group_num_warps / (2 * i)) {
             write_to_smem(buffer_id, m);
-            ctx.sync_math_threads();
-          } else {
-            ctx.sync_math_threads();
+          }
+          ctx.sync_math_threads();
+          if (group_warp_id < group_num_warps / (2 * i)) {
             read_from_smem_and_reduce(buffer_id, m);
           }
           ctx.sync_math_threads();
