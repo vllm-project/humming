@@ -198,7 +198,7 @@ class Sm100UmmaHeuristics(DeviceHeuristics):
         return layer_config.use_raw_weight and layer_config.a_dtype.num_bits != layer_config.b_dtype.num_bits
 
     @staticmethod
-    def _get_tmem_columns(layer_config, block_shape, num_stages, num_ctas_per_sm, cta_group_size=1):
+    def get_tmem_columns(layer_config, block_shape, num_stages, num_ctas_per_sm, cta_group_size=1):
         block_m, block_n, block_k = block_shape
         output_groups = block_n // 128
         operand_columns = 0 if layer_config.use_raw_weight else block_k * layer_config.a_dtype.num_bits // 32
@@ -226,6 +226,8 @@ class Sm100UmmaHeuristics(DeviceHeuristics):
             columns = constant_scale_columns + output_groups * (2 * operand_columns + accumulator_columns)
             tmem_columns = 1 << (columns - 1).bit_length()
         return tmem_columns
+
+    _get_tmem_columns = get_tmem_columns
 
     @classmethod
     def _fits_resources(
@@ -264,8 +266,8 @@ class Sm100UmmaHeuristics(DeviceHeuristics):
         return smem_size * num_ctas_per_sm <= cls.max_smem_size
 
     @staticmethod
-    def _get_stream_k_work(layer_config, output_tiles, k_iters, block_k, num_stages, resident_ctas):
-        # Mirror Scheduler's tail-wave selection and scale/stage alignment.
+    def _get_stream_k_work(layer_config, output_tiles, k_iters, block_k, resident_ctas):
+        # Mirror Scheduler's tail-wave selection and scale-group alignment.
         stream_tiles = output_tiles
         if output_tiles > resident_ctas:
             stream_tiles = output_tiles % resident_ctas
@@ -274,11 +276,10 @@ class Sm100UmmaHeuristics(DeviceHeuristics):
         data_parallel_waves = (output_tiles - stream_tiles) // resident_ctas
         scale_group = max(layer_config.input_scale_group_size, layer_config.weight_scale_group_size, 1)
         blocks_per_group = max(scale_group // block_k, 1)
-        alignment = math.lcm(blocks_per_group, num_stages)
         max_slices = 1 << (layer_config.c_dtype.mantissa_bits // 2)
-        min_slice_iters = math.ceil((k_iters - 1) / (max_slices - 1))
+        min_slice_iters = max(min(k_iters, 2), math.ceil((k_iters - 1) / (max_slices - 1)))
         slice_iters = max(math.ceil(stream_tiles * k_iters / resident_ctas), min_slice_iters)
-        slice_iters = round_up(slice_iters, alignment) if stream_tiles else 0
+        slice_iters = round_up(slice_iters, blocks_per_group) if stream_tiles else 0
         return data_parallel_waves * k_iters + slice_iters
 
     @classmethod
@@ -311,9 +312,7 @@ class Sm100UmmaHeuristics(DeviceHeuristics):
             tiles = math.ceil(shape_m / candidate_m) * n_blocks
             waves = math.ceil(tiles / resident_ctas)
             work = waves * k_iters
-            stream_work = cls._get_stream_k_work(
-                layer_config, tiles, k_iters, block_k, num_stages, resident_ctas
-            )
+            stream_work = cls._get_stream_k_work(layer_config, tiles, k_iters, block_k, resident_ctas)
             use_stream_k = not use_batch_invariant and stream_work + 2 * num_stages < work
             if use_stream_k:
                 work = stream_work + 2 * num_stages
@@ -540,7 +539,7 @@ class Sm100UmmaHeuristics(DeviceHeuristics):
             output_tiles = math.ceil(shape_m / block_m) * (shape_n // (128 * cta_group_size))
             data_parallel_work = math.ceil(output_tiles / resident_ctas) * k_iters
             stream_k_work = cls._get_stream_k_work(
-                layer_config, output_tiles, k_iters, block_k, num_stages, resident_ctas
+                layer_config, output_tiles, k_iters, block_k, resident_ctas
             )
             use_stream_k = stream_k_work + 2 * num_stages < data_parallel_work
 
@@ -600,9 +599,7 @@ class Sm100UmmaHeuristics(DeviceHeuristics):
         if num_stages < 2:
             return config
         data_parallel_work = math.ceil(output_tiles / resident_ctas) * k_iters
-        stream_k_work = cls._get_stream_k_work(
-            layer_config, output_tiles, k_iters, block_k, num_stages, resident_ctas
-        )
+        stream_k_work = cls._get_stream_k_work(layer_config, output_tiles, k_iters, block_k, resident_ctas)
         candidate = config | {
             "block_shape": block_shape,
             "warp_shape": (block_m, 32, block_k),
@@ -720,7 +717,7 @@ class Sm100UmmaHeuristics(DeviceHeuristics):
                         if not fits_resources:
                             continue
                         stream_k_work = cls._get_stream_k_work(
-                            layer_config, output_tiles, k_iters, block_k, num_stages, resident_ctas
+                            layer_config, output_tiles, k_iters, block_k, resident_ctas
                         )
                         data_parallel_work = math.ceil(output_tiles / resident_ctas) * k_iters
                         use_stream_k = (
@@ -983,9 +980,7 @@ class Sm100UmmaHeuristics(DeviceHeuristics):
             use_stream_k = False
             if not use_batch_invariant:
                 stream_work_samples = [
-                    cls._get_stream_k_work(
-                        layer_config, int(tile_count), k_iters, block_k, stages, resident_ctas
-                    )
+                    cls._get_stream_k_work(layer_config, int(tile_count), k_iters, block_k, resident_ctas)
                     for tile_count in tiles
                 ]
                 stream_work = np.asarray(stream_work_samples)

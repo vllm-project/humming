@@ -1,4 +1,3 @@
-import functools
 import math
 
 import numpy as np
@@ -7,6 +6,7 @@ from humming import dtypes
 from humming.config import GemmType, LayerConfig
 from humming.device import current_device
 from humming.tune.raster import get_moe_raster_group_m
+from humming.tune.workload import sample_expert_rows
 from humming.utils.math import round_up
 from humming.utils.smem import estimate_smem_size_layer
 
@@ -366,9 +366,9 @@ class DeviceHeuristics:
                 stream_stages = min(num_stages, max_num_stages - 1) if block_shape_m >= 64 else num_stages
                 k_iters = layer_config.shape_k // block_shape_k
                 scale_group = max(layer_config.input_scale_group_size, layer_config.weight_scale_group_size)
-                alignment = math.lcm(max(1, scale_group // block_shape_k), stream_stages)
+                alignment = max(1, scale_group // block_shape_k)
                 slice_iters = math.ceil(num_output_tiles * k_iters / blocks_per_wave)
-                slice_iters = max(slice_iters, math.ceil((k_iters - 1) / 9))
+                slice_iters = max(slice_iters, min(k_iters, 2), math.ceil((k_iters - 1) / 9))
                 slice_iters = round_up(slice_iters, alignment)
                 has_full_wave = slice_iters + 2 * stream_stages >= k_iters * 0.9
             has_many_full_waves = gemm_type == GemmType.DENSE and num_waves >= 8 and wave_utilization >= 0.98
@@ -387,8 +387,7 @@ class DeviceHeuristics:
         if use_fp32_accum and use_stream_k and has_large_a16_tile:
             num_stages = min(num_stages, max_num_stages - 1)
         if is_moe_a16 and use_stream_k:
-            # A fifth stage needs enough K work to amortize its startup and
-            # Scheduler's coarser stage-aligned Stream-K slices.
+            # A fifth stage needs enough K work to amortize its pipeline startup.
             num_stages = min(num_stages, max(4, layer_config.shape_k // block_shape_k // 2))
         if use_batch_invariant:
             assert not use_stream_k
@@ -423,23 +422,9 @@ class DeviceHeuristics:
         return config
 
     @staticmethod
-    @functools.lru_cache(maxsize=128)
     def _sample_expert_rows(shape_m: int, num_experts: int, probability_cv: float) -> np.ndarray:
         """Sample total routed rows, including top-k, without changing global RNG state."""
-        if not math.isfinite(probability_cv) or probability_cv < 0:
-            raise ValueError("expert probability CV must be finite and nonnegative")
-        random_state = np.random.RandomState(0)
-        counts = []
-        for _ in range(16):
-            if probability_cv == 0:
-                probabilities = np.full(num_experts, 1 / num_experts)
-            else:
-                weights = random_state.gamma(1 / probability_cv**2, size=num_experts)
-                probabilities = weights / weights.sum()
-            counts.append(random_state.multinomial(shape_m, probabilities))
-        result = np.asarray(counts)
-        result.flags.writeable = False
-        return result
+        return sample_expert_rows(shape_m, num_experts, probability_cv)
 
     @classmethod
     def get_expert_rows(

@@ -107,7 +107,8 @@ public:
       uint32_t offset = (col / kSwizzleInt4s * BlockShape::N + row) * kSwizzleInt4s + col % kSwizzleInt4s;
       offset ^= (smem_base / 128 + offset / 8) % kSwizzleInt4s;
       if constexpr (Ctx::kUseFlatWeight) offset = col * BlockShape::N + row;
-      ld_shared_dequant<ElementQB::kBits, kRowsPerLoad / 4>(smem_base + offset * 16 + half * 8, regs_ptr + n * kRowsPerLoad / 4);
+      ld_shared_dequant<ElementQB::kBits, kRowsPerLoad / 4, Ctx::kUseNativeLdmatrixDequant>(
+          smem_base + offset * 16 + half * 8, regs_ptr + n * kRowsPerLoad / 4);
     }
   }
 

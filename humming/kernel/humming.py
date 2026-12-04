@@ -2,6 +2,7 @@ import dataclasses
 import functools
 import json
 import math
+import threading
 from typing import ClassVar
 
 import jinja2
@@ -29,11 +30,15 @@ from humming.config.mma import (
     uses_undocumented_fp_operand,
 )
 from humming.device import current_device, get_device_index
+from humming.jit.compiler import PCH_STOP_MARKER
 from humming.jit.runtime import KernelRuntime
 from humming.tune import get_heuristics_config
 from humming.utils.smem import estimate_smem_size_config
 
-CODE_TEMPLATE = jinja2.Template("""
+CODE_TEMPLATE = jinja2.Template(
+    f"""#include <humming/kernel/common.cuh>
+{PCH_STOP_MARKER}"""
+    + """
 
 {{layer_config_macro}}
 
@@ -42,11 +47,11 @@ CODE_TEMPLATE = jinja2.Template("""
 {{tuning_config_macro}}
 
 #define HUMMING_USE_UMMA_PIPELINE {{use_umma_pipeline | int}}
-#define HUMMING_USE_NATIVE_LDMATRIX_DEQUANT {{use_native_ldmatrix_dequant | int}}
 #define HUMMING_BLOCK_SHAPE_M {{block_shape[0]}}
 #define HUMMING_BLOCK_SHAPE_N {{block_shape[1]}}
 #define HUMMING_BLOCK_SHAPE_K {{block_shape[2]}}
 
+#include <humming/utils/storage.cuh>
 {% if use_umma_pipeline %}
 #include <humming/kernel/humming_umma.cuh>
 {% elif use_warp_spec %}
@@ -74,6 +79,7 @@ public:
 class TuningConfig {
 public:
 {{tuning_config}}
+  static constexpr bool kUseNativeLdmatrixDequant = {{ 'true' if use_native_ldmatrix_dequant else 'false' }};
 };
 
 using SharedStorageType = SharedStorage<
@@ -121,7 +127,8 @@ extern "C" __constant__ uint32_t BS_DTYPE_ID = {{bs_dtype}}::kId;
 
 {{tuning_config_extern}}
 
-""")
+"""
+)
 
 
 @dataclasses.dataclass(kw_only=True)
@@ -130,6 +137,7 @@ class HummingKernel(KernelRuntime, LayerConfig, ComputeConfig, TuningConfig):
     disable_fast_math: ClassVar[bool] = True
     _str2kernel_cache: ClassVar[dict[tuple, torch.Tensor]] = {}
     _id2kernel: ClassVar[dict[int, "HummingKernel"]] = {}
+    _cache_lock: ClassVar[threading.Lock] = threading.Lock()
 
     def __post_init__(self):
         LayerConfig.__post_init__(self)
@@ -206,7 +214,8 @@ class HummingKernel(KernelRuntime, LayerConfig, ComputeConfig, TuningConfig):
 
         kernel_filename = self.kernel_filename
         self.kernel_id, self.kernel_name = ops.register_kernel(kernel_filename)
-        self._id2kernel[self.kernel_id] = self
+        with self._cache_lock:
+            self._id2kernel[self.kernel_id] = self
 
     @property
     def estimated_smem_size(self) -> int:
@@ -719,6 +728,45 @@ class HummingKernel(KernelRuntime, LayerConfig, ComputeConfig, TuningConfig):
         return layer_obj, compute_obj, tuning_obj
 
     @classmethod
+    def estimate_compile_cost(cls, kernel_args: dict) -> float:
+        """Estimate relative NVRTC/ptxas compile time for LPT parallel scheduling."""
+        block_shape = kernel_args.get("block_shape") or (64, 64, 64)
+        warp_shape = kernel_args.get("warp_shape") or block_shape
+        a_dtype = kernel_args.get("a_dtype")
+        b_dtype = kernel_args.get("b_dtype")
+        a_bits = dtypes.DataType.from_str(a_dtype).num_bits if a_dtype is not None else 16
+        b_bits = dtypes.DataType.from_str(b_dtype).num_bits if b_dtype is not None else a_bits
+
+        # Empirical NVRTC+ptxas predictors: per-warp MMA instruction volume,
+        # warp-specialized dual-path codegen, Stream-K reduction, and sub-byte
+        # / odd-bit weight dequantization.
+        mma_work = warp_shape[0] * warp_shape[1] * (warp_shape[2] * a_bits / 512.0)
+        mma_type = kernel_args.get("mma_type")
+        mma_type_value = mma_type.value if isinstance(mma_type, MmaType) else str(mma_type or "")
+        use_warp_spec = bool(kernel_args.get("use_warp_spec", False)) or mma_type_value == "umma"
+        warp_spec_multiplier = 1.6 if use_warp_spec else 1.0
+        stream_k_multiplier = 1.25 if kernel_args.get("use_stream_k", False) else 1.0
+        has_mixed_dtypes = a_dtype is not None and b_dtype is not None and str(b_dtype) != str(a_dtype)
+        dequant_multiplier = 1.3 if has_mixed_dtypes else 1.0
+        odd_bit_multiplier = 1.35 if b_bits in (3, 5, 6, 7) else 1.0
+        consumer_unroll = kernel_args.get("consumer_stage_unroll")
+        producer_unroll = kernel_args.get("producer_stage_unroll")
+        unroll = max(
+            1,
+            int(consumer_unroll) if consumer_unroll is not None else 1,
+            int(producer_unroll) if producer_unroll is not None else 1,
+        )
+        unroll_multiplier = 1.0 + 0.05 * (unroll - 1)
+        return (
+            mma_work
+            * warp_spec_multiplier
+            * stream_k_multiplier
+            * dequant_multiplier
+            * odd_bit_multiplier
+            * unroll_multiplier
+        )
+
+    @classmethod
     def prepare_kernels(
         cls,
         layer_config: str | dict,
@@ -731,8 +779,10 @@ class HummingKernel(KernelRuntime, LayerConfig, ComputeConfig, TuningConfig):
         compute_config_str = cls._prepare_config_str(compute_config)
         tuning_config_str = cls._prepare_config_str(tuning_config)
         cache_key = (layer_config_str, compute_config_str, tuning_config_str, device_index)
-        if cache_key in cls._str2kernel_cache:
-            return cls._str2kernel_cache[cache_key]
+        with cls._cache_lock:
+            cached = cls._str2kernel_cache.get(cache_key)
+        if cached is not None:
+            return cached
 
         config_objs = cls._resolve_configs(layer_config, compute_config, tuning_config, device_index)
         layer_config_obj, compute_config_obj, tuning_config_obj = config_objs
@@ -747,23 +797,34 @@ class HummingKernel(KernelRuntime, LayerConfig, ComputeConfig, TuningConfig):
                 dtype=torch.int64,
                 device="cpu",
             )
-            cls._str2kernel_cache[cache_key] = res
+            with cls._cache_lock:
+                cls._str2kernel_cache[cache_key] = res
             return res
 
-        kernel_specs = []
+        unique_specs: list[tuple[type[HummingKernel], dict]] = []
+        spec_index_by_key: dict[tuple[tuple[str, object], ...], int] = {}
         interval_configs = []
         for interval_config in tuning_config_obj:
             _, _, tuning_config_obj_single = interval_config
             kernel_config = layer_config_obj | compute_config_obj | tuning_config_obj_single
             num_sms = kernel_config.pop("num_sms", 0)
-            kernel_specs.append((cls, kernel_config))
-            interval_configs.append((interval_config, num_sms))
+            spec_key = tuple(
+                (key, tuple(value) if isinstance(value, list) else value)
+                for key, value in sorted(kernel_config.items())
+            )
+            spec_index = spec_index_by_key.get(spec_key)
+            if spec_index is None:
+                spec_index = len(unique_specs)
+                spec_index_by_key[spec_key] = spec_index
+                unique_specs.append((cls, kernel_config))
+            interval_configs.append((interval_config, num_sms, spec_index))
 
         res = []
-        kernels = cls.compile_many(kernel_specs, device_index)
-        for (config, num_sms), kernel in zip(interval_configs, kernels, strict=True):
-            res += [config[0], config[1], kernel.kernel_id, num_sms]
+        kernels = cls.compile_many(unique_specs, device_index)
+        for config, num_sms, spec_index in interval_configs:
+            res += [config[0], config[1], kernels[spec_index].kernel_id, num_sms]
 
         res = torch.tensor(res, dtype=torch.int64, device="cpu")
-        cls._str2kernel_cache[cache_key] = res
+        with cls._cache_lock:
+            cls._str2kernel_cache[cache_key] = res
         return res

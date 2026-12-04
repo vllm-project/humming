@@ -42,9 +42,6 @@ private:
 
   static constexpr uint32_t kRasterGroupM = Ctx::kRasterGroupM;
   static constexpr bool kUseGroupedRaster = kIsGroupedGemm && kRasterGroupM > 1;
-  static constexpr uint32_t kNumStages = Ctx::TuningConfig::kNumStages;
-
-  static constexpr int32_t ct_gcd(int32_t a, int32_t b) { return b == 0 ? a : ct_gcd(b, a % b); }
 
   uint32_t m_blocks;
   uint32_t mn_blocks;
@@ -122,14 +119,12 @@ public:
       // A tile can start in the last iteration of a CTA's work interval.
       // Include that partial first slice when bounding the total slice count.
       constexpr uint32_t kMaxSlices = 10;
-      constexpr uint32_t kMinSliceIters = CEIL_DIV(kStreamKBlocks - 1, kMaxSlices - 1);
+      constexpr uint32_t kMinSliceIters = MAX(MIN(kStreamKBlocks, 2u), CEIL_DIV(kStreamKBlocks - 1, kMaxSlices - 1));
       streamk_mnk_total_iters = MAX(streamk_mnk_total_iters, kMinSliceIters);
 
-      constexpr int32_t bpg = kStreamKBlockAlignment;
-      constexpr int32_t align_iters = bpg / ct_gcd(bpg, kNumStages) * kNumStages;
-      if constexpr (align_iters > 1) {
-        streamk_mnk_total_iters = align_iters * CEIL_DIV(streamk_mnk_total_iters, align_iters);
-      };
+      if constexpr (kStreamKBlockAlignment > 1) {
+        streamk_mnk_total_iters = kStreamKBlockAlignment * CEIL_DIV(streamk_mnk_total_iters, kStreamKBlockAlignment);
+      }
 
       streamk_mnk_next_index = kNumCtaGroups * dp_mn_iters * kStreamKBlocks + streamk_mnk_total_iters * (blockIdx.x / kCtaGroupSize);
 
