@@ -117,7 +117,7 @@ class DeviceHeuristics:
             else:
                 block_shape_m = moe_block_size
 
-        can_split_small_m = gemm_type != GemmType.DENSE or layer_config.a_dtype.num_bits != 16
+        can_split_small_m = layer_config.a_dtype.num_bits != 16
         can_split_small_m |= layer_config.b_dtype.num_bits >= 16 or cls.sm_version >= 90
         can_split_small_m |= use_f16_accum or use_batch_invariant
         prefer_n_warps = not can_split_small_m and block_shape_m < 64
@@ -147,7 +147,7 @@ class DeviceHeuristics:
 
         num_sms = current_device.sm_count
         min_grid_blocks = math.ceil(num_sms * num_ctas_per_sm / 2)
-        if prefer_n_warps:
+        if prefer_n_warps and gemm_type == GemmType.DENSE:
             min_grid_blocks = max(min_grid_blocks, num_sms)
         # Large expert tiles need more than half a wave to amortize their
         # register footprint; small M tiles benefit more from a wider N.
