@@ -265,7 +265,7 @@ class Sm100UmmaHeuristics(DeviceHeuristics):
 
     @staticmethod
     def _get_stream_k_work(layer_config, output_tiles, k_iters, block_k, num_stages, resident_ctas):
-        # Mirror Scheduler's tail-wave selection and scale/stage alignment.
+        # Mirror Scheduler's tail-wave selection and scale alignment.
         stream_tiles = output_tiles
         if output_tiles > resident_ctas:
             stream_tiles = output_tiles % resident_ctas
@@ -273,8 +273,7 @@ class Sm100UmmaHeuristics(DeviceHeuristics):
                 stream_tiles += resident_ctas
         data_parallel_waves = (output_tiles - stream_tiles) // resident_ctas
         scale_group = max(layer_config.input_scale_group_size, layer_config.weight_scale_group_size, 1)
-        blocks_per_group = max(scale_group // block_k, 1)
-        alignment = math.lcm(blocks_per_group, num_stages)
+        alignment = max(scale_group // block_k, 1)
         max_slices = 1 << (layer_config.c_dtype.mantissa_bits // 2)
         min_slice_iters = math.ceil((k_iters - 1) / (max_slices - 1))
         slice_iters = max(math.ceil(stream_tiles * k_iters / resident_ctas), min_slice_iters)
