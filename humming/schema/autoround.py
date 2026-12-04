@@ -18,6 +18,7 @@ class AutoRoundWeightSchema(BaseWeightSchema):
     data_type: str = "int"
     packing_format: str = "auto_round:auto_gptq"
     act_bits: int = 16
+    checkpoint_format: str | None = None
 
     def __post_init__(self):
         fmt = self.packing_format
@@ -40,12 +41,18 @@ class AutoRoundWeightSchema(BaseWeightSchema):
                 zero_point=not self.sym,
             )
         elif "gptq" in fmt or "auto_round" in fmt:
-            # Covers auto_gptq / gptqmodel (gptqv2) and the native auto_round format,
-            # all of which serialize weights with the GPTQ packing layout.
+            # Only auto_gptq packs qzeros as (zp - 1) (GPTQ v1); native auto_round,
+            # auto_round:gptqmodel, and gptq_v2/gptqv2 store true zero points directly.
+            fmt_lower = fmt.lower()
+            has_direct_zp = any(tag in fmt_lower for tag in ("gptqmodel", "gptq_v2", "gptqv2"))
+            is_gptq_v1 = "gptq" in fmt_lower and not has_direct_zp
+            default_checkpoint_format = "gptq" if is_gptq_v1 else "gptq_v2"
+            checkpoint_format = self.checkpoint_format or default_checkpoint_format
             self._delegate = GPTQWeightSchema(
                 bits=self.bits,
                 group_size=self.group_size,
                 sym=self.sym,
+                checkpoint_format=checkpoint_format,
             )
         else:
             raise ValueError(f"unsupported autoround packing_format: {fmt!r}")
