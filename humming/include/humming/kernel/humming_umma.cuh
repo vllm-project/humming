@@ -91,7 +91,6 @@ __global__ __launch_bounds__(TuningConfig::kNumThreads, TuningConfig::kNumCtasPe
       param_to_ptr(BZP), param_to_ptr(Bias), param_to_ptr(C), param_to_ptr(BS2),
       sorted_ids_ptr, expert_ids_ptr, num_tokens_padded_ptr, expert_layout_ptr, tensor_map_buffer, locks};
   Ctx ctx(smem, params);
-  Scheduler<Ctx> scheduler(ctx);
 
   // An operand-ring wrap must retire the old stage before dequantization can
   // contribute to that stage's next ready phase.
@@ -139,6 +138,7 @@ __global__ __launch_bounds__(TuningConfig::kNumThreads, TuningConfig::kNumCtasPe
     griddepcontrol_wait();
     if (threadIdx.x == 0) griddepcontrol_launch_dependents();
   }
+  Scheduler<Ctx> scheduler(ctx);
 
   // Every role advances the same stage ring, including across output tiles.
   uint32_t pipeline_stage = 0;
