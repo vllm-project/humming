@@ -25,6 +25,25 @@ def _layer(shape_n: int, shape_k: int, num_experts: int = 0) -> LayerConfig:
     )
 
 
+def _token_mxfp4_layer(
+    shape_n: int,
+    shape_k: int,
+    num_experts: int = 0,
+    a_dtype=dtypes.float8e4m3,
+) -> LayerConfig:
+    return LayerConfig(
+        shape_n=shape_n,
+        shape_k=shape_k,
+        num_experts=num_experts,
+        a_dtype=a_dtype,
+        b_dtype=dtypes.float4e2m1,
+        c_dtype=a_dtype if a_dtype.num_bits == 16 else dtypes.bfloat16,
+        bs_dtype=dtypes.float8e8m0,
+        weight_scale_group_size=32,
+        sm_version=90,
+    )
+
+
 def _mxfp4_layer(shape_n: int, shape_k: int, a_dtype=dtypes.bfloat16) -> LayerConfig:
     return LayerConfig(
         shape_n=shape_n,
@@ -54,6 +73,36 @@ def test_dense_tma_requires_enough_pipeline_turns(shape_k, use_tma):
     config = Sm90H20Heuristics.get_config(_layer(8192, shape_k), 256)
 
     assert config.get("use_tma", False) is use_tma
+
+
+def test_dense_tma_adds_a_stage_when_it_fits_in_shared_memory():
+    config = Sm90H20Heuristics.get_config(_token_mxfp4_layer(2048, 4096), 64)
+
+    assert config["use_tma"] and config["use_warp_spec"]
+    assert config["num_stages"] == 4
+
+
+def test_dense_tma_keeps_three_stages_for_16_bit_activations():
+    config = Sm90H20Heuristics.get_config(_token_mxfp4_layer(2048, 4096, a_dtype=dtypes.bfloat16), 128)
+
+    assert config["use_tma"] and config["use_warp_spec"]
+    assert config["num_stages"] == 3
+
+
+@pytest.mark.parametrize(
+    ("shape_m", "block_m"),
+    [(32, 32), (64, 64), (128, 64)],
+)
+def test_dense_single_m_tile_fills_more_than_half_the_sms(shape_m, block_m):
+    config = Sm90H20Heuristics.get_config(_token_mxfp4_layer(6144, 12288), shape_m)
+
+    assert config["block_shape"][0] == block_m
+
+
+def test_dense_keeps_two_m_tiles_when_one_tile_covers_less_than_half_the_sms():
+    config = Sm90H20Heuristics.get_config(_token_mxfp4_layer(4096, 8192), 32)
+
+    assert config["block_shape"][0] == 16
 
 
 def test_moderate_stream_k_keeps_four_stages():
@@ -168,3 +217,18 @@ def test_packed_mxfp4_indexed_w13_matches_w2_small_m_progression():
 
     large_w13 = Sm90H20Heuristics.get_config(w13, 10240, gemm_type=GemmType.INDEXED)
     assert large_w13["block_shape"][0] == 40
+
+
+@pytest.mark.parametrize(
+    ("shape_m", "num_stages"),
+    [(6, 5), (24, 4), (96, 4), (256, 4), (384, 3)],
+)
+def test_indexed_w13_pipeline_depth_follows_the_grid_size(shape_m, num_stages):
+    config = Sm90H20Heuristics.get_config(
+        _token_mxfp4_layer(768, 5120, num_experts=384),
+        shape_m,
+        gemm_type=GemmType.INDEXED,
+    )
+
+    assert config["num_stages"] == num_stages
+    assert config["num_ctas_per_sm"] == 2
