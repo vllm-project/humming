@@ -28,15 +28,27 @@ private:
   static constexpr uint32_t kSmemStride = BlockShape::N * kNumZPBits / 32 / 4 * kNumGroupsPerMma;
   static constexpr uint32_t kSmemStrideLoadType = kSmemStride * 16 / sizeof(LoadType);
 
+  using StageStorage = typename Ctx::SharedStorage::StageStorage;
+  static constexpr uint32_t kStageStride = sizeof(StageStorage);
+
   Ctx &ctx;
+  uint32_t stage0_bzp_addr = 0;
 
 public:
-  CUDA_INLINE S2RMemoryLoaderBZP(Ctx &ctx) : ctx(ctx) {}
+  CUDA_INLINE S2RMemoryLoaderBZP(Ctx &ctx) : ctx(ctx) {
+    if constexpr (Ctx::kHasZeroPoint) {
+      if constexpr (kIsChannelScale) {
+        stage0_bzp_addr = cast_smem_ptr_to_uint(ctx.smem.bzp_c);
+      } else {
+        stage0_bzp_addr = cast_smem_ptr_to_uint(ctx.smem.stages[0].bzp);
+      }
+    }
+  }
 
   CUDA_INLINE
-  void load(const int4 *smem_ptr, uint32_t *regs_ptr, int32_t iter_id) {
+  void load(uint32_t stage_id, uint32_t *regs_ptr, int32_t iter_id) {
     static_assert(BlockShape::N >= 64);
-    constexpr uint32_t kNumLoadBlockEvery64Rows = (64 * kNumZPBits) / kLoadBytes;
+    const uint32_t smem_addr = kIsChannelScale ? stage0_bzp_addr : (stage0_bzp_addr + stage_id * kStageStride);
     constexpr uint32_t kNumWarpsEvery64Rows = 64 / WarpShape::N;
     uint32_t warp_id = ctx.warp_id();
     uint32_t lane_id = ctx.lane_id();
@@ -54,12 +66,12 @@ public:
       };
 
       LoadType *reg_ptr_load = reinterpret_cast<LoadType *>(regs_ptr);
-      const LoadType *smem_ptr_load = reinterpret_cast<const LoadType *>(smem_ptr);
+      LoadType val = ld_shared_val<LoadType>(smem_addr + zp_sh_rd * sizeof(LoadType));
 
       if constexpr (sizeof(LoadType) < sizeof(uint32_t)) {
-        regs_ptr[0] = static_cast<uint32_t>(smem_ptr_load[zp_sh_rd]);
+        regs_ptr[0] = static_cast<uint32_t>(val);
       } else {
-        reg_ptr_load[0] = smem_ptr_load[zp_sh_rd];
+        reg_ptr_load[0] = val;
       }
     } else {
       static_assert(ElementA::kBits == 16);
@@ -71,8 +83,7 @@ public:
         zp_sh_rd += group_index * kSmemStrideLoadType;
       };
       LoadType *reg_ptr_load = reinterpret_cast<LoadType *>(regs_ptr);
-      const LoadType *smem_ptr_load = reinterpret_cast<const LoadType *>(smem_ptr);
-      reg_ptr_load[0] = smem_ptr_load[zp_sh_rd];
+      reg_ptr_load[0] = ld_shared_val<LoadType>(smem_addr + zp_sh_rd * sizeof(LoadType));
     }
   }
 };

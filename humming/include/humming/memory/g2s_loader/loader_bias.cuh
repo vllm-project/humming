@@ -38,14 +38,17 @@ public:
   }
 
   CUDA_INLINE
-  void load(int4 *smem_ptr, void *mbar_ptr) {
-    if constexpr (kUseTma) load_tma(smem_ptr, mbar_ptr);
-    else load_legacy(smem_ptr);
+  void load_channel(void *mbar_ptr) {
+    if constexpr (Ctx::kHasBias) {
+      uint32_t smem_addr = cast_smem_ptr_to_uint(ctx.smem.bias);
+      if constexpr (kUseTma) load_tma(smem_addr, mbar_ptr);
+      else load_legacy(smem_addr);
+    }
   }
 
   CUDA_INLINE
-  void load_tma(int4 *smem_ptr, void *mbar_ptr) {
-    if (ctx.load_thread_id() == 0) tma_load_3d(tensor_map_ptr, smem_ptr, mbar_ptr, 0, column_offset / 4, expert_index);
+  void load_tma(uint32_t smem_addr, void *mbar_ptr) {
+    if (ctx.load_thread_id() == 0) tma_load_3d(tensor_map_ptr, smem_addr, mbar_ptr, 0, column_offset / 4, expert_index);
   }
 
   CUDA_INLINE
@@ -56,12 +59,12 @@ public:
   }
 
   CUDA_INLINE
-  void load_legacy(int4 *smem_ptr) {
+  void load_legacy(uint32_t smem_addr) {
     if constexpr (ProblemShape::N % BlockShape::N == 0) {
-      legacy_load_1d<kUseCpAsync, kNumInt4s, kNumLoadThreads, kLoadThreadOffset>(gmem_ptr, smem_ptr);
+      legacy_load_1d<kUseCpAsync, kNumInt4s, kNumLoadThreads, kLoadThreadOffset>(gmem_ptr, smem_addr);
     } else {
       legacy_load_2d_zfill<kUseCpAsync, kNumInt4s, kNumLoadThreads, kGmemStride, kSmemStride, kLoadThreadOffset>(
-          gmem_ptr, smem_ptr, 0, column_offset, 1, kGmemStride);
+          gmem_ptr, smem_addr, 0, column_offset, 1, kGmemStride);
     }
   }
 

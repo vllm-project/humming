@@ -32,24 +32,27 @@ private:
   static constexpr uint32_t kNumTmaLoadsPerLine = CEIL_DIV(BlockShape::K * ElementA::kBits, kSwizzleBytes * 8);
   static constexpr uint32_t kLoadIters = CEIL_DIV(kNumInt4s, kNumLoadThreads);
 
+  using StageStorage = typename SharedStorage::StageStorage;
+  static constexpr uint32_t kStageStride = sizeof(StageStorage);
+
   CUDA_INLINE uint32_t get_async_load_thread_id() const { return ctx.load_thread_id() - (kSplitAsyncLoads ? 32 : 0); }
 
-  CUDA_INLINE int4 *get_tail_smem_ptr(int4 *smem_ptr, uint32_t offset) {
+  CUDA_INLINE uint32_t get_tail_smem_addr(uint32_t smem_addr, uint32_t offset) {
+    uint32_t byte_offset = offset * sizeof(int4);
     if constexpr (Ctx::kUseMxmma && kUseCpAsync) {
       // CUDA 13.3 ptxas can reuse the shared-base register for shape_m when
       // rematerializing a tail-copy address across interleaved MXMMA/TMA work.
       // Keep the base-plus-offset dependency explicit in the inline PTX.
-      uint32_t base = cast_smem_ptr_to_uint(smem_ptr);
-      uint32_t byte_offset = offset * sizeof(int4);
       uint32_t destination;
-      asm volatile("add.u32 %0, %1, %2;" : "=r"(destination) : "r"(base), "r"(byte_offset));
-      return reinterpret_cast<int4 *>(__cvta_shared_to_generic(destination));
+      asm volatile("add.u32 %0, %1, %2;" : "=r"(destination) : "r"(smem_addr), "r"(byte_offset));
+      return destination;
     }
-    return smem_ptr + offset;
+    return smem_addr + byte_offset;
   }
 
 public:
   Ctx &ctx;
+  uint32_t stage0_a_addr;
   const CUtensorMap *tensor_map_ptr;
   const int4 *gmem_ptr_raw;
   const int4 *gmem_ptr;
@@ -64,7 +67,9 @@ public:
 
   CUDA_INLINE
   G2SMemoryLoaderA(Ctx &ctx)
-      : ctx(ctx), shape_m(ctx.params.shape_m) {
+      : ctx(ctx),
+        stage0_a_addr(cast_smem_ptr_to_uint(ctx.smem.stages[0].a)),
+        shape_m(ctx.params.shape_m) {
     const void *ptr = ctx.params.a;
     if constexpr (kUseTma) {
       tensor_map_ptr = reinterpret_cast<const CUtensorMap *>(ptr);
@@ -74,20 +79,21 @@ public:
   }
 
   template <bool kShouldAdvance = true>
-  CUDA_INLINE void load(int4 *smem_ptr, void *mbar_ptr, uint32_t stage_id = 0) {
-    if constexpr (USE_PPU && !kIsIndexedGemm && kUseCpAsync && !kUseTma) load_aiu(smem_ptr);
-    else if constexpr (kUseTma) load_tma(smem_ptr, mbar_ptr);
-    else load_legacy(smem_ptr, stage_id);
+  CUDA_INLINE void load(uint32_t stage_id, void *mbar_ptr) {
+    const uint32_t smem_addr = stage0_a_addr + stage_id * kStageStride;
+    if constexpr (USE_PPU && !kIsIndexedGemm && kUseCpAsync && !kUseTma) load_aiu(smem_addr);
+    else if constexpr (kUseTma) load_tma(smem_addr, mbar_ptr);
+    else load_legacy(smem_addr, stage_id);
     if constexpr (kShouldAdvance) advance();
   }
 
   CUDA_INLINE
-  void load_aiu(int4 *smem_ptr) {
+  void load_aiu(uint32_t smem_addr) {
     const uint32_t warp_id = ctx.load_thread_id() / 32;
     PRAGMA_UNROLL
     for (uint32_t slab = warp_id; slab < CEIL_DIV(BlockShape::K, 1024 / ElementA::kBits); slab += kNumLoadThreads / 32) {
       aiu_load_gmem<ElementA::kBits>(
-          gmem_ptr_raw, smem_ptr + BlockShape::M * 1024 / 128 * slab,
+          gmem_ptr_raw, smem_addr + BlockShape::M * 1024 / 128 * slab * sizeof(int4),
           shape_m, ProblemShape::K - PadShape::K,
           row_offset, col_offset + slab * 1024 / ElementA::kBits,
           BlockShape::M, MIN(1024 / ElementA::kBits, BlockShape::K));
@@ -95,20 +101,20 @@ public:
   }
 
   CUDA_INLINE
-  void load_tma(int4 *smem_ptr, void *mbar_ptr) {
+  void load_tma(uint32_t smem_addr, void *mbar_ptr) {
     uint32_t thread_id = ctx.load_thread_id();
     if constexpr (Ctx::kUseUmmaSplitLoads) thread_id -= 32;
     if constexpr (Ctx::kUseWgmmaTmaAPack) {
       if (thread_id == 0 && (kMultiCastSizeA == 1 || blockIdx.x % kMultiCastSizeA == 0))
-        tma_load_3d<kMultiCastSizeA>(tensor_map_ptr, smem_ptr, mbar_ptr, 0, row_offset, col_offset / (1024 / ElementA::kBits));
+        tma_load_3d<kMultiCastSizeA>(tensor_map_ptr, smem_addr, mbar_ptr, 0, row_offset, col_offset / (1024 / ElementA::kBits));
     } else if (thread_id < kNumTmaLoadsPerLine) {
       const uint32_t block_idx = thread_id;
-      const uint32_t smem_offset = BlockShape::M / Ctx::kUmmaCtaGroupSize * 8 * block_idx;
+      const uint32_t smem_byte_offset = BlockShape::M / Ctx::kUmmaCtaGroupSize * 8 * block_idx * sizeof(int4);
       const uint32_t col_offset2 = col_offset + (1024 / MAX(ElementA::kBits, 8)) * block_idx;
       if constexpr (kMultiCastSizeA == 1) {
-        tma_load_2d<1, false, Ctx::kUseUmmaCooperativeTma ? 2 : 1>(tensor_map_ptr, smem_ptr + smem_offset, mbar_ptr, col_offset2, row_offset);
+        tma_load_2d<1, false, Ctx::kUseUmmaCooperativeTma ? 2 : 1>(tensor_map_ptr, smem_addr + smem_byte_offset, mbar_ptr, col_offset2, row_offset);
       } else if (blockIdx.x % kMultiCastSizeA == 0) {
-        tma_load_2d<kMultiCastSizeA>(tensor_map_ptr, smem_ptr + smem_offset, mbar_ptr, col_offset2, row_offset);
+        tma_load_2d<kMultiCastSizeA>(tensor_map_ptr, smem_addr + smem_byte_offset, mbar_ptr, col_offset2, row_offset);
       }
     }
   }
@@ -130,19 +136,19 @@ public:
   }
 
   CUDA_INLINE
-  void load_legacy(int4 *smem_ptr, uint32_t stage_id) {
+  void load_legacy(uint32_t smem_addr, uint32_t stage_id) {
     if constexpr (kSwizzleBytes == 128) {
-      load_legacy_swizzled_128B(smem_ptr, stage_id);
+      load_legacy_swizzled_128B(smem_addr, stage_id);
     } else if constexpr (kSwizzleBytes == 64) {
-      load_legacy_swizzled_64B(smem_ptr, stage_id);
+      load_legacy_swizzled_64B(smem_addr, stage_id);
     }
   }
 
   CUDA_INLINE
-  void load_legacy_swizzled_128B(int4 *smem_ptr, uint32_t stage_id) {
+  void load_legacy_swizzled_128B(uint32_t smem_addr, uint32_t stage_id) {
     static_assert(BlockShape::K * ElementA::kBits >= 1024);
     uint32_t thread_id = get_async_load_thread_id();
-    uint32_t smem_uint = offsetof(SharedStorage, stages) + stage_id * sizeof(typename SharedStorage::StageStorage);
+    uint32_t smem_uint = offsetof(SharedStorage, stages) + stage_id * kStageStride;
     uint32_t smem_base = smem_uint / 128 % 8;
 
     PRAGMA_UNROLL
@@ -164,19 +170,19 @@ public:
       bool pred2 = gmem_row < (kIsIndexedGemm ? shape_m : block_shape_m);
 
       if constexpr ((ProblemShape::K - PadShape::K) % BlockShape::K == 0) {
-        legacy_load_pred<kUseCpAsync>(gmem_ptr + gmem_offset, smem_ptr + smem_swizzled_offset, pred1 && pred2);
+        legacy_load_pred<kUseCpAsync>(gmem_ptr + gmem_offset, smem_addr + smem_swizzled_offset * sizeof(int4), pred1 && pred2);
       } else {
-        int4 *destination_ptr = get_tail_smem_ptr(smem_ptr, smem_swizzled_offset);
-        legacy_load_zfill_pred<kUseCpAsync>(gmem_ptr + gmem_offset, destination_ptr, pred0, pred1 && pred2);
+        uint32_t destination_addr = get_tail_smem_addr(smem_addr, smem_swizzled_offset);
+        legacy_load_zfill_pred<kUseCpAsync>(gmem_ptr + gmem_offset, destination_addr, pred0, pred1 && pred2);
       }
     }
   }
 
   CUDA_INLINE
-  void load_legacy_swizzled_64B(int4 *smem_ptr, uint32_t stage_id) {
+  void load_legacy_swizzled_64B(uint32_t smem_addr, uint32_t stage_id) {
     static_assert(BlockShape::K * ElementA::kBits == 512);
     uint32_t thread_id = get_async_load_thread_id();
-    uint32_t smem_uint = offsetof(SharedStorage, stages) + stage_id * sizeof(typename SharedStorage::StageStorage);
+    uint32_t smem_uint = offsetof(SharedStorage, stages) + stage_id * kStageStride;
     uint32_t smem_base = smem_uint / 128 % 4;
 
     PRAGMA_UNROLL
@@ -198,10 +204,10 @@ public:
       bool pred1 = kNumInt4s % kNumLoadThreads == 0 || i != kLoadIters - 1 || smem_offset < kNumInt4s;
       bool pred2 = gmem_row < (kIsIndexedGemm ? shape_m : block_shape_m);
       if constexpr ((ProblemShape::K - PadShape::K) % BlockShape::K == 0) {
-        legacy_load_pred<kUseCpAsync>(gmem_ptr + gmem_offset, smem_ptr + smem_swizzled_offset, pred1 && pred2);
+        legacy_load_pred<kUseCpAsync>(gmem_ptr + gmem_offset, smem_addr + smem_swizzled_offset * sizeof(int4), pred1 && pred2);
       } else {
-        int4 *destination_ptr = get_tail_smem_ptr(smem_ptr, smem_swizzled_offset);
-        legacy_load_zfill_pred<kUseCpAsync>(gmem_ptr + gmem_offset, destination_ptr, pred0, pred1 && pred2);
+        uint32_t destination_addr = get_tail_smem_addr(smem_addr, smem_swizzled_offset);
+        legacy_load_zfill_pred<kUseCpAsync>(gmem_ptr + gmem_offset, destination_addr, pred0, pred1 && pred2);
       }
     }
   }

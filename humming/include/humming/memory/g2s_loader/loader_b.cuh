@@ -62,10 +62,15 @@ public:
   int32_t remaining_k_rows;
   int32_t remaining_k_chunks;
   int32_t remaining_n_chunks;
+  using StageStorage = typename SharedStorage::StageStorage;
+  static constexpr uint32_t kStageStride = sizeof(StageStorage);
+
+  uint32_t stage0_b_addr;
   uint32_t cluster_rank = blockIdx.x % kMultiCastSizeB;
 
   CUDA_INLINE
-  G2SMemoryLoaderB(Ctx &ctx) : ctx(ctx) {
+  G2SMemoryLoaderB(Ctx &ctx)
+      : ctx(ctx), stage0_b_addr(cast_smem_ptr_to_uint(ctx.smem.stages[0].b)) {
     const void *ptr = ctx.params.b;
     if constexpr (kUseTma) {
       tensor_map_ptr = reinterpret_cast<const CUtensorMap *>(ptr);
@@ -75,21 +80,22 @@ public:
   }
 
   template <bool kShouldAdvance = true>
-  CUDA_INLINE void load(int4 *smem_ptr, void *mbar_ptr) {
-    if constexpr (Ctx::kUseFlatWeight && !kUseTma) load_flat(smem_ptr);
-    else if constexpr (Ctx::kUseRawWeight && !kUseTma) load_raw(smem_ptr);
-    else if constexpr (kUseAiu) load_aiu(smem_ptr);
-    else if constexpr (kUseTma) load_tma(smem_ptr, mbar_ptr);
-    else load_legacy(smem_ptr);
+  CUDA_INLINE void load(uint32_t stage_id, void *mbar_ptr) {
+    const uint32_t smem_addr = stage0_b_addr + stage_id * kStageStride;
+    if constexpr (Ctx::kUseFlatWeight && !kUseTma) load_flat(smem_addr);
+    else if constexpr (Ctx::kUseRawWeight && !kUseTma) load_raw(smem_addr);
+    else if constexpr (kUseAiu) load_aiu(smem_addr);
+    else if constexpr (kUseTma) load_tma(smem_addr, mbar_ptr);
+    else load_legacy(smem_addr);
     if constexpr (kShouldAdvance) advance();
   }
 
   CUDA_INLINE
-  void load_aiu(int4 *smem_ptr) {
+  void load_aiu(uint32_t smem_addr) {
     uint32_t warp_id = ctx.load_thread_id() / 32;
     if (warp_id == 0) {
       aiu_load_gmem_linear_3d(
-          gmem_ptr, smem_ptr,
+          gmem_ptr, smem_addr,
           kWeightShapeK / kPackSizeK, kWeightShapeN / 32, kPackSizeK * ElementQB::kBits,
           row_offset, col_offset / ElementQB::kBits, 0,
           BlockShape::K / kPackSizeK, BlockShape::N / 32, kPackSizeK * ElementQB::kBits);
@@ -97,12 +103,12 @@ public:
   }
 
   CUDA_INLINE
-  void load_tma(int4 *smem_ptr, void *mbar_ptr) {
+  void load_tma(uint32_t smem_addr, void *mbar_ptr) {
     if (ctx.load_thread_id() == 0) {
       if constexpr (Ctx::kUseFlatWeight) {
         constexpr uint32_t kWarpN = Ctx::kUseWgmmaSs ? Ctx::WarpShape::N : 16;
         if (cluster_rank == 0)
-          tma_load_5d<kMultiCastSizeB, kEvictWeightsFirst>(tensor_map_ptr, smem_ptr, mbar_ptr,
+          tma_load_5d<kMultiCastSizeB, kEvictWeightsFirst>(tensor_map_ptr, smem_addr, mbar_ptr,
               0, col_offset / kWarpN, 0, row_offset * ElementQB::kBits / 128, expert_index);
       } else if constexpr (Ctx::kUseRawWeight) {
         constexpr uint32_t kCoordinateBits = SharedStorage::kExpandUmmaWeight ? 1 : 32 / ElementQB::kBits;
@@ -111,25 +117,25 @@ public:
         for (uint32_t k = 0; k < SharedStorage::kWeightStageK; k += kSwizzleK) {
           PRAGMA_UNROLL
           for (uint32_t n = 0; n < SharedStorage::kWeightStageN; n += 256) {
-            uint32_t offset = (k / kSwizzleK * SharedStorage::kWeightStageN + n) * kSwizzleBytes / sizeof(int4);
+            uint32_t byte_offset = (k / kSwizzleK * SharedStorage::kWeightStageN + n) * kSwizzleBytes;
             if (cluster_rank == 0) {
               if constexpr (Ctx::kNumExperts > 1)
                 tma_load_3d<kMultiCastSizeB, kEvictWeightsFirst, Ctx::kUseUmmaCooperativeTma ? 2 : 1>(
-                    tensor_map_ptr, smem_ptr + offset, mbar_ptr, (start_k + k) / kCoordinateBits, col_offset + n, expert_index);
+                    tensor_map_ptr, smem_addr + byte_offset, mbar_ptr, (start_k + k) / kCoordinateBits, col_offset + n, expert_index);
               else
                 tma_load_2d<kMultiCastSizeB, kEvictWeightsFirst, Ctx::kUseUmmaCooperativeTma ? 2 : 1>(
-                    tensor_map_ptr, smem_ptr + offset, mbar_ptr, (start_k + k) / kCoordinateBits, col_offset + n);
+                    tensor_map_ptr, smem_addr + byte_offset, mbar_ptr, (start_k + k) / kCoordinateBits, col_offset + n);
             }
           }
         }
       } else if constexpr (kMultiCastSizeB == 1) {
         if constexpr (Ctx::kNumExperts > 1)
-          tma_load_4d<1, kEvictWeightsFirst, Ctx::kUseUmmaCooperativeTma ? 2 : 1>(tensor_map_ptr, smem_ptr, mbar_ptr, 0, col_offset, row_offset, expert_index);
+          tma_load_4d<1, kEvictWeightsFirst, Ctx::kUseUmmaCooperativeTma ? 2 : 1>(tensor_map_ptr, smem_addr, mbar_ptr, 0, col_offset, row_offset, expert_index);
         else
-          tma_load_3d<1, kEvictWeightsFirst, Ctx::kUseUmmaCooperativeTma ? 2 : 1>(tensor_map_ptr, smem_ptr, mbar_ptr, 0, col_offset, row_offset);
+          tma_load_3d<1, kEvictWeightsFirst, Ctx::kUseUmmaCooperativeTma ? 2 : 1>(tensor_map_ptr, smem_addr, mbar_ptr, 0, col_offset, row_offset);
       } else if (cluster_rank == 0) {
-        if constexpr (Ctx::kNumExperts > 1) tma_load_4d<kMultiCastSizeB>(tensor_map_ptr, smem_ptr, mbar_ptr, 0, col_offset, row_offset, expert_index);
-        else tma_load_3d<kMultiCastSizeB>(tensor_map_ptr, smem_ptr, mbar_ptr, 0, col_offset, row_offset);
+        if constexpr (Ctx::kNumExperts > 1) tma_load_4d<kMultiCastSizeB>(tensor_map_ptr, smem_addr, mbar_ptr, 0, col_offset, row_offset, expert_index);
+        else tma_load_3d<kMultiCastSizeB>(tensor_map_ptr, smem_addr, mbar_ptr, 0, col_offset, row_offset);
       }
     }
   }
@@ -155,13 +161,13 @@ public:
   }
 
   CUDA_INLINE
-  void load_raw(int4 *smem_ptr) {
-    if constexpr (kUseAiu) return load_raw_aiu(smem_ptr);
+  void load_raw(uint32_t smem_addr) {
+    if constexpr (kUseAiu) return load_raw_aiu(smem_addr);
     static_assert(ElementA::kBits == ElementQB::kBits);
     constexpr uint32_t kRowInt4s = BlockShape::K * ElementQB::kBits / 128;
     constexpr uint32_t kGlobalRowInt4s = kWeightShapeK * ElementQB::kBits / 128;
     constexpr uint32_t kSwizzleInt4s = kSwizzleBytes / sizeof(int4);
-    uint32_t smem_base = cast_smem_ptr_to_uint(smem_ptr) / 128;
+    uint32_t smem_base = smem_addr / 128;
     bool is_full_n_tile = col_offset + BlockShape::N <= kWeightShapeN;
     bool is_full_k_tile = row_offset + BlockShape::K <= kWeightShapeK;
     PRAGMA_UNROLL
@@ -176,16 +182,16 @@ public:
         bool valid_k = kWeightShapeK >= kCoveredShapeK || is_full_k_tile || row_offset * ElementQB::kBits / 128 + col < kGlobalRowInt4s;
         bool valid = valid_n && valid_k;
         legacy_load_zfill_pred<kUseCpAsync>(gmem_ptr + row * kGlobalRowInt4s + col,
-            smem_ptr + swizzled_offset, valid, (BlockShape::N * kRowInt4s) % kNumLoadThreads == 0 || row < BlockShape::N);
+            smem_addr + swizzled_offset * sizeof(int4), valid, (BlockShape::N * kRowInt4s) % kNumLoadThreads == 0 || row < BlockShape::N);
       } else {
         legacy_load_pred<kUseCpAsync, int4, 0, kEvictWeightsFirst>(gmem_ptr + row * kGlobalRowInt4s + col,
-            smem_ptr + swizzled_offset, row < BlockShape::N);
+            smem_addr + swizzled_offset * sizeof(int4), row < BlockShape::N);
       }
     }
   }
 
   CUDA_INLINE
-  void load_flat(int4 *smem_ptr) {
+  void load_flat(uint32_t smem_addr) {
     constexpr uint32_t kChunkRows = MIN(64u, BlockShape::N);
     constexpr uint32_t kTileInt4s = kChunkRows * BlockShape::K * ElementQB::kBits / 128;
     constexpr bool kHasAlignedNChunks = BlockShape::N % kChunkRows == 0 && kWeightShapeN % kChunkRows == 0;
@@ -220,22 +226,22 @@ public:
           valid_k = kWeightShapeK >= kCoveredShapeK || is_full_k_tile || row_offset * ElementQB::kBits / 128 + col < kWeightShapeK * ElementQB::kBits / 128;
         }
         bool valid = valid_n && valid_k;
-        legacy_load_zfill_pred<kUseCpAsync>(gmem_ptr + gmem_offset, smem_ptr + offset, valid, kNumInt4s % kNumLoadThreads == 0 || index < kNumInt4s);
+        legacy_load_zfill_pred<kUseCpAsync>(gmem_ptr + gmem_offset, smem_addr + offset * sizeof(int4), valid, kNumInt4s % kNumLoadThreads == 0 || index < kNumInt4s);
       } else {
-        legacy_load_pred<kUseCpAsync, int4, 0, kEvictWeightsFirst>(gmem_ptr + gmem_offset, smem_ptr + offset, index < kNumInt4s);
+        legacy_load_pred<kUseCpAsync, int4, 0, kEvictWeightsFirst>(gmem_ptr + gmem_offset, smem_addr + offset * sizeof(int4), index < kNumInt4s);
       }
     }
   }
 
   CUDA_INLINE
-  void load_raw_aiu(int4 *smem_ptr) {
+  void load_raw_aiu(uint32_t smem_addr) {
     const uint32_t warp_id = ctx.load_thread_id() / 32;
     uint64_t expert_offset = uint64_t(expert_index) * kWeightShapeN * kWeightShapeK * ElementQB::kBits / 128;
     // AIU pads at descriptor boundaries, so each expert needs its own base and dimensions.
     PRAGMA_UNROLL
     for (uint32_t slab = warp_id; slab < CEIL_DIV(BlockShape::K, kSwizzleK); slab += kNumLoadThreads / 32) {
       aiu_load_gmem<ElementQB::kBits>(
-          gmem_ptr_raw + expert_offset, smem_ptr + slab * BlockShape::N * kSwizzleBytes / sizeof(int4),
+          gmem_ptr_raw + expert_offset, smem_addr + slab * BlockShape::N * kSwizzleBytes,
           kWeightShapeN, kWeightShapeK,
           col_offset, row_offset + slab * kSwizzleK,
           BlockShape::N, kSwizzleK);
@@ -243,7 +249,7 @@ public:
   }
 
   CUDA_INLINE
-  void load_legacy(int4 *smem_ptr) {
+  void load_legacy(uint32_t smem_addr) {
     if constexpr (kUsePackedBounds) {
       constexpr uint32_t kRowsPerIteration = kNumLoadThreads / kSmemStride;
       uint32_t thread_id = ctx.load_thread_id();
@@ -253,7 +259,7 @@ public:
         uint32_t index = i * kNumLoadThreads + thread_id;
         bool valid_k = kWeightShapeK >= kCoveredShapeK || int32_t(i * kRowsPerIteration) < remaining_k_rows;
         legacy_load_zfill_pred<kUseCpAsync>(thread_gmem + i * kRowsPerIteration * kGmemStride,
-            smem_ptr + index, is_valid_n && valid_k, kNumInt4s % kNumLoadThreads == 0 || index < kNumInt4s);
+            smem_addr + index * sizeof(int4), is_valid_n && valid_k, kNumInt4s % kNumLoadThreads == 0 || index < kNumInt4s);
       }
     } else if constexpr (kNeedsBoundsCheck) {
       bool is_full_n_tile = col_offset * kPackSizeK / 4 + kSmemStride <= kGmemStride;
@@ -267,11 +273,11 @@ public:
         bool valid_k = kWeightShapeK >= kCoveredShapeK || is_full_k_tile || row_offset + row < kWeightShapeK / kPackSizeK;
         bool valid = valid_n && valid_k;
         legacy_load_zfill_pred<kUseCpAsync>(gmem_ptr + row * kGmemStride + col,
-            smem_ptr + index, valid, kNumInt4s % kNumLoadThreads == 0 || index < kNumInt4s);
+            smem_addr + index * sizeof(int4), valid, kNumInt4s % kNumLoadThreads == 0 || index < kNumInt4s);
       }
     } else {
       legacy_load_2d<kUseCpAsync, kNumInt4s, kNumLoadThreads,
-          kGmemStride, kSmemStride, kLoadThreadOffset, int4, kEvictWeightsFirst>(gmem_ptr, smem_ptr);
+          kGmemStride, kSmemStride, kLoadThreadOffset, int4, kEvictWeightsFirst>(gmem_ptr, smem_addr);
     }
   }
 
