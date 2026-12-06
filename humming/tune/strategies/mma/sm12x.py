@@ -655,7 +655,20 @@ class Sm12xMmaStrategy(BaseMmaStrategy):
                     yield cta_cfg
 
         if is_warp_spec:
-            if not is_moe and config.get("producer_registers", 40) != 56:
+            use_tma = bool(config.get("use_tma", False))
+            uses_cp_async_a = not use_tma or not config.get("use_tma_a", use_tma)
+            uses_cp_async_b = not use_tma or not config.get("use_tma_b", use_tma)
+            uses_cp_async_as = layer.is_group_input_scale and not config.get("use_tma_as", False)
+            uses_cp_async_bs = layer.is_group_weight_scale and not config.get("use_tma_bs", use_tma)
+            uses_cp_async_bzp = layer.has_zero_point and not config.get("use_tma_bzp", use_tma)
+            has_cp_async_producer_load = (
+                uses_cp_async_a
+                or uses_cp_async_b
+                or uses_cp_async_as
+                or uses_cp_async_bs
+                or uses_cp_async_bzp
+            )
+            if not is_moe and has_cp_async_producer_load and config.get("producer_registers", 40) != 56:
                 producer_regs_cfg = validate(config | {"producer_registers": 56})
                 if producer_regs_cfg is not None:
                     yield producer_regs_cfg
