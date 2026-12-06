@@ -24,11 +24,12 @@ private:
   static constexpr uint32_t kSmemStride = BlockShape::N * ElementBS::kBits / 32 / 4;
   static constexpr uint32_t kScaleVec = kPartMmaShapeK / kGroupSize;
 
+  static constexpr bool kHasDynamicWarpGroup = Ctx::kUseUmma && N_WARPS > 4;
   static constexpr bool kHasStageBS =
       Ctx::kWeightScaleGroupSize > 0 && (Ctx::kIsGroupWeightScale || Ctx::kIsBlockWeightScale);
   static constexpr bool kUsesPlainStageLayout =
-      kHasStageBS && !kUseMxmma && !Ctx::kUseWgmmaSsNLayout && !(Ctx::kUsePackedKLayout && kUseFusedE8m0Scale) &&
-      !kIsBlock && !Ctx::kUseMmaGroupScaleLayout1;
+      kHasStageBS && !kHasDynamicWarpGroup && !kUseMxmma && !Ctx::kUseWgmmaSsNLayout &&
+      !(Ctx::kUsePackedKLayout && kUseFusedE8m0Scale) && !kIsBlock && !Ctx::kUseMmaGroupScaleLayout1;
   static constexpr bool kUseCachedLayout2 =
       kUsesPlainStageLayout && !kUseFusedE8m0Scale && !kIsChannel && !kUseWgmma && ElementA::kBits != 16;
   static constexpr bool kUseCachedLayout1 = kUsesPlainStageLayout && !kUseCachedLayout2;
