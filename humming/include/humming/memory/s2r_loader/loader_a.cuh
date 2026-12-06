@@ -25,8 +25,9 @@ public:
     const uint32_t lane_id = ctx.lane_id();
     const uint32_t k_warp_id = ctx.k_warp_id();
     const uint32_t stage_addr = ctx.smem_stage_a_addr(stage_id);
-    uint32_t smem_uint = offsetof(SharedStorage, stages) + stage_id * Ctx::kStageStride;
-    uint32_t smem_base = smem_uint / 128 % (BlockShape::K * ElementA::kBits == 512 ? 4 : 8);
+    static_assert(alignof(typename SharedStorage::StageStorage) >= 1024);
+    static_assert(sizeof(typename SharedStorage::StageStorage) % 1024 == 0);
+    constexpr uint32_t smem_base = 0;
 
     PRAGMA_UNROLL
     for (uint32_t load_iter_id = 0; load_iter_id < CEIL_DIV(WarpShape::M, 16); load_iter_id++) {
