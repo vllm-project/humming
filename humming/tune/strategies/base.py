@@ -25,6 +25,10 @@ class Strategy(ABC):
     name: ClassVar[str]
     backend: ClassVar[MmaType]
 
+    def candidate_limit(self, problem: TuningProblem, base_limit: int) -> int:
+        del problem
+        return base_limit
+
     @abstractmethod
     def is_applicable(self, problem: TuningProblem) -> bool:
         raise NotImplementedError

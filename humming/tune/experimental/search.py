@@ -678,8 +678,14 @@ class Tuner:
                     strategy_keys.append(key)
             strategy_keys = list(dict.fromkeys(strategy_keys))
             legal_unique = len(strategy_keys)
-            if len(strategy_keys) > self.options.candidates_per_strategy:
-                strategy_keys = strategy_keys[: self.options.candidates_per_strategy]
+            limit_fn = getattr(strategy, "candidate_limit", None)
+            candidate_limit = (
+                limit_fn(problem, self.options.candidates_per_strategy)
+                if callable(limit_fn)
+                else self.options.candidates_per_strategy
+            )
+            if len(strategy_keys) > candidate_limit:
+                strategy_keys = strategy_keys[:candidate_limit]
             self.proposal_counts[shape_m, strategy.name] = {
                 "generated": generated,
                 "legal_unique": legal_unique,

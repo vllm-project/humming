@@ -1,4 +1,10 @@
 from humming.tune.strategies.base import Strategy
+from humming.tune.strategies.hybrid import (
+    BlendedBackendStrategy,
+    Sm10xStrategy,
+    Sm90H20Strategy,
+    Sm90Strategy,
+)
 from humming.tune.strategies.sm10x_mma import Sm10xMmaStrategy
 from humming.tune.strategies.sm10x_umma import Sm10xUmmaStrategy
 from humming.tune.strategies.sm12x import Sm12xMmaStrategy
@@ -7,13 +13,17 @@ from humming.tune.strategies.sm90_mma import Sm90H20MmaStrategy, Sm90MmaStrategy
 from humming.tune.strategies.sm90_wgmma import Sm90H20WgmmaStrategy, Sm90WgmmaStrategy
 
 __all__ = [
+    "BlendedBackendStrategy",
     "Sm75MmaStrategy",
     "Sm8xMmaStrategy",
     "Sm90H20MmaStrategy",
+    "Sm90H20Strategy",
     "Sm90H20WgmmaStrategy",
     "Sm90MmaStrategy",
+    "Sm90Strategy",
     "Sm90WgmmaStrategy",
     "Sm10xMmaStrategy",
+    "Sm10xStrategy",
     "Sm10xUmmaStrategy",
     "Sm12xMmaStrategy",
     "Strategy",
@@ -25,11 +35,8 @@ def get_default_strategies() -> tuple[Strategy, ...]:
     return (
         Sm75MmaStrategy(),
         Sm8xMmaStrategy(),
-        Sm90WgmmaStrategy(),
-        Sm90H20WgmmaStrategy(),
-        Sm90MmaStrategy(),
-        Sm90H20MmaStrategy(),
-        Sm10xUmmaStrategy(),
-        Sm10xMmaStrategy(),
+        Sm90Strategy(),
+        Sm90H20Strategy(),
+        Sm10xStrategy(),
         Sm12xMmaStrategy(),
     )

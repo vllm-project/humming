@@ -1243,3 +1243,79 @@ def test_tuning_cache_cuda_hash_invalidation_and_force_load_env(tmp_path, monkey
     # Setting HUMMING_TUNE_CACHE_IGNORE_CUDA_HASH=1 force-loads the cached entry.
     monkeypatch.setenv(TUNE_CACHE_IGNORE_CUDA_HASH_ENV, "1")
     assert cache.load_range(problem, 1, 128) == sample_intervals
+
+
+def test_blended_strategies_regime_allocation_limit_and_refine_routing():
+    from humming.tune.strategies import Sm10xStrategy, Sm90H20Strategy, Sm90Strategy
+
+    h200 = DeviceProfile(
+        name="NVIDIA H200",
+        sm_version=90,
+        num_sms=132,
+        max_smem_size=227 * 1024,
+        max_threads_per_sm=2048,
+    )
+    h20 = DeviceProfile(
+        name="NVIDIA H20",
+        sm_version=90,
+        num_sms=78,
+        max_smem_size=227 * 1024,
+        max_threads_per_sm=2048,
+    )
+    b300 = DeviceProfile(
+        name="NVIDIA B300",
+        sm_version=103,
+        num_sms=148,
+        max_smem_size=227 * 1024,
+        max_threads_per_sm=2048,
+    )
+
+    for dev, strat, fast_be in (
+        (h200, Sm90Strategy(), "wgmma"),
+        (h20, Sm90H20Strategy(), "wgmma"),
+        (b300, Sm10xStrategy(), "umma"),
+    ):
+        layer = LayerConfig(
+            sm_version=dev.sm_version,
+            shape_n=4096,
+            shape_k=4096,
+            a_dtype=dtypes.float16,
+            b_dtype=dtypes.uint4,
+            c_dtype=dtypes.float16,
+            bs_dtype=dtypes.float16,
+            weight_scale_group_size=128,
+        )
+        # Small WNA16: MMA leads rank #1, blended limit is 1.5x (4 -> 6).
+        prob_small = TuningProblem(layer_config=layer, shape_m=4, gemm_type=GemmType.DENSE, device=dev)
+        assert strat.candidate_limit(prob_small, 4) == 6
+        small_top6 = list(strat.propose(prob_small))[:6]
+        assert small_top6[0]["mma_type"] == "mma"
+        assert sum(c["mma_type"] == "mma" for c in small_top6) >= 4
+        assert any(c["mma_type"] == fast_be for c in small_top6)
+
+        # Large WNA16: fast backend (WGMMA/UMMA) dominates 100% and uses base limit 4.
+        prob_large = TuningProblem(layer_config=layer, shape_m=1024, gemm_type=GemmType.DENSE, device=dev)
+        assert strat.candidate_limit(prob_large, 4) == 4
+        large_top4 = list(strat.propose(prob_large))[:4]
+        assert all(c["mma_type"] == fast_be for c in large_top4)
+
+        # Batch-invariant mode defers MMA to WGMMA/UMMA, so single-backend limit is 4.
+        prob_bi = TuningProblem(
+            layer_config=layer,
+            shape_m=4,
+            gemm_type=GemmType.DENSE,
+            use_batch_invariant=True,
+            device=dev,
+        )
+        assert strat.candidate_limit(prob_bi, 4) == 4
+        assert all(c["mma_type"] == fast_be for c in list(strat.propose(prob_bi))[:4])
+
+        # Refine routes strictly by config["mma_type"] to the owning backend strategy.
+        mma_seed = next(c for c in small_top6 if c["mma_type"] == "mma")
+        fast_seed = large_top4[0]
+        assert list(strat.refine(prob_small, mma_seed)) == list(
+            strat.mma_strategy.refine(prob_small, mma_seed)
+        )
+        assert list(strat.refine(prob_large, fast_seed)) == list(
+            strat.fast_strategy.refine(prob_large, fast_seed)
+        )
