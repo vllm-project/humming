@@ -65,9 +65,6 @@ private:
   static constexpr uint32_t kLoadBytes = MIN(get_max_load_bytes(kNumGroups * 4), get_max_load_bytes(kProblemNumGroups * 4));
   using LoadType = typename LoadTypeChooser<kLoadBytes>::Type;
 
-  using StageStorage = typename SharedStorage::StageStorage;
-  static constexpr uint32_t kStageStride = sizeof(StageStorage);
-
   template <typename T>
   CUDA_INLINE void load_scale(const T *source, uint32_t destination_addr, bool is_valid_column, bool is_valid_row) {
     // The final CTA can extend beyond the input even without explicit padding.
@@ -89,7 +86,6 @@ public:
   const uint32_t *gmem_ptr_raw;
   const uint32_t *gmem_ptr;
 
-  uint32_t stage0_as_addr = 0;
   uint32_t shape_m;
   uint32_t total_shape_m;
   uint32_t block_shape_m;
@@ -110,9 +106,6 @@ public:
       tensor_map_ptr = reinterpret_cast<const CUtensorMap *>(ptr);
     } else {
       gmem_ptr_raw = reinterpret_cast<const uint32_t *>(ptr);
-    }
-    if constexpr (kIsGroupScale) {
-      stage0_as_addr = cast_smem_ptr_to_uint(ctx.smem.stages[0].as);
     }
   }
 
@@ -138,12 +131,12 @@ public:
 
   template <bool kShouldAdvance = true>
   CUDA_INLINE void load(uint32_t stage_id, void *mbar_ptr) {
-    load_at<kShouldAdvance>(stage0_as_addr + stage_id * kStageStride, mbar_ptr);
+    load_at<kShouldAdvance>(ctx.smem_stage_as_addr(stage_id), mbar_ptr);
   }
 
   CUDA_INLINE void load_channel(void *mbar_ptr) {
     if constexpr (kIsChannelScale) {
-      load_at<false>(cast_smem_ptr_to_uint(ctx.smem.as_c), mbar_ptr);
+      load_at<false>(ctx.smem_channel_as_addr(), mbar_ptr);
     }
   }
 

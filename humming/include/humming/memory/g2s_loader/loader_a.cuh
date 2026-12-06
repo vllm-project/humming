@@ -32,9 +32,6 @@ private:
   static constexpr uint32_t kNumTmaLoadsPerLine = CEIL_DIV(BlockShape::K * ElementA::kBits, kSwizzleBytes * 8);
   static constexpr uint32_t kLoadIters = CEIL_DIV(kNumInt4s, kNumLoadThreads);
 
-  using StageStorage = typename SharedStorage::StageStorage;
-  static constexpr uint32_t kStageStride = sizeof(StageStorage);
-
   CUDA_INLINE uint32_t get_async_load_thread_id() const { return ctx.load_thread_id() - (kSplitAsyncLoads ? 32 : 0); }
 
   CUDA_INLINE uint32_t get_tail_smem_addr(uint32_t smem_addr, uint32_t offset) {
@@ -52,7 +49,6 @@ private:
 
 public:
   Ctx &ctx;
-  uint32_t stage0_a_addr;
   const CUtensorMap *tensor_map_ptr;
   const int4 *gmem_ptr_raw;
   const int4 *gmem_ptr;
@@ -68,7 +64,6 @@ public:
   CUDA_INLINE
   G2SMemoryLoaderA(Ctx &ctx)
       : ctx(ctx),
-        stage0_a_addr(cast_smem_ptr_to_uint(ctx.smem.stages[0].a)),
         shape_m(ctx.params.shape_m) {
     const void *ptr = ctx.params.a;
     if constexpr (kUseTma) {
@@ -80,7 +75,7 @@ public:
 
   template <bool kShouldAdvance = true>
   CUDA_INLINE void load(uint32_t stage_id, void *mbar_ptr) {
-    const uint32_t smem_addr = stage0_a_addr + stage_id * kStageStride;
+    const uint32_t smem_addr = ctx.smem_stage_a_addr(stage_id);
     if constexpr (USE_PPU && !kIsIndexedGemm && kUseCpAsync && !kUseTma) load_aiu(smem_addr);
     else if constexpr (kUseTma) load_tma(smem_addr, mbar_ptr);
     else load_legacy(smem_addr, stage_id);
@@ -148,7 +143,7 @@ public:
   void load_legacy_swizzled_128B(uint32_t smem_addr, uint32_t stage_id) {
     static_assert(BlockShape::K * ElementA::kBits >= 1024);
     uint32_t thread_id = get_async_load_thread_id();
-    uint32_t smem_uint = offsetof(SharedStorage, stages) + stage_id * kStageStride;
+    uint32_t smem_uint = offsetof(SharedStorage, stages) + stage_id * Ctx::kStageStride;
     uint32_t smem_base = smem_uint / 128 % 8;
 
     PRAGMA_UNROLL
@@ -182,7 +177,7 @@ public:
   void load_legacy_swizzled_64B(uint32_t smem_addr, uint32_t stage_id) {
     static_assert(BlockShape::K * ElementA::kBits == 512);
     uint32_t thread_id = get_async_load_thread_id();
-    uint32_t smem_uint = offsetof(SharedStorage, stages) + stage_id * kStageStride;
+    uint32_t smem_uint = offsetof(SharedStorage, stages) + stage_id * Ctx::kStageStride;
     uint32_t smem_base = smem_uint / 128 % 4;
 
     PRAGMA_UNROLL

@@ -13,15 +13,10 @@ private:
   using WarpShape = typename Ctx::WarpShape;
   using ElementA = typename Ctx::ElementA;
 
-  using StageStorage = typename SharedStorage::StageStorage;
-  static constexpr uint32_t kStageStride = sizeof(StageStorage);
-
   Ctx &ctx;
-  uint32_t stage0_a_addr;
 
 public:
-  CUDA_INLINE S2RMemoryLoaderA(Ctx &ctx)
-      : ctx(ctx), stage0_a_addr(cast_smem_ptr_to_uint(ctx.smem.stages[0].a)) {}
+  CUDA_INLINE S2RMemoryLoaderA(Ctx &ctx) : ctx(ctx) {}
 
   CUDA_INLINE
   void load(uint32_t stage_id, uint32_t *regs_ptr, uint32_t iter_id) {
@@ -29,8 +24,8 @@ public:
       return load_aiu(stage_id, regs_ptr, iter_id);
     const uint32_t lane_id = ctx.lane_id();
     const uint32_t k_warp_id = ctx.k_warp_id();
-    const uint32_t stage_addr = stage0_a_addr + stage_id * kStageStride;
-    uint32_t smem_uint = offsetof(SharedStorage, stages) + stage_id * kStageStride;
+    const uint32_t stage_addr = ctx.smem_stage_a_addr(stage_id);
+    uint32_t smem_uint = offsetof(SharedStorage, stages) + stage_id * Ctx::kStageStride;
     uint32_t smem_base = smem_uint / 128 % (BlockShape::K * ElementA::kBits == 512 ? 4 : 8);
 
     PRAGMA_UNROLL
@@ -77,7 +72,7 @@ public:
 
     uint32_t row = ctx.m_warp_offset();
     const uint32_t smem_addr_new =
-        stage0_a_addr + stage_id * kStageStride + subblock_id * (BlockShape::M * 1024 / 128) * sizeof(int4);
+        ctx.smem_stage_a_addr(stage_id) + subblock_id * (BlockShape::M * 1024 / 128) * sizeof(int4);
 
     PRAGMA_UNROLL
     for (uint32_t load_iter_id = 0; load_iter_id < CEIL_DIV(WarpShape::M, 16); load_iter_id++) {

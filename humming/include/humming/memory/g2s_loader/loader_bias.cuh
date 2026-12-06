@@ -40,7 +40,7 @@ public:
   CUDA_INLINE
   void load_channel(void *mbar_ptr) {
     if constexpr (Ctx::kHasBias) {
-      uint32_t smem_addr = cast_smem_ptr_to_uint(ctx.smem.bias);
+      uint32_t smem_addr = ctx.smem_bias_addr();
       if constexpr (kUseTma) load_tma(smem_addr, mbar_ptr);
       else load_legacy(smem_addr);
     }

@@ -53,11 +53,6 @@ public:
   const int4 *gmem_ptr_raw;
   const int4 *gmem_ptr;
 
-  using StageStorage = typename Ctx::SharedStorage::StageStorage;
-  static constexpr uint32_t kStageStride = sizeof(StageStorage);
-  static constexpr bool kHasStageBS = kIsGroup || kIsBlock;
-
-  uint32_t stage0_bs_addr = 0;
   uint32_t row_offset = 0;
   uint32_t expert_index;
   uint32_t expert_row_start;
@@ -73,9 +68,6 @@ public:
     } else {
       gmem_ptr_raw = reinterpret_cast<const int4 *>(ptr);
     }
-    if constexpr (kHasStageBS) {
-      stage0_bs_addr = cast_smem_ptr_to_uint(ctx.smem.stages[0].bs);
-    }
   }
 
   template <bool kShouldAdvance = true, uint32_t kCtaGroupSize = 1>
@@ -88,12 +80,12 @@ public:
 
   template <bool kShouldAdvance = true, uint32_t kCtaGroupSize = 1>
   CUDA_INLINE void load(uint32_t stage_id, void *mbar_ptr) {
-    load_at<kShouldAdvance, kCtaGroupSize>(stage0_bs_addr + stage_id * kStageStride, mbar_ptr);
+    load_at<kShouldAdvance, kCtaGroupSize>(ctx.smem_stage_bs_addr(stage_id), mbar_ptr);
   };
 
   CUDA_INLINE void load_channel(void *mbar_ptr) {
     if constexpr (Ctx::kIsChannelWeightScale) {
-      load_at<false, 1>(cast_smem_ptr_to_uint(ctx.smem.bs_c), mbar_ptr);
+      load_at<false, 1>(ctx.smem_channel_bs_addr(), mbar_ptr);
     }
   };
 

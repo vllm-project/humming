@@ -24,8 +24,6 @@ private:
   static constexpr uint32_t kSmemStride = BlockShape::N * ElementBS::kBits / 32 / 4;
   static constexpr uint32_t kScaleVec = kPartMmaShapeK / kGroupSize;
 
-  using StageStorage = typename Ctx::SharedStorage::StageStorage;
-  static constexpr uint32_t kStageStride = sizeof(StageStorage);
   static constexpr bool kHasStageBS =
       Ctx::kWeightScaleGroupSize > 0 && (Ctx::kIsGroupWeightScale || Ctx::kIsBlockWeightScale);
   static constexpr bool kUsesPlainStageLayout =
@@ -40,37 +38,34 @@ private:
 
 public:
   CUDA_INLINE S2RMemoryLoaderBS(Ctx &ctx) : ctx(ctx) {
-    if constexpr (kHasStageBS) {
-      uint32_t base_addr = cast_smem_ptr_to_uint(ctx.smem.stages[0].bs);
-      if constexpr (kUseCachedLayout1) {
-        using LoadType = typename LoadTypeChooser<WarpShape::N / 8 * ElementBS::kBits / 8>::Type;
-        constexpr uint32_t kNumWarpsPerPackBlock = 64 / WarpShape::N;
-        constexpr uint32_t kPackBlockSize = 64 * ElementBS::kBits / 8 / sizeof(LoadType);
-        uint32_t lane_id = ctx.lane_id();
-        uint32_t n_warp_id = ctx.n_warp_id();
-        uint32_t pack_block_id = n_warp_id / kNumWarpsPerPackBlock;
-        uint32_t s_sh_rd = (lane_id / 4) * kNumWarpsPerPackBlock + n_warp_id % kNumWarpsPerPackBlock +
-                           pack_block_id * kPackBlockSize;
-        stage0_bs_addr = base_addr + s_sh_rd * sizeof(LoadType);
-      } else if constexpr (kUseCachedLayout2) {
-        using LoadType = typename LoadTypeChooser<MIN(WarpShape::N, 32) / 4 * ElementBS::kBits / 8>::Type;
-        constexpr uint32_t kNumWarpsPerPackBlock = 32 / MIN(WarpShape::N, 32);
-        constexpr uint32_t kPackBlockSize = 32 * ElementBS::kBits / 8 / sizeof(LoadType);
-        uint32_t lane_id = ctx.lane_id();
-        uint32_t n_warp_id = ctx.n_warp_id();
-        uint32_t pack_block_id = n_warp_id / kNumWarpsPerPackBlock;
-        uint32_t s_sh_rd = (lane_id % 4) * kNumWarpsPerPackBlock + n_warp_id % kNumWarpsPerPackBlock +
-                           pack_block_id * kPackBlockSize * CEIL_DIV(WarpShape::N, 32);
-        stage0_bs_addr = base_addr + s_sh_rd * sizeof(LoadType);
-      } else {
-        stage0_bs_addr = base_addr;
-      }
+    if constexpr (kUseCachedLayout1) {
+      uint32_t base_addr = ctx.smem_stage_bs_addr(0);
+      using LoadType = typename LoadTypeChooser<WarpShape::N / 8 * ElementBS::kBits / 8>::Type;
+      constexpr uint32_t kNumWarpsPerPackBlock = 64 / WarpShape::N;
+      constexpr uint32_t kPackBlockSize = 64 * ElementBS::kBits / 8 / sizeof(LoadType);
+      uint32_t lane_id = ctx.lane_id();
+      uint32_t n_warp_id = ctx.n_warp_id();
+      uint32_t pack_block_id = n_warp_id / kNumWarpsPerPackBlock;
+      uint32_t s_sh_rd = (lane_id / 4) * kNumWarpsPerPackBlock + n_warp_id % kNumWarpsPerPackBlock +
+                         pack_block_id * kPackBlockSize;
+      stage0_bs_addr = base_addr + s_sh_rd * sizeof(LoadType);
+    } else if constexpr (kUseCachedLayout2) {
+      uint32_t base_addr = ctx.smem_stage_bs_addr(0);
+      using LoadType = typename LoadTypeChooser<MIN(WarpShape::N, 32) / 4 * ElementBS::kBits / 8>::Type;
+      constexpr uint32_t kNumWarpsPerPackBlock = 32 / MIN(WarpShape::N, 32);
+      constexpr uint32_t kPackBlockSize = 32 * ElementBS::kBits / 8 / sizeof(LoadType);
+      uint32_t lane_id = ctx.lane_id();
+      uint32_t n_warp_id = ctx.n_warp_id();
+      uint32_t pack_block_id = n_warp_id / kNumWarpsPerPackBlock;
+      uint32_t s_sh_rd = (lane_id % 4) * kNumWarpsPerPackBlock + n_warp_id % kNumWarpsPerPackBlock +
+                         pack_block_id * kPackBlockSize * CEIL_DIV(WarpShape::N, 32);
+      stage0_bs_addr = base_addr + s_sh_rd * sizeof(LoadType);
     }
   }
 
   CUDA_INLINE
   void load_sf(uint32_t stage_id, uint32_t *regs_ptr, int32_t iter_id) {
-    const uint32_t stage_addr = stage0_bs_addr + stage_id * kStageStride;
+    const uint32_t stage_addr = ctx.smem_stage_bs_addr(stage_id);
     uint32_t warp_id = ctx.warp_id();
     uint32_t lane_id = threadIdx.x % 32;
 
@@ -113,7 +108,7 @@ public:
         uint32_t k_index = ctx.k_warp_offset() + iter_id * kPartMmaShapeK;
         group_byte_offset = (k_index / kGroupSize) * (kSmemStride * 16);
       }
-      const uint32_t addr = stage0_bs_addr + stage_id * kStageStride + group_byte_offset;
+      const uint32_t addr = stage0_bs_addr + stage_id * Ctx::kStageStride + group_byte_offset;
       reinterpret_cast<LoadType *>(regs_ptr)[0] = ld_shared_val<LoadType>(addr);
     } else if constexpr (kUseCachedLayout2) {
       using LoadType = typename LoadTypeChooser<MIN(WarpShape::N, 32) / 4 * ElementBS::kBits / 8>::Type;
@@ -123,21 +118,21 @@ public:
         uint32_t k_index = ctx.k_warp_offset() + iter_id * kPartMmaShapeK;
         group_byte_offset = (k_index / kGroupSize) * (kSmemStride * 16);
       }
-      const uint32_t addr = stage0_bs_addr + stage_id * kStageStride + group_byte_offset;
+      const uint32_t addr = stage0_bs_addr + stage_id * Ctx::kStageStride + group_byte_offset;
       LoadType *dst = reinterpret_cast<LoadType *>(regs_ptr);
       PRAGMA_UNROLL
       for (uint32_t j = 0; j < CEIL_DIV(WarpShape::N, 32); j++) {
         dst[j] = ld_shared_val<LoadType>(addr + kPackBlockSize * j * sizeof(LoadType));
       }
     } else {
-      load_at(stage0_bs_addr + stage_id * kStageStride, regs_ptr, iter_id);
+      load_at(ctx.smem_stage_bs_addr(stage_id), regs_ptr, iter_id);
     }
   }
 
   CUDA_INLINE
   void load_channel(uint32_t *regs_ptr) {
     if constexpr (kIsChannel) {
-      load_at(cast_smem_ptr_to_uint(ctx.smem.bs_c), regs_ptr, -1);
+      load_at(ctx.smem_channel_bs_addr(), regs_ptr, -1);
     }
   }
 

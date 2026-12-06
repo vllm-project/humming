@@ -62,15 +62,10 @@ public:
   int32_t remaining_k_rows;
   int32_t remaining_k_chunks;
   int32_t remaining_n_chunks;
-  using StageStorage = typename SharedStorage::StageStorage;
-  static constexpr uint32_t kStageStride = sizeof(StageStorage);
-
-  uint32_t stage0_b_addr;
   uint32_t cluster_rank = blockIdx.x % kMultiCastSizeB;
 
   CUDA_INLINE
-  G2SMemoryLoaderB(Ctx &ctx)
-      : ctx(ctx), stage0_b_addr(cast_smem_ptr_to_uint(ctx.smem.stages[0].b)) {
+  G2SMemoryLoaderB(Ctx &ctx) : ctx(ctx) {
     const void *ptr = ctx.params.b;
     if constexpr (kUseTma) {
       tensor_map_ptr = reinterpret_cast<const CUtensorMap *>(ptr);
@@ -81,7 +76,7 @@ public:
 
   template <bool kShouldAdvance = true>
   CUDA_INLINE void load(uint32_t stage_id, void *mbar_ptr) {
-    const uint32_t smem_addr = stage0_b_addr + stage_id * kStageStride;
+    const uint32_t smem_addr = ctx.smem_stage_b_addr(stage_id);
     if constexpr (Ctx::kUseFlatWeight && !kUseTma) load_flat(smem_addr);
     else if constexpr (Ctx::kUseRawWeight && !kUseTma) load_raw(smem_addr);
     else if constexpr (kUseAiu) load_aiu(smem_addr);

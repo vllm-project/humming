@@ -27,19 +27,11 @@ private:
   static constexpr uint32_t kSmemStride = CEIL_DIV(BlockShape::K / (kUseMxmma ? 4 : 1), kGroupSize);
   static constexpr uint32_t kScaleBlockM = BlockShape::M + (kIsGroupedGemm ? 4 : 0);
 
-  using StageStorage = typename Ctx::SharedStorage::StageStorage;
-  static constexpr uint32_t kStageStride = sizeof(StageStorage);
-
   Ctx &ctx;
-  uint32_t stage0_as_addr = 0;
   uint32_t m_base = 0;
 
 public:
-  CUDA_INLINE S2RMemoryLoaderAS(Ctx &ctx) : ctx(ctx) {
-    if constexpr (kIsGroupScale) {
-      stage0_as_addr = cast_smem_ptr_to_uint(ctx.smem.stages[0].as);
-    }
-  }
+  CUDA_INLINE S2RMemoryLoaderAS(Ctx &ctx) : ctx(ctx) {}
 
   CUDA_INLINE
   void seek(uint32_t m_offset) {
@@ -51,7 +43,7 @@ public:
 
   CUDA_INLINE
   void load_sf(uint32_t stage_id, uint32_t *regs_ptr, int32_t iter_id) {
-    const uint32_t stage_addr = stage0_as_addr + stage_id * kStageStride;
+    const uint32_t stage_addr = ctx.smem_stage_as_addr(stage_id);
     uint32_t lane_id = threadIdx.x % 32;
 
     uint32_t k_warp_base = ctx.k_warp_offset() + iter_id * kPartMmaShapeK;
@@ -113,13 +105,13 @@ public:
 
   CUDA_INLINE
   void load(uint32_t stage_id, uint32_t *regs_ptr, int32_t iter_id) {
-    load_at(stage0_as_addr + stage_id * kStageStride, regs_ptr, iter_id);
+    load_at(ctx.smem_stage_as_addr(stage_id), regs_ptr, iter_id);
   }
 
   CUDA_INLINE
   void load_channel(uint32_t *regs_ptr) {
     if constexpr (kIsChannelScale) {
-      load_at(cast_smem_ptr_to_uint(ctx.smem.as_c), regs_ptr, -1);
+      load_at(ctx.smem_channel_as_addr(), regs_ptr, -1);
     }
   }
 };
