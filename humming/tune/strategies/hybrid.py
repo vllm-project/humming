@@ -169,33 +169,33 @@ class Sm90Strategy(BlendedBackendStrategy):
         if self._is_moe(problem):
             tpe = self._moe_tpe(problem)
             if is_wna16:
-                if tpe <= 4.5:
+                if tpe <= 8.0:
                     return 0.67
                 if tpe <= 16.0:
                     return 0.50
                 if tpe <= 40.0:
                     return 0.34
                 return 0.0
-            return 0.17 if tpe <= 20.0 else 0.0
+            return 0.34 if tpe <= 8.0 else 0.0
 
         eff_m = self._effective_dense_m(problem)
         if is_wna16:
-            if eff_m <= 24.0:
+            if eff_m <= 16.0:
                 return 0.84
-            if eff_m <= 80.0:
+            if eff_m <= 32.0:
                 return 0.67
-            if eff_m <= 160.0:
+            if eff_m <= 64.0:
                 return 0.50
-            if eff_m <= 300.0:
+            if eff_m <= 128.0:
                 return 0.34
-            if eff_m <= 512.0:
+            if eff_m <= 384.0:
                 return 0.17
             return 0.0
-        # Dense INT8 on H200: MMA wins small M <= 24, WGMMA dominates >= 300.
-        if eff_m <= 24.0:
-            return 0.67
-        if eff_m <= 160.0:
-            return 0.34
+        # Dense INT8 on H200: MMA competitive up to effM <= 64; WGMMA wins 100% above 64.
+        if eff_m <= 32.0:
+            return 0.50
+        if eff_m <= 64.0:
+            return 0.17
         return 0.0
 
 
@@ -215,20 +215,14 @@ class Sm90H20Strategy(BlendedBackendStrategy):
             return 0.0
         if self._is_moe(problem):
             tpe = self._moe_tpe(problem)
-            if tpe <= 2.5:
-                return 0.34
-            if tpe <= 10.0:
-                return 0.17
-            return 0.0
+            return 0.17 if tpe <= 8.0 else 0.0
 
         eff_m = self._effective_dense_m(problem)
-        if eff_m <= 10.0:
+        if eff_m <= 8.0:
             return 0.84
-        if eff_m <= 24.0:
-            return 0.50
-        if eff_m <= 80.0:
+        if eff_m <= 16.0:
             return 0.34
-        if eff_m <= 160.0:
+        if eff_m <= 32.0:
             return 0.17
         return 0.0
 
@@ -261,15 +255,13 @@ class Sm10xStrategy(BlendedBackendStrategy):
                 return 0.0
 
             eff_m = self._effective_dense_m(problem)
-            if eff_m <= 24.0:
+            if eff_m <= 16.0:
                 return 0.84
             if eff_m <= 64.0:
                 return 0.67
-            if eff_m <= 160.0:
+            if eff_m <= 128.0:
                 return 0.50
-            if eff_m <= 300.0:
-                return 0.34
-            if eff_m <= 512.0:
+            if eff_m <= 256.0:
                 return 0.17
             return 0.0
 
