@@ -74,6 +74,49 @@ public:
   }
 
   template <bool kIsFirst = false>
+  CUDA_INLINE void load_stage_iter_direct(uint32_t target_stage, uint32_t iter_id) {
+    load_stage_iter_data_direct(target_stage, iter_id);
+    load_stage_iter_scales_direct<kIsFirst>(target_stage, iter_id);
+  }
+
+  CUDA_INLINE void load_stage_iter_data_direct(uint32_t target_stage, uint32_t iter_id) {
+    uint32_t buffer_id = iter_id % 2;
+    auto &smem = ctx.smem;
+    if constexpr (!Ctx::kUseWgmmaSs)
+      loader_b.load_stage(target_stage, mma.regs_qb_as_ptr(buffer_id), iter_id);
+    if constexpr (!kUseWgmma && !Ctx::kUseUmma)
+      loader_a.load(smem.stages[target_stage].a, mma.regs_a_as_ptr(buffer_id), iter_id, target_stage);
+  }
+
+  template <bool kIsFirst = false>
+  CUDA_INLINE void load_stage_iter_scales_direct(uint32_t target_stage, uint32_t iter_id) {
+    uint32_t buffer_id = iter_id % 2;
+    uint32_t k_iter_id = Ctx::kUsePackedKLayout ? 0 : iter_id;
+    uint32_t bs_iter_id = Ctx::kUsePackedKLayout && Ctx::kUseFusedE8m0Scale ? iter_id : k_iter_id;
+    auto &smem = ctx.smem;
+
+    if constexpr (USE_PPU && !kUseMxmma && kIsGroupOrBlockWeightScale)
+      loader_bs.load_stage(target_stage, mma.arith.regs_bs_as_ptr(buffer_id), bs_iter_id);
+    if constexpr (kUseMxmma) {
+      if constexpr (kIsGroupInputScale)
+        loader_as.load_sf(smem.stages[target_stage].as, mma.regs_sfa_as_ptr(buffer_id), k_iter_id);
+      if constexpr (kIsGroupOrBlockWeightScale)
+        loader_bs.load_sf(smem.stages[target_stage].bs, mma.regs_sfb_as_ptr(buffer_id), k_iter_id);
+    } else if constexpr (!Ctx::kUseBlockScaledMma) {
+      if constexpr (kIsGroupInputScale && !Ctx::kWgmmaUseLateAS)
+        loader_as.load(smem.stages[target_stage].as, mma.arith.regs_as_as_ptr(buffer_id), k_iter_id);
+      if constexpr (!USE_PPU && kIsGroupOrBlockWeightScale)
+        loader_bs.load_stage(target_stage, mma.arith.regs_bs_as_ptr(buffer_id), bs_iter_id);
+    }
+    if constexpr (kHasZeroPoint && (kIsGroupOrBlockWeightScale || kIsFirst)) {
+      if constexpr (kIsChannelWeightScale)
+        loader_bzp.load(smem.bzp_c, mma.arith.regs_zp_as_ptr(buffer_id), k_iter_id);
+      else
+        loader_bzp.load(smem.stages[target_stage].bzp, mma.arith.regs_zp_as_ptr(buffer_id), k_iter_id);
+    }
+  }
+
+  template <bool kIsFirst = false>
   CUDA_INLINE void load_stage_iter(uint32_t stage_id, uint32_t iter_id) {
     load_stage_iter_data(stage_id, iter_id);
     load_stage_iter_scales<kIsFirst>(stage_id, iter_id);

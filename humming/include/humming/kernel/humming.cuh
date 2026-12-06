@@ -137,92 +137,122 @@ __global__ __launch_bounds__(TuningConfig::kNumThreads, TuningConfig::kNumCtasPe
     s2r_pipe.template load_stage_iter<true>(0, 0);
     mma.transform_b(0, 0);
 
-    auto consume_stage = [&](uint32_t stage_id, uint32_t slice_iter, auto is_partial_k_block) {
+    constexpr uint32_t kDrainIters = MAX(kNumStages - 1, 2);
+    auto consume_stage = [&](uint32_t stage_id, uint32_t slice_iter, auto is_partial_k_block, auto is_steady) {
       constexpr bool kInPartialKBlock = decltype(is_partial_k_block)::value != 0;
+      constexpr bool kIsSteady = decltype(is_steady)::value != 0;
       auto run_mma = [&](uint32_t warp_iter_id) {
         if constexpr (Ctx::kUseWgmma || Ctx::kUseWmma) mma.template run<kInPartialKBlock>(stage_id, warp_iter_id);
         else mma.run(stage_id, warp_iter_id);
       };
       debug_kernel_timeout_check(debug_start_clock);
-      const uint32_t remaining_iters = num_slice_iters - slice_iter;
-      if (remaining_iters == 1) producer.load_channel();
+      const uint32_t next_stage = ConsumerPipeline::next_stage_id(stage_id);
+      const uint32_t prev_stage = ConsumerPipeline::prev_stage_id(stage_id);
+      const uint32_t remaining_iters = kIsSteady ? (kDrainIters + 1) : (num_slice_iters - slice_iter);
+      if constexpr (!kIsSteady) {
+        if (remaining_iters == 1) producer.load_channel();
+      }
       PRAGMA_UNROLL
       for (uint32_t warp_iter_id = 0; warp_iter_id < Ctx::kWarpIters; warp_iter_id++) {
+        const uint32_t target_stage = (warp_iter_id == Ctx::kWarpIters - 1) ? next_stage : stage_id;
+        const uint32_t next_warp_iter = (warp_iter_id + 1 == Ctx::kWarpIters) ? 0 : (warp_iter_id + 1);
         if constexpr (Ctx::kWgmmaSplitIssueWait) {
           mma.template issue<kInPartialKBlock>(stage_id, warp_iter_id);
           if constexpr (Ctx::kWarpIters == 1) {
             // Refill a different stage; the current WGMMA stage stays live until wait.
             __syncthreads();
             if constexpr (kNumStages > 2)
-              producer.load_stage(stage_id + kNumStages - 1, remaining_iters >= kNumStages);
+              producer.template load_stage<true, false, false>(prev_stage, kIsSteady || remaining_iters >= kNumStages);
           }
-          if (warp_iter_id == Ctx::kWarpIters - 1 && remaining_iters > 1)
-            consumer.wait_stage((stage_id + 1) % kNumStages);
+          if (warp_iter_id == Ctx::kWarpIters - 1 && (kIsSteady || remaining_iters > 1))
+            consumer.template wait_stage<false, false>(next_stage);
           const bool use_late_scale_prefetch = Ctx::kUseWgmmaLateScalePrefetch && warp_iter_id == Ctx::kWarpIters - 1;
           if (use_late_scale_prefetch)
-            s2r_pipe.load_stage_iter_data(stage_id, warp_iter_id + 1);
+            s2r_pipe.load_stage_iter_data_direct(target_stage, next_warp_iter);
           else
-            s2r_pipe.load_stage_iter(stage_id, warp_iter_id + 1);
+            s2r_pipe.load_stage_iter_direct(target_stage, next_warp_iter);
           mma.wait_and_promote(stage_id, warp_iter_id);
           if (use_late_scale_prefetch)
-            s2r_pipe.load_stage_iter_scales(stage_id, warp_iter_id + 1);
+            s2r_pipe.load_stage_iter_scales_direct(target_stage, next_warp_iter);
 
           if (Ctx::kWarpIters > 1 && warp_iter_id == Ctx::kWarpIters - 2) {
             __syncthreads();
             if constexpr (kNumStages > 2)
-              producer.load_stage(stage_id + kNumStages - 1, remaining_iters >= kNumStages);
+              producer.template load_stage<true, false, false>(prev_stage, kIsSteady || remaining_iters >= kNumStages);
           }
         } else {
           if constexpr (Ctx::kWarpIters == 1) {
             run_mma(warp_iter_id);
             __syncthreads();
             if constexpr (kNumStages > 2) {
-              producer.load_stage(stage_id + kNumStages - 1, remaining_iters >= kNumStages);
+              producer.template load_stage<true, false, false>(prev_stage, kIsSteady || remaining_iters >= kNumStages);
             }
           }
-          if (warp_iter_id == Ctx::kWarpIters - 1 && remaining_iters > 1) {
-            consumer.wait_stage((stage_id + 1) % kNumStages);
+          if (warp_iter_id == Ctx::kWarpIters - 1 && (kIsSteady || remaining_iters > 1)) {
+            consumer.template wait_stage<false, false>(next_stage);
           }
           constexpr bool kDeferScalePrefetch = Ctx::kUseWgmma && ElementA::kBits < 16 &&
                                                (Ctx::kPreserveASForPromotion || Ctx::kPreserveBSForPromotion);
           if constexpr (kDeferScalePrefetch) {
-            s2r_pipe.load_stage_iter_data(stage_id, warp_iter_id + 1);
+            s2r_pipe.load_stage_iter_data_direct(target_stage, next_warp_iter);
             if constexpr (Ctx::kWarpIters > 1) run_mma(warp_iter_id);
-            s2r_pipe.load_stage_iter_scales(stage_id, warp_iter_id + 1);
+            s2r_pipe.load_stage_iter_scales_direct(target_stage, next_warp_iter);
           } else {
-            s2r_pipe.load_stage_iter(stage_id, warp_iter_id + 1);
+            s2r_pipe.load_stage_iter_direct(target_stage, next_warp_iter);
             if constexpr (Ctx::kWarpIters > 1) run_mma(warp_iter_id);
           }
           if (Ctx::kWarpIters > 1 && warp_iter_id == Ctx::kWarpIters - 2) {
             __syncthreads();
             if constexpr (kNumStages > 2) {
-              producer.load_stage(stage_id + kNumStages - 1, remaining_iters >= kNumStages);
+              producer.template load_stage<true, false, false>(prev_stage, kIsSteady || remaining_iters >= kNumStages);
             }
           }
         }
-        mma.transform_b(
-            ((warp_iter_id + 1) % Ctx::kWarpIters) % 2,
-            (warp_iter_id + 1) % Ctx::kWarpIters);
+        mma.transform_b(next_warp_iter % 2, next_warp_iter);
       }
       if constexpr (kNumStages == 2) {
-        producer.load_stage(stage_id, remaining_iters > kNumStages);
+        producer.template load_stage<true, false, false>(stage_id, kIsSteady || remaining_iters > kNumStages);
       }
     };
 
-    const uint32_t num_full_stage_cycles = num_loop_iters / kNumStages;
-    for (uint32_t cycle_id = 0; cycle_id < num_full_stage_cycles; cycle_id++) {
-      unroll_for<0, kNumStages, TuningConfig::kConsumerStageUnroll>([&](uint32_t stage_id) {
-        consume_stage(stage_id, cycle_id * kNumStages + stage_id, CompileTimeConstant<0>{});
+    if constexpr (TuningConfig::kConsumerStageUnroll < kNumStages) {
+      constexpr uint32_t kStageUnroll = TuningConfig::kConsumerStageUnroll;
+      const uint32_t steady_iters = num_loop_iters > kDrainIters ? (num_loop_iters - kDrainIters) : 0;
+      const uint32_t steady_chunks = steady_iters / kStageUnroll;
+      const uint32_t steady_iters_aligned = steady_chunks * kStageUnroll;
+      uint32_t stage_id = 0;
+
+      for (uint32_t chunk = 0; chunk < steady_chunks; ++chunk) {
+        static_for<0, kStageUnroll>([&](auto idx) {
+          (void)idx;
+          consume_stage(stage_id, 0, CompileTimeConstant<0>{}, CompileTimeConstant<1>{});
+          stage_id = ConsumerPipeline::next_stage_id(stage_id);
+        });
+      }
+
+      PRAGMA_UNROLL_COUNT(1)
+      for (uint32_t iter = steady_iters_aligned; iter < num_loop_iters; ++iter) {
+        consume_stage(stage_id, iter, CompileTimeConstant<0>{}, CompileTimeConstant<0>{});
+        stage_id = ConsumerPipeline::next_stage_id(stage_id);
+      }
+    } else {
+      const uint32_t num_full_stage_cycles = num_loop_iters / kNumStages;
+      for (uint32_t cycle_id = 0; cycle_id < num_full_stage_cycles; cycle_id++) {
+        static_for<0, kNumStages>([&](auto idx) {
+          constexpr uint32_t st = decltype(idx)::value;
+          consume_stage(st, cycle_id * kNumStages + st, CompileTimeConstant<0>{}, CompileTimeConstant<0>{});
+        });
+      }
+      const uint32_t tail_stage_iters = num_loop_iters % kNumStages;
+      static_for<0, kNumStages>([&](auto idx) {
+        constexpr uint32_t st = decltype(idx)::value;
+        if (st < tail_stage_iters) {
+          consume_stage(st, num_full_stage_cycles * kNumStages + st, CompileTimeConstant<0>{}, CompileTimeConstant<0>{});
+        }
       });
     }
-    const uint32_t tail_stage_iters = num_loop_iters % kNumStages;
-    unroll_for<0, kNumStages, TuningConfig::kConsumerStageUnroll>([&](uint32_t stage_id) {
-      if (stage_id < tail_stage_iters) {
-        consume_stage(stage_id, num_full_stage_cycles * kNumStages + stage_id, CompileTimeConstant<0>{});
-      }
-    });
     if constexpr (kHasPartialKBlock) {
-      consume_stage((kStaticSliceIters - 1) % kNumStages, kStaticSliceIters - 1, CompileTimeConstant<1>{});
+      consume_stage((kStaticSliceIters - 1) % kNumStages, kStaticSliceIters - 1, CompileTimeConstant<1>{}, CompileTimeConstant<0>{});
     }
 
     consumer.wait_channel();

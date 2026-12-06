@@ -24,10 +24,75 @@ private:
   static constexpr uint32_t kSmemStride = BlockShape::N * ElementBS::kBits / 32 / 4;
   static constexpr uint32_t kScaleVec = kPartMmaShapeK / kGroupSize;
 
+  using StageStorage = typename Ctx::SharedStorage::StageStorage;
+  static constexpr bool kHasStageBS = Ctx::kWeightScaleGroupSize > 0 && (Ctx::kIsGroupWeightScale || Ctx::kIsBlockWeightScale);
+  static constexpr bool kUsesPlainStageLayout =
+      kHasStageBS && !Ctx::kUseWgmmaSsNLayout && !(Ctx::kUsePackedKLayout && kUseFusedE8m0Scale) &&
+      !kIsBlock && !Ctx::kUseMmaGroupScaleLayout1;
+  static constexpr bool kUseCachedLayout2 =
+      kUsesPlainStageLayout && !kUseFusedE8m0Scale && !kIsChannel && !kUseWgmma && ElementA::kBits != 16;
+  static constexpr bool kUseCachedLayout1 = kUsesPlainStageLayout && !kUseCachedLayout2;
+
   Ctx &ctx;
+  uint32_t stage0_bs_thread_offset = 0;
 
 public:
-  CUDA_INLINE S2RMemoryLoaderBS(Ctx &ctx) : ctx(ctx) {}
+  CUDA_INLINE S2RMemoryLoaderBS(Ctx &ctx) : ctx(ctx) {
+    if constexpr (kUseCachedLayout1) {
+      using LoadType = typename LoadTypeChooser<WarpShape::N / 8 * ElementBS::kBits / 8>::Type;
+      constexpr uint32_t kNumWarpsPerPackBlock = 64 / WarpShape::N;
+      constexpr uint32_t kPackBlockSize = 64 * ElementBS::kBits / 8 / sizeof(LoadType);
+      uint32_t lane_id = ctx.lane_id();
+      uint32_t n_warp_id = ctx.n_warp_id();
+      uint32_t pack_block_id = n_warp_id / kNumWarpsPerPackBlock;
+      uint32_t s_sh_rd = (lane_id / 4) * kNumWarpsPerPackBlock + n_warp_id % kNumWarpsPerPackBlock + pack_block_id * kPackBlockSize;
+      stage0_bs_thread_offset = s_sh_rd * sizeof(LoadType);
+    } else if constexpr (kUseCachedLayout2) {
+      using LoadType = typename LoadTypeChooser<MIN(WarpShape::N, 32) / 4 * ElementBS::kBits / 8>::Type;
+      constexpr uint32_t kNumWarpsPerPackBlock = 32 / MIN(WarpShape::N, 32);
+      constexpr uint32_t kPackBlockSize = 32 * ElementBS::kBits / 8 / sizeof(LoadType);
+      uint32_t lane_id = ctx.lane_id();
+      uint32_t n_warp_id = ctx.n_warp_id();
+      uint32_t pack_block_id = n_warp_id / kNumWarpsPerPackBlock;
+      uint32_t s_sh_rd = (lane_id % 4) * kNumWarpsPerPackBlock + n_warp_id % kNumWarpsPerPackBlock +
+                         pack_block_id * kPackBlockSize * CEIL_DIV(WarpShape::N, 32);
+      stage0_bs_thread_offset = s_sh_rd * sizeof(LoadType);
+    }
+  }
+
+  CUDA_INLINE
+  void load_stage(uint32_t stage_id, uint32_t *regs_ptr, int32_t iter_id) {
+    if constexpr (kUseCachedLayout1) {
+      using LoadType = typename LoadTypeChooser<WarpShape::N / 8 * ElementBS::kBits / 8>::Type;
+      uint32_t group_byte_offset = 0;
+      if constexpr (kGroupSize < BlockShape::K) {
+        uint32_t k_index = ctx.k_warp_offset() + iter_id * kPartMmaShapeK;
+        group_byte_offset = (k_index / kGroupSize) * (kSmemStride * 16);
+      }
+      const uint32_t byte_offset = stage0_bs_thread_offset + stage_id * sizeof(StageStorage) + group_byte_offset;
+      const LoadType *src =
+          reinterpret_cast<const LoadType *>(reinterpret_cast<const uint8_t *>(ctx.smem.stages[0].bs) + byte_offset);
+      reinterpret_cast<LoadType *>(regs_ptr)[0] = src[0];
+    } else if constexpr (kUseCachedLayout2) {
+      using LoadType = typename LoadTypeChooser<MIN(WarpShape::N, 32) / 4 * ElementBS::kBits / 8>::Type;
+      constexpr uint32_t kPackBlockSize = 32 * ElementBS::kBits / 8 / sizeof(LoadType);
+      uint32_t group_byte_offset = 0;
+      if constexpr (kGroupSize < BlockShape::K) {
+        uint32_t k_index = ctx.k_warp_offset() + iter_id * kPartMmaShapeK;
+        group_byte_offset = (k_index / kGroupSize) * (kSmemStride * 16);
+      }
+      const uint32_t byte_offset = stage0_bs_thread_offset + stage_id * sizeof(StageStorage) + group_byte_offset;
+      const LoadType *src =
+          reinterpret_cast<const LoadType *>(reinterpret_cast<const uint8_t *>(ctx.smem.stages[0].bs) + byte_offset);
+      LoadType *dst = reinterpret_cast<LoadType *>(regs_ptr);
+      PRAGMA_UNROLL
+      for (uint32_t j = 0; j < CEIL_DIV(WarpShape::N, 32); j++) {
+        dst[j] = src[kPackBlockSize * j];
+      }
+    } else if constexpr (kHasStageBS) {
+      load(ctx.smem.stages[stage_id].bs, regs_ptr, iter_id);
+    }
+  }
 
   CUDA_INLINE
   void load_sf(const int4 *smem_ptr, uint32_t *regs_ptr, int32_t iter_id) {

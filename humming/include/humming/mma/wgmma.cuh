@@ -50,12 +50,16 @@ public:
   static constexpr uint32_t kRegsBKDim = kUsePackedKLayout ? kNumKSlabs : (kPartMmaShapeK / MmaShape::K);
   static constexpr uint32_t kLastKBlockValidK = (ProblemShape::K - PadShape::K - 1) % BlockShape::K + 1;
 
+  static constexpr uint32_t kStageDescStride = sizeof(typename SharedStorage::StageStorage) >> 4;
+
   Ctx &ctx;
   ArithClass &arith;
   uint32_t regs_qb[2][kUsePackedKLayout ? kNumKSlabs * ElementQB::kBits / 2 : ElementQB::kBits * (16 / ElementA::kBits)];
   typename MmaOpClass::BRegisters regs_b[2][kUsePackedKLayout ? 1 : (WarpShape::N * 4 / MmaShape::N / kPackedKFactor)][kRegsBKDim];
   alignas(16) CRegistersArrayType regs_c[2];
   uint32_t smem_offset = 0;
+  uint32_t base_desc_lo = 0;
+  uint32_t base_b_desc_lo = 0;
   uint32_t m_scale_offset = 0;
 
   CUDA_INLINE
@@ -63,6 +67,7 @@ public:
       : ctx(ctx), arith(arith) {
     constexpr uint32_t kSwizzleSizeK = kSwizzleBytes * 8 / ElementA::kBits;
     static_assert(kSwizzleSizeK >= WarpShape::K);
+    static_assert(sizeof(typename SharedStorage::StageStorage) % 16 == 0);
 
     const uint32_t row_offset = ctx.m_warp_offset();
     const uint32_t col_offset = ctx.k_warp_offset();
@@ -71,6 +76,17 @@ public:
     smem_offset += (col_offset % kSwizzleSizeK) * ElementA::kBits / 128;
     smem_offset += (col_offset / kSwizzleSizeK) * (BlockShape::M * kSwizzleBytes / 16);
     smem_offset = smem_offset * sizeof(int4);
+
+    base_desc_lo = (cast_smem_ptr_to_uint(ctx.smem.stages[0].a) + smem_offset) >> 4;
+    if constexpr (Ctx::kUseWgmmaSs) {
+      static_assert(Ctx::kUseFlatWeight);
+      static_assert((WarpShape::K * ElementQB::kBits) % 128 == 0);
+      static_assert((kPartMmaShapeK * ElementQB::kBits) % 128 == 0);
+      const uint32_t base_row = ctx.n_warp_id() / 4 * (Ctx::kUseWgmmaTmaNPermute ? MmaShape::N : (WarpShape::N * 4));
+      const uint32_t base_col_bytes = ctx.k_warp_offset() * ElementQB::kBits / 128 * BlockShape::N * 16;
+      const uint32_t base_b_addr = cast_smem_ptr_to_uint(ctx.smem.stages[0].b) + base_col_bytes + base_row * 16;
+      base_b_desc_lo = base_b_addr >> 4;
+    }
   }
 
   CUDA_INLINE
@@ -131,9 +147,12 @@ public:
     static_assert(kPartMmaShapeK == MmaShape::K);
     uint32_t buffer_id = iter_id % 2;
 
-    const uint32_t smem_base = cast_smem_ptr_to_uint(&ctx.smem);
-    const uint32_t stage_addr = smem_base + offsetof(SharedStorage, stages) + stage_id * sizeof(typename SharedStorage::StageStorage);
-    const uint64_t stage_desc = make_wgmma_smem_desc<kSwizzleBytes>(stage_addr + smem_offset);
+    static_assert(kSwizzleBytes == 128 || kSwizzleBytes == 64);
+    constexpr uint64_t kSwizzleType = kSwizzleBytes == 128 ? 1 : 2;
+    constexpr uint64_t kDescStride = (kSwizzleBytes * 8) >> 4;
+    constexpr uint64_t kDescHigh = (kSwizzleType << 62) | (kDescStride << 32);
+    const uint32_t stage_desc_lo = (base_desc_lo + stage_id * kStageDescStride) & 0x3fff;
+    const uint32_t stage_b_desc_lo = Ctx::kUseWgmmaSs ? (base_b_desc_lo + stage_id * kStageDescStride) : 0;
     constexpr uint32_t kItersPerHalf = kUsePackedKLayout ? 1 : kWarpIters;
     constexpr uint32_t kNumIters = kUsePackedKLayout ? 1 : (WarpShape::N / (MmaShape::N / 4) / kPackedKFactor);
     constexpr uint32_t kRunKLoop = (kUsePackedKLayout || Ctx::kUseWgmmaSsKBatch) ? kNumKSlabs : kPackedKFactor;
@@ -152,8 +171,7 @@ public:
     PRAGMA_UNROLL
     for (uint32_t k = 0; k < kRunKLoop; k++) {
       uint32_t k_slab = (kUsePackedKLayout || Ctx::kUseWgmmaSsKBatch) ? k : ((iter_id % kItersPerHalf) * kPackedKFactor + k);
-      uint64_t desc = stage_desc;
-      reinterpret_cast<uint32_t *>(&desc)[0] += k_slab * 2;
+      uint64_t desc = kDescHigh | uint64_t(stage_desc_lo + k_slab * 2);
 
       bool scale_d = true;
       if constexpr (ElementA::kBits != 16 && Ctx::kInputScaleGroupSize > 0) {
@@ -167,15 +185,9 @@ public:
       for (uint32_t j = 0; j < kNumIters; j++) {
         if constexpr (Ctx::kUseWgmmaSs) {
           static_assert(Ctx::kUseFlatWeight);
-          uint32_t row = ctx.n_warp_id() / 4 * (WarpShape::N * 4) + j * MmaShape::N;
-          if constexpr (Ctx::kUseWgmmaTmaNPermute) {
-            constexpr uint32_t kFragmentPlaneRows = BlockShape::N / WarpShape::N * 16;
-            row = ctx.n_warp_id() / 4 * MmaShape::N + j * kFragmentPlaneRows;
-          }
-          uint32_t col = ctx.k_warp_offset() + k_slab * kPartMmaShapeK;
-          uint32_t offset = (col * ElementQB::kBits / 128 * BlockShape::N + row) * 16;
-          const uint32_t b_addr = stage_addr + offsetof(typename SharedStorage::StageStorage, b);
-          uint32_t b_start = ((b_addr + offset) >> 4) & 0x3fff;
+          constexpr uint32_t kRowStep = Ctx::kUseWgmmaTmaNPermute ? (BlockShape::N / WarpShape::N * 16) : MmaShape::N;
+          constexpr uint32_t kKSlabStep = (kPartMmaShapeK * ElementQB::kBits / 128) * BlockShape::N;
+          const uint32_t b_start = (stage_b_desc_lo + k_slab * kKSlabStep + j * kRowStep) & 0x3fff;
           uint64_t b_desc = b_start | (uint64_t(BlockShape::N) << 16) | (uint64_t(8) << 32);
           MmaOpClass::fma(desc, b_desc, regs_c[0][delta_j + j][0], scale_d);
         } else {

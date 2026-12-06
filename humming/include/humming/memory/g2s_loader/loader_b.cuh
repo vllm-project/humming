@@ -161,7 +161,8 @@ public:
     constexpr uint32_t kRowInt4s = BlockShape::K * ElementQB::kBits / 128;
     constexpr uint32_t kGlobalRowInt4s = kWeightShapeK * ElementQB::kBits / 128;
     constexpr uint32_t kSwizzleInt4s = kSwizzleBytes / sizeof(int4);
-    uint32_t smem_base = cast_smem_ptr_to_uint(smem_ptr) / 128;
+    static_assert(sizeof(typename SharedStorage::StageStorage) % 1024 == 0);
+    uint32_t smem_base = cast_smem_ptr_to_uint(ctx.smem.stages[0].b) / 128;
     bool is_full_n_tile = col_offset + BlockShape::N <= kWeightShapeN;
     bool is_full_k_tile = row_offset + BlockShape::K <= kWeightShapeK;
     PRAGMA_UNROLL
