@@ -4,6 +4,7 @@ import shutil
 import subprocess
 import sys
 import sysconfig
+import threading
 import warnings
 from pathlib import Path
 
@@ -480,9 +481,7 @@ def test_background_nvrtc_build_skips_usable_precompiled_artifact(monkeypatch):
     from humming.utils import nvrtc
 
     monkeypatch.setenv("HUMMING_DISABLE_PARALLEL_BUILD", "0")
-    monkeypatch.setattr(
-        nvrtc, "_get_precompiled_nvrtc_compile_binary_path", lambda: Path("nvrtc_compile")
-    )
+    monkeypatch.setattr(nvrtc, "_get_precompiled_nvrtc_compile_binary_path", lambda: Path("nvrtc_compile"))
 
     def fail_if_spawned(*args, **kwargs):
         raise AssertionError("a usable precompiled NVRTC helper should skip the child process")
@@ -530,9 +529,7 @@ def test_nvrtc_compile_unicode_paths(tmp_path, unicode_library_path, emit_ptx):
         encoding="utf-8",
     )
     header.write_text("#define VALUE 1.0f\n", encoding="utf-8")
-    environment = {
-        name: value for name, value in os.environ.items() if not name.upper().startswith("CUDA")
-    }
+    environment = {name: value for name, value in os.environ.items() if not name.upper().startswith("CUDA")}
     environment["PATH"] = str(Path(os.environ["SystemRoot"]) / "System32")
     result = subprocess.run(
         [
@@ -704,3 +701,321 @@ def test_compile_many_obeys_worker_limit(monkeypatch, limit):
     assert runtime.KernelRuntime.compile_many(specs, device=0) == list(range(5))
     assert worker_counts == ([] if limit == 1 else [min(limit, len(specs))])
     assert runtime.KernelRuntime.compile_many([], device=0) == []
+
+
+@pytest.mark.parametrize(
+    "available, env_value, expected",
+    [
+        (8, None, 8),
+        (16, None, 16),
+        (32, None, 16),
+        (64, None, 16),
+        (65, None, 32),
+        (128, None, 32),
+        (128, "64", 64),
+        (8, "64", 8),
+    ],
+)
+def test_get_parallel_build_workers_default_limit(monkeypatch, available, env_value, expected):
+    from humming.utils import cpu
+
+    monkeypatch.delenv("HUMMING_DISABLE_PARALLEL_BUILD", raising=False)
+    if env_value is None:
+        monkeypatch.delenv("HUMMING_MAX_PARALLEL_BUILD_WORKERS", raising=False)
+    else:
+        monkeypatch.setenv("HUMMING_MAX_PARALLEL_BUILD_WORKERS", env_value)
+    monkeypatch.setattr(cpu, "get_available_cpu_count", lambda: available)
+    assert cpu.get_parallel_build_workers() == expected
+
+
+def test_nvrtc_pch_key_tracks_marker_version_and_flags(tmp_path, monkeypatch):
+    src_with_marker = tmp_path / "with_marker.cu"
+    src_with_marker.write_text("#include <common.cuh>\nstruct _HummingPchStop {};\nint x;\n")
+    src_plain = tmp_path / "plain.cu"
+    src_plain.write_text("#include <common.cuh>\nint x;\n")
+
+    monkeypatch.delenv("HUMMING_DISABLE_NVRTC_PCH", raising=False)
+    monkeypatch.setattr(compiler_module.NVRTCCompiler, "_get_version", classmethod(lambda cls: (12, 8)))
+    monkeypatch.setattr(compiler_module.NVRTCCompiler, "signature", classmethod(lambda cls: "nvrtc+12.8"))
+    monkeypatch.setattr(compiler_module.Compiler, "cuh_last_update_time", staticmethod(lambda: "{}"))
+
+    key_a = compiler_module.NVRTCCompiler._compute_pch_key(str(src_with_marker), "120a", ["-O3"])
+    key_b = compiler_module.NVRTCCompiler._compute_pch_key(str(src_with_marker), "120a", ["-O3"])
+    key_diff_flag = compiler_module.NVRTCCompiler._compute_pch_key(
+        str(src_with_marker), "120a", ["-O3", "--use_fast_math"]
+    )
+    assert key_a is not None and key_a == key_b
+    assert key_diff_flag != key_a
+    assert compiler_module.NVRTCCompiler._compute_pch_key(str(src_plain), "120a", ["-O3"]) is None
+
+    monkeypatch.setenv("HUMMING_DISABLE_NVRTC_PCH", "1")
+    assert compiler_module.NVRTCCompiler._compute_pch_key(str(src_with_marker), "120a", ["-O3"]) is None
+
+    monkeypatch.delenv("HUMMING_DISABLE_NVRTC_PCH")
+    monkeypatch.setattr(compiler_module.NVRTCCompiler, "_get_version", classmethod(lambda cls: (12, 7)))
+    assert compiler_module.NVRTCCompiler._compute_pch_key(str(src_with_marker), "120a", ["-O3"]) is None
+
+
+def test_nvrtc_worker_pool_reuses_pch_and_cleans_up(tmp_path, monkeypatch):
+    from humming.utils import nvrtc
+
+    try:
+        nvrtc_version = compiler_module.NVRTCCompiler._get_version()
+        binary_path = nvrtc.may_build_nvrtc_compile_binary()
+        nvrtc_lib_path = nvrtc.get_nvrtc_library_path()
+    except Exception as error:
+        pytest.skip(f"NVRTC toolchain unavailable: {error}")
+
+    if nvrtc_version < (12, 8):
+        pytest.skip(f"NVRTC PCH requires CUDA 12.8+, found {nvrtc_version}")
+
+    monkeypatch.setattr(jit_utils, "get_humming_tmp_dir", lambda: str(tmp_path / "jit_tmp"))
+
+    (tmp_path / "shared.cuh").write_text(
+        "#pragma once\ntemplate <int N> struct Helper { static constexpr int value = N; };\n"
+    )
+    src1 = tmp_path / "k1.cu"
+    src2 = tmp_path / "k2.cu"
+    src1.write_text(
+        '#include "shared.cuh"\n'
+        "struct _HummingPchStop {};\n"
+        "__global__ void k1(int *o) { *o = Helper<1>::value; }\n"
+    )
+    src2.write_text(
+        '#include "shared.cuh"\n'
+        "struct _HummingPchStop {};\n"
+        "__global__ void k2(int *o) { *o = Helper<2>::value; }\n"
+    )
+    out1 = tmp_path / "k1.ptx"
+    out2 = tmp_path / "k2.ptx"
+
+    pool = compiler_module._NvrtcWorkerPool()
+    pch_dirs = []
+    try:
+        base_flags = ["--gpu-architecture=compute_80", "-std=c++17", f"-I{tmp_path}", "--pch-messages=true"]
+        rc1, _, log1 = pool.compile(
+            binary_path,
+            nvrtc_lib_path,
+            ["--input", str(src1), "--output", str(out1), "--ptx", "--", *base_flags],
+            pch_key="test_shared",
+        )
+        rc2, _, log2 = pool.compile(
+            binary_path,
+            nvrtc_lib_path,
+            ["--input", str(src2), "--output", str(out2), "--ptx", "--", *base_flags],
+            pch_key="test_shared",
+        )
+        assert rc1 == 0 and out1.exists()
+        assert rc2 == 0 and out2.exists()
+        assert "creating precompiled header file" in log1
+        assert "using precompiled header file" in log2
+        for workers in pool._idle.values():
+            pch_dirs.extend(worker.pch_dir for worker in workers)
+    finally:
+        pool.shutdown()
+
+    assert pch_dirs and all(not pch_dir.exists() for pch_dir in pch_dirs)
+
+
+def test_nvrtc_worker_pool_reaps_idle_workers():
+    class FakeWorker:
+        def __init__(self, binary_path: str, nvrtc_lib_path: str) -> None:
+            self.binary_path = binary_path
+            self.nvrtc_lib_path = nvrtc_lib_path
+            self.last_pch_key = None
+            self.last_used = 0.0
+            self.closed = threading.Event()
+
+        def is_alive(self) -> bool:
+            return not self.closed.is_set()
+
+        def close(self) -> None:
+            self.closed.set()
+
+    # 1. Idle timeout automatically reaps returned workers without calling shutdown().
+    pool = compiler_module._NvrtcWorkerPool(idle_timeout=0.05)
+    try:
+        worker = FakeWorker("bin", "lib")
+        pool._release(worker)  # type: ignore[arg-type]
+        assert worker.closed.wait(timeout=2.0)
+        assert not pool._idle
+    finally:
+        pool.shutdown()
+
+    # 2. Zero idle timeout closes workers immediately instead of retaining them.
+    zero_pool = compiler_module._NvrtcWorkerPool(idle_timeout=0.0)
+    try:
+        worker_zero = FakeWorker("bin", "lib")
+        zero_pool._release(worker_zero)  # type: ignore[arg-type]
+        assert worker_zero.closed.is_set()
+        assert not zero_pool._idle
+    finally:
+        zero_pool.shutdown()
+
+
+def test_nvrtc_split_flags_for_ptxas():
+    nvrtc_flags, ptxas_flags = compiler_module.NVRTCCompiler._split_flags_for_ptxas(
+        "120a",
+        [
+            "--gpu-architecture=sm_120a",
+            "-std=c++17",
+            "-lineinfo",
+            "--ptxas-options=-O3,-v",
+            "--ptxas-options",
+            "--register-usage-level=10",
+            "-default-device",
+        ],
+    )
+    assert nvrtc_flags == [
+        "--gpu-architecture=compute_120a",
+        "-std=c++17",
+        "-lineinfo",
+        "-default-device",
+    ]
+    assert ptxas_flags == [
+        "-arch=sm_120a",
+        "-O3",
+        "-v",
+        "--register-usage-level=10",
+        "-lineinfo",
+    ]
+
+
+@pytest.mark.parametrize(
+    "nvrtc_ver, ptxas_resolved, disabled, expected_extra",
+    [
+        ((13, 3), ("/cuda/bin/ptxas", (13, 3)), False, "ptxas+13.3"),
+        ((13, 2), ("/cuda/bin/ptxas", (13, 3)), False, "ptxas+13.3"),
+        ((13, 3), ("/cuda/bin/ptxas", (13, 2)), False, ""),
+        ((12, 8), ("/cuda/bin/ptxas", (13, 0)), False, ""),
+        ((13, 3), None, False, ""),
+        ((13, 3), ("/cuda/bin/ptxas", (13, 3)), True, ""),
+    ],
+)
+def test_nvrtc_ptxas_compatibility_and_cache_key(
+    monkeypatch, nvrtc_ver, ptxas_resolved, disabled, expected_extra
+):
+    if disabled:
+        monkeypatch.setenv("HUMMING_DISABLE_NVRTC_PTXAS", "1")
+    else:
+        monkeypatch.delenv("HUMMING_DISABLE_NVRTC_PTXAS", raising=False)
+    monkeypatch.setattr(compiler_module.NVRTCCompiler, "_get_version", classmethod(lambda cls: nvrtc_ver))
+    monkeypatch.setattr(
+        compiler_module.NVRTCCompiler,
+        "_resolve_ptxas_info",
+        classmethod(lambda cls: ptxas_resolved),
+    )
+
+    info = compiler_module.NVRTCCompiler._get_ptxas_info()
+    assert (info is not None) == bool(expected_extra)
+    assert compiler_module.NVRTCCompiler._cache_key_extra() == expected_extra
+
+
+def test_strip_unused_ptx_globals_unit():
+    sample_ptx = (
+        ".version 8.5\n"
+        ".target sm_80\n"
+        ".global .align 4 .u32 dead_scalar = 1;\n"
+        ".global .align 4 .b8 dead_multiline[4] = {\n"
+        "  1, /* ; not end */\n"
+        "  2, 3, 4\n"
+        "};\n"
+        ".global .align 4 .u32 leaf_table[2] = {10, 20};\n"
+        ".global .align 8 .u64 ptr_to_leaf = leaf_table;\n"
+        ".global .align 4 .u32 keep_by_arg = 7;\n"
+        ".global .align 4 .u32 multi_a, multi_b;\n"
+        ".visible .global .align 4 .u32 vis_global = 2;\n"
+        ".extern .global .align 4 .u32 ext_global;\n"
+        ".const .align 4 .u32 meta_const = 42;\n"
+        "/* .global .u32 inside_comment = 0; */\n"
+        ".visible .entry kern() {\n"
+        '  // "{ fake brace"\n'
+        "  mov.u64 %rd1, ptr_to_leaf;\n"
+        "  ret;\n"
+        "}\n"
+    )
+    stripped = compiler_module._strip_unused_ptx_globals(sample_ptx, keep_symbols=("keep_by_arg",))
+    assert "dead_scalar" not in stripped
+    assert "dead_multiline" not in stripped
+    assert "leaf_table" in stripped
+    assert "ptr_to_leaf" in stripped
+    assert "keep_by_arg" in stripped
+    assert "multi_a, multi_b" in stripped
+    assert "vis_global" in stripped
+    assert "ext_global" in stripped
+    assert "meta_const" in stripped
+    assert "inside_comment" in stripped
+    assert ".visible .entry kern()" in stripped
+
+
+def test_nvrtc_strip_unused_ptx_globals(tmp_path):
+    from humming.utils import nvrtc
+
+    try:
+        binary_path = nvrtc.may_build_nvrtc_compile_binary()
+        nvrtc_lib_path = nvrtc.get_nvrtc_library_path()
+    except Exception as error:
+        pytest.skip(f"NVRTC toolchain unavailable: {error}")
+
+    source = tmp_path / "globals.cu"
+    source.write_text(
+        "struct Constants {\n"
+        "  static constexpr int kDeadMember = 123;\n"
+        "  static constexpr int kUsedInline = 456;\n"
+        "};\n"
+        "static constexpr int kDeadGlobal = 789;\n"
+        "static __device__ int kTransitiveLeaf[4] = {10, 20, 30, 40};\n"
+        "static __device__ int *kTransitivePtr = kTransitiveLeaf;\n"
+        'extern "C" __constant__ int kUnusedMetadataConst = 55;\n'
+        'extern "C" __constant__ int kUsedConst = 77;\n'
+        'extern "C" __global__ void kern(int *out, int idx) {\n'
+        "  *out = kTransitivePtr[idx & 3] + Constants::kUsedInline + kUsedConst;\n"
+        "}\n"
+    )
+    raw_ptx = tmp_path / "raw.ptx"
+    res_raw = subprocess.run(
+        [
+            binary_path,
+            "--nvrtc-path",
+            nvrtc_lib_path,
+            "--input",
+            str(source),
+            "--ptx",
+            "--output",
+            str(raw_ptx),
+            "--",
+            "--gpu-architecture=compute_80",
+            "-std=c++17",
+            "-default-device",
+        ],
+        capture_output=True,
+        text=True,
+    )
+    assert res_raw.returncode == 0, res_raw.stderr
+
+    raw_bytes = raw_ptx.read_bytes()
+    assert not raw_bytes.endswith(b"\x00")
+
+    raw_text = raw_bytes.decode("utf-8")
+    stripped_text = compiler_module._strip_unused_ptx_globals(raw_text)
+    assert "kDeadMember" in raw_text and "kDeadGlobal" in raw_text
+    assert "kDeadMember" not in stripped_text
+    assert "kDeadGlobal" not in stripped_text
+    assert "kUsedInline" not in stripped_text
+    assert "kTransitiveLeaf" in stripped_text
+    assert "kTransitivePtr" in stripped_text
+    assert "kUnusedMetadataConst" in stripped_text
+    assert "kUsedConst" in stripped_text
+
+    ptxas_info = compiler_module.NVRTCCompiler._get_ptxas_info()
+    if ptxas_info is not None:
+        stripped_ptx = tmp_path / "stripped.ptx"
+        stripped_ptx.write_text(stripped_text, encoding="utf-8")
+        cubin_path = tmp_path / "stripped.cubin"
+        res_ptxas = subprocess.run(
+            [ptxas_info[0], "-arch=sm_80", "-O3", str(stripped_ptx), "-o", str(cubin_path)],
+            capture_output=True,
+            text=True,
+        )
+        assert res_ptxas.returncode == 0, res_ptxas.stderr
+        assert cubin_path.is_file() and cubin_path.stat().st_size > 0

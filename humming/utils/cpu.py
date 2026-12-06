@@ -82,7 +82,8 @@ def get_parallel_build_workers() -> int:
         return 1
     value = os.environ.get("HUMMING_MAX_PARALLEL_BUILD_WORKERS")
     if value is None:
-        return available
+        default_limit = 32 if available > 64 else 16
+        return min(available, default_limit)
     try:
         requested = int(value)
         if requested > 0:

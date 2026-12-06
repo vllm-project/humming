@@ -1,7 +1,13 @@
 #pragma once
 
 #include <humming/utils/base.cuh>
-#include <humming/utils/storage.cuh>
+
+template <
+    class MmaOpClass,
+    class BlockShape, class WarpShape,
+    class ElementA, class ElementQB, class ElementBS,
+    class LayerConfig, class ComputeConfig, class TuningConfig>
+struct SharedStorage;
 
 struct KernelParams {
   uint32_t shape_m;
