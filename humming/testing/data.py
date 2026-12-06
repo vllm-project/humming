@@ -1,5 +1,3 @@
-import math
-
 import torch
 import torch.nn.functional as F
 
@@ -92,7 +90,7 @@ def generate_moe_tensors(
     shape_m, _ = topk_ids.shape
 
     if gemm_type in [GemmType.GROUPED_CONTIGUOUS, GemmType.GROUPED_MASKED]:
-        expert_num_tokens = topk_ids.view(-1).bincount(minlength=num_experts)
+        expert_num_tokens = topk_ids.reshape(-1).bincount(minlength=num_experts)
         if gemm_type == GemmType.GROUPED_MASKED:
             assert expert_max_tokens is not None
             assert (expert_num_tokens <= expert_max_tokens).all(), "expert_max_tokens"
@@ -116,24 +114,42 @@ def generate_moe_tensors(
                 block_size = block_size_config[i * 3 + 2]
                 break
 
-    # TODO: moe_align_block_size cuda kernel
-    part_token_ids_list = []
-    expert_id_list = []
-    for expert_id in range(num_experts):
-        part_token_ids = torch.where(topk_ids.view(-1) == expert_id)[0]
-        num_blocks = math.ceil(part_token_ids.size(0) / block_size)
-        padded_size = num_blocks * block_size
-        pad_size = padded_size - part_token_ids.size(0)
-        part_token_ids = F.pad(part_token_ids, pad=(0, pad_size), value=topk_ids.nelement())
-        part_token_ids_list.append(part_token_ids)
-        expert_id_list += [expert_id] * num_blocks
+    flat_topk_ids = topk_ids.reshape(-1)
+    total_tokens = flat_topk_ids.numel()
+    device = topk_ids.device
 
-    sorted_token_ids = torch.cat(part_token_ids_list, dim=0).to(torch.int32)
-    expert_ids = torch.tensor(expert_id_list, dtype=torch.int32, device=topk_ids.device)
-    num_tokens_padded = torch.tensor(
-        sorted_token_ids.size(0),
-        dtype=torch.int32,
-        device=topk_ids.device,
+    if total_tokens == 0 or num_experts == 0:
+        empty = torch.empty((0,), dtype=torch.int32, device=device)
+        zero = torch.zeros((), dtype=torch.int32, device=device)
+        return topk_ids, None, empty, empty.clone(), zero
+
+    sorted_expert_ids, token_order = torch.sort(flat_topk_ids, stable=True)
+    expert_counts = torch.bincount(flat_topk_ids, minlength=num_experts)
+    num_blocks_per_expert = (expert_counts + block_size - 1) // block_size
+    padded_tokens_per_expert = num_blocks_per_expert * block_size
+
+    padded_ends = padded_tokens_per_expert.cumsum(0)
+    num_tokens_padded = padded_ends[-1].to(torch.int32)
+    total_padded = int(num_tokens_padded.item())
+
+    raw_starts = expert_counts.cumsum(0) - expert_counts
+    padded_starts = padded_ends - padded_tokens_per_expert
+    expert_shift = padded_starts - raw_starts
+    expert_index = (
+        sorted_expert_ids
+        if sorted_expert_ids.dtype in (torch.int32, torch.int64)
+        else sorted_expert_ids.long()
+    )
+    destination_indices = torch.arange(total_tokens, device=device) + expert_shift.index_select(
+        0, expert_index
+    )
+
+    sorted_token_ids = torch.full((total_padded,), total_tokens, dtype=torch.int32, device=device)
+    sorted_token_ids.index_copy_(0, destination_indices, token_order.to(torch.int32))
+    expert_ids = torch.repeat_interleave(
+        torch.arange(num_experts, dtype=torch.int32, device=device),
+        num_blocks_per_expert,
+        output_size=total_padded // block_size,
     )
 
     return topk_ids, None, sorted_token_ids, expert_ids, num_tokens_padded
