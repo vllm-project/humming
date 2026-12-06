@@ -189,6 +189,45 @@ def _dense_integer_wave_boundary(problem: TuningProblem, config: dict, shape_m: 
     return max_m_groups * m_group_height
 
 
+def _worst_padding_probe_m(
+    problem: TuningProblem,
+    config: dict,
+    lower: int,
+    upper: int,
+) -> int | None:
+    """Return an interior M near a worst-case block_m padding cliff inside (lower, upper).
+
+    Grid anchors often land on multiples of block_m (e.g. tpe=160 for bm=80), which
+    hides tile-padding cliffs right after a multiple (k * m_unit + m_unit // 4).
+    """
+    if "block_shape" not in config or upper - lower < 32:
+        return None
+    block_m = int(config["block_shape"][0])
+    num_experts = problem.layer_config.num_experts or 0
+    if num_experts > 0:
+        m_unit = block_m * num_experts
+    else:
+        m_unit = block_m * int(config.get("multi_cast_size_b", 1))
+    if m_unit <= 0:
+        return None
+
+    offset = max(1, m_unit // 4)
+    if m_unit >= 64:
+        offset = max(16, (offset // 16) * 16)
+
+    mid = (lower + upper) // 2
+    base_k = max(1, mid // m_unit)
+    best_m: int | None = None
+    for k in (base_k, base_k - 1, base_k + 1):
+        if k < 1:
+            continue
+        candidate = k * m_unit + offset
+        if lower < candidate < upper:
+            if best_m is None or abs(candidate - mid) < abs(best_m - mid):
+                best_m = candidate
+    return best_m
+
+
 def _get_adaptive_m_step(current_m: int, base_small_step: int, wave_m: float, k_scale: float) -> int:
     if current_m < 64:
         return base_small_step
@@ -223,6 +262,71 @@ def _get_adaptive_m_step(current_m: int, base_small_step: int, wave_m: float, k_
     return max(wave_step, m_floor)
 
 
+_MOE_SMALL_M_ANCHORS = (1, 2, 4, 8, 12, 16, 24, 32, 48, 64, 96, 128)
+_MOE_TPE_ANCHORS = (
+    0.125,
+    0.25,
+    0.5,
+    0.75,
+    1.0,
+    1.5,
+    2.0,
+    2.5,
+    3.0,
+    4.0,
+    5.0,
+    6.0,
+    8.0,
+    10.0,
+    12.0,
+    14.0,
+    16.0,
+    20.0,
+    24.0,
+    28.0,
+    32.0,
+    40.0,
+    48.0,
+    56.0,
+    64.0,
+    80.0,
+    96.0,
+    112.0,
+    128.0,
+    160.0,
+    192.0,
+    224.0,
+    256.0,
+    320.0,
+    384.0,
+    448.0,
+    512.0,
+    640.0,
+    768.0,
+    1024.0,
+)
+
+
+def _add_moe_range_points(points: set[int], min_m: int, max_m: int, num_experts: int) -> None:
+    """Populate a tpe-driven (~40-point) MoE sampling grid covering [min_m, max_m]."""
+    for small_m in _MOE_SMALL_M_ANCHORS:
+        if min_m <= small_m <= max_m:
+            points.add(small_m)
+    for tpe_anchor in _MOE_TPE_ANCHORS:
+        candidate_m = max(1, int(round(num_experts * tpe_anchor)))
+        if min_m <= candidate_m <= max_m:
+            points.add(candidate_m)
+    align_unit = max(16, num_experts)
+    current_m = max(1, int(round(num_experts * _MOE_TPE_ANCHORS[-1])))
+    while current_m < max_m:
+        next_m = max(current_m + align_unit, int(round(current_m * 1.25 / align_unit)) * align_unit)
+        if next_m >= max_m:
+            break
+        if next_m >= min_m:
+            points.add(next_m)
+        current_m = next_m
+
+
 def build_range_grid(
     problem: TuningProblem,
     min_m: int,
@@ -231,11 +335,13 @@ def build_range_grid(
     *,
     anchors: Iterable[int] = (),
 ) -> list[int]:
-    """Build an NK-aware M sampling grid covering [min_m, max_m].
+    """Build an NK/MoE-aware M sampling grid covering [min_m, max_m].
 
-    Small M stays fine to resolve tile padding cliffs; medium and large M relax
-    their step according to SM wave height (from N) and K depth, since large N
-    and deep K reach multi-wave steady state much earlier than small N/K.
+    For MoE layers, performance varies smoothly with tokens-per-expert (tpe = M / E),
+    so sampling is driven by tpe anchors (~40 points up to 65536) and sharpened at
+    actual config transitions via boundary midpoint probing. For Dense layers, small M
+    stays fine to resolve tile padding cliffs while medium and large M relax by SM
+    wave height (from N) and K depth.
     """
     points = {min_m, max_m}
     points.update(m for m in anchors if min_m <= m <= max_m)
@@ -247,45 +353,19 @@ def build_range_grid(
         return sorted(points)
 
     layer, device = problem.layer_config, problem.device
+    num_experts = layer.num_experts or 0
+    if num_experts > 0:
+        _add_moe_range_points(points, min_m, max_m, num_experts)
+        return sorted(points)
+
     shape_n = max(1, layer.shape_n - layer.pad_shape_n)
     shape_k = max(1, layer.shape_k - layer.pad_shape_k)
     num_sms = device.num_sms or 128
-    num_experts = layer.num_experts or 0
-
-    if num_experts > 0:
-        # Anchor decode token counts and key tokens-per-expert (tpe = M / E)
-        # transition cliffs where optimal bm, evict, and Stream-K regimes flip.
-        for small_m in (1, 2, 4, 8, 16, 32, 64, 128):
-            if min_m <= small_m <= max_m:
-                points.add(small_m)
-        for tpe_anchor in (
-            0.25,
-            0.5,
-            1.0,
-            2.0,
-            4.0,
-            8.0,
-            12.0,
-            16.0,
-            24.0,
-            32.0,
-            48.0,
-            64.0,
-            96.0,
-            128.0,
-            192.0,
-            256.0,
-        ):
-            candidate_m = max(1, int(round(num_experts * tpe_anchor)))
-            if min_m <= candidate_m <= max_m:
-                points.add(candidate_m)
 
     ref_block_n = 256 if shape_n >= 1024 else 128
     ref_block_m = 128
     n_tiles = max(1, math.ceil(shape_n / ref_block_n))
     wave_m = ref_block_m * max(1.0, num_sms / n_tiles)
-    if num_experts > 0:
-        wave_m = max(wave_m, 64.0 * num_experts)
 
     if shape_k >= 8192:
         k_scale = 2.0
@@ -298,15 +378,11 @@ def build_range_grid(
         points.update(m for m in (1, 2, 4, 8) if min_m <= m <= max_m)
 
     base_small_step = 8 if device.sm_version == 90 else 16
-    if num_experts >= 64:
-        base_small_step = max(base_small_step, 32)
     current_m = max(base_small_step, options.min_step)
     while current_m < max_m:
         if current_m >= min_m:
             points.add(current_m)
         step = max(_get_adaptive_m_step(current_m, base_small_step, wave_m, k_scale), options.min_step)
-        if num_experts >= 32 and current_m >= num_experts:
-            step = max(step, max(32, num_experts // 2))
         current_m = ((current_m // step) + 1) * step
 
     return sorted(points)
@@ -986,32 +1062,41 @@ class Tuner:
         mid_requests: list[tuple[int, list[str]]] = []
         used_points = set(self.probe_ms | self.points.keys() | set(grid_ms))
         planned_measurements = self.measurement_count
+
+        def _queue_probe(probe_m: int, left_k: str, right_k: str) -> None:
+            nonlocal planned_measurements
+            if probe_m in selected_by_m or probe_m in used_points:
+                return
+            if len(used_points) + 1 > self.options.max_points:
+                return
+            problem = self._problem_at(probe_m)
+            valid_left = self._validate_interval_key(problem, left_k)
+            valid_right = self._validate_interval_key(problem, right_k)
+            if valid_left is None or valid_right is None or valid_left == valid_right:
+                return
+            pair = [valid_left, valid_right]
+            needed = self._estimate_pending_measurements([(probe_m, pair)], require_same_batch=True)
+            if planned_measurements + needed > self.options.max_measurements:
+                return
+            used_points.add(probe_m)
+            planned_measurements += needed
+            mid_requests.append((probe_m, pair))
+
         for idx in range(len(intervals) - 1):
             _, _, left_key, left_ms = intervals[idx]
-            _, _, right_key, right_ms = intervals[idx + 1]
+            right_lower, right_upper, right_key, right_ms = intervals[idx + 1]
             left_edge = left_ms[-1]
             right_edge = right_ms[0]
             mid_m = self._select_boundary_probe_m(left_key, right_key, left_edge, right_edge)
-            if mid_m is None:
-                continue
-            if mid_m in selected_by_m or mid_m in used_points:
-                continue
-            if len(used_points) + 1 > self.options.max_points:
-                break
-
-            problem = self._problem_at(mid_m)
-            valid_left = self._validate_interval_key(problem, left_key)
-            valid_right = self._validate_interval_key(problem, right_key)
-            if valid_left is None or valid_right is None or valid_left == valid_right:
-                continue
-
-            pair = [valid_left, valid_right]
-            needed = self._estimate_pending_measurements([(mid_m, pair)], require_same_batch=True)
-            if planned_measurements + needed > self.options.max_measurements:
-                break
-            used_points.add(mid_m)
-            planned_measurements += needed
-            mid_requests.append((mid_m, pair))
+            if mid_m is not None:
+                _queue_probe(mid_m, left_key, right_key)
+            if right_upper / max(1, right_lower) >= 1.5:
+                right_cfg = config_from_key(right_key)
+                left_cfg = config_from_key(left_key)
+                if left_cfg.get("block_shape", (0,))[0] != right_cfg.get("block_shape", (0,))[0]:
+                    pad_m = _worst_padding_probe_m(self.problem, right_cfg, right_lower, right_upper)
+                    if pad_m is not None:
+                        _queue_probe(pad_m, left_key, right_key)
 
         if not mid_requests:
             return grid_ms
@@ -1079,7 +1164,7 @@ class Tuner:
                 )
             )
 
-        for interval_index, (_, upper, winner_key, interval_ms) in enumerate(intervals):
+        for interval_index, (lower, upper, winner_key, interval_ms) in enumerate(intervals):
             span_ratio = interval_ms[-1] / interval_ms[0]
             if len(interval_ms) <= 1:
                 rep_ms = [upper]
@@ -1089,9 +1174,14 @@ class Tuner:
                 rep_ms = [interval_ms[0], interval_ms[len(interval_ms) // 2], interval_ms[-1]]
             else:
                 rep_ms = [interval_ms[0], interval_ms[-1]]
-            rep_ms = list(dict.fromkeys(rep_ms))
 
             candidate_keys = expanded_cache[(winner_key, upper <= 256)]
+            if len(interval_ms) >= 2 and span_ratio >= 1.5:
+                pad_m = _worst_padding_probe_m(self.problem, config_from_key(winner_key), lower, upper)
+                if pad_m is not None:
+                    rep_ms.append(pad_m)
+
+            rep_ms = list(dict.fromkeys(rep_ms))
             if len(candidate_keys) <= 1:
                 continue
 

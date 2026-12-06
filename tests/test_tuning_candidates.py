@@ -849,6 +849,56 @@ def test_build_range_grid_step_progression():
     assert [m for m in grid if 2048 < m <= 4096] == list(range(2176, 4097, 128))
     assert [m for m in grid if 4096 < m <= 8192] == list(range(4352, 8193, 256))
 
+    moe_layer = dataclasses.replace(layer, num_experts=128)
+    moe_problem = TuningProblem(layer_config=moe_layer, shape_m=1, gemm_type=GemmType.INDEXED, device=device)
+    moe_grid_32k = build_range_grid(moe_problem, 1, 32768, SearchOptions())
+    moe_grid_64k = build_range_grid(moe_problem, 1, 65536, SearchOptions())
+    assert 35 <= len(moe_grid_32k) <= 45
+    assert 38 <= len(moe_grid_64k) <= 50
+    for expected_m in (1, 16, 128, 1024, 4096, 8192, 16384, 32768):
+        assert expected_m in moe_grid_32k
+    assert 65536 in moe_grid_64k
+
+
+def test_worst_padding_probe_m_targets_post_multiple_cliff():
+    from humming.tune.candidate import DeviceProfile, TuningProblem
+    from humming.tune.experimental.search import _worst_padding_probe_m
+
+    device = DeviceProfile(
+        name="RTX6000",
+        sm_version=120,
+        num_sms=188,
+        max_smem_size=99 * 1024,
+        max_smem_per_sm=100 * 1024,
+        max_threads_per_sm=1536,
+        max_registers_per_sm=65536,
+        l2_cache_size=128 * 1024 * 1024,
+    )
+    moe_layer = LayerConfig(
+        sm_version=120,
+        shape_n=4096,
+        shape_k=4096,
+        a_dtype=dtypes.float16,
+        b_dtype=dtypes.uint4,
+        c_dtype=dtypes.float16,
+        bs_dtype=dtypes.float16,
+        weight_scale_group_size=128,
+        num_experts=64,
+    )
+    moe_problem = TuningProblem(layer_config=moe_layer, shape_m=1, gemm_type=GemmType.INDEXED, device=device)
+    # bm=80, E=64 -> m_unit=5120, offset=1280 -> 2*5120 + 1280 = 11520 (tpe=180) inside (8192, 16384)
+    assert _worst_padding_probe_m(moe_problem, {"block_shape": (80, 256, 64)}, 8192, 16384) == 11520
+    # Narrow interval -> None
+    assert _worst_padding_probe_m(moe_problem, {"block_shape": (80, 256, 64)}, 8192, 8208) is None
+
+    dense_layer = dataclasses.replace(moe_layer, num_experts=0)
+    dense_problem = TuningProblem(
+        layer_config=dense_layer, shape_m=1, gemm_type=GemmType.DENSE, device=device
+    )
+    pad_dense = _worst_padding_probe_m(dense_problem, {"block_shape": (80, 128, 64)}, 512, 1024)
+    assert pad_dense is not None and 512 < pad_dense < 1024
+    assert pad_dense % 80 == 16
+
 
 def test_tuner_absorbs_short_islands_and_deduplicates_refine():
     from humming.tune.candidate import DeviceProfile, TuningProblem
