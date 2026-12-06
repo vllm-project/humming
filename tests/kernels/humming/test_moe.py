@@ -407,32 +407,120 @@ def test_moe(test_case):
     assert_kernel_test_shape_coverage(results)
 
 
-@pytest.mark.parametrize("cta_group_size", [1, 2])
-@pytest.mark.parametrize(
-    "test_case", [case for case in MOE_CASES if case.name.startswith("indexed-mxfp4-mxfp8")], ids=str
+SPLIT_ASYNC_LOAD_CASE_NAMES = {
+    "indexed-mxfp4-mxfp8",
+    "indexed-mxfp4-mxfp8-short-k",
+    "indexed-mxfp4-mxfp8-two-ring-k",
+    "indexed-mxfp4-mxfp8-bias-pad-k",
+    "indexed-fp8-mxfp4-k288-pad32",
+    "partial-nk-indexed-raw",
+    "grouped-contiguous-fp8-pad-nk",
+    "partial-nk-indexed-mx",
+    "indexed-static-group-input",
+    "indexed-dynamic-group-token",
+    "grouped-contiguous-dynamic-group-token",
+    "grouped-masked-dynamic-group-token",
+    "indexed",
+    "indexed-uint8-zp",
+    "indexed-static-input",
+    "indexed-secondary-channel",
+    "indexed-bias-pad-k",
+    "grouped-contiguous-fp-zp",
+}
+
+SPLIT_ASYNC_LOAD_CASES = (
+    *(case for case in MOE_CASES if case.name in SPLIT_ASYNC_LOAD_CASE_NAMES),
+    _case(
+        "indexed-bf16-fp8",
+        GemmType.INDEXED,
+        a_dtype=dtypes.bfloat16,
+        b_dtype=dtypes.float8e4m3,
+        c_dtype=dtypes.bfloat16,
+        bs_dtype=dtypes.bfloat16,
+        weight_scale_group_size=128,
+    ),
+    _case(
+        "indexed-fp4-uint2-zp",
+        GemmType.INDEXED,
+        a_dtype=dtypes.float4e2m1,
+        b_dtype=dtypes.uint2,
+        as_dtype=dtypes.float8e8m0,
+        bs_dtype=dtypes.float8e8m0,
+        input_quant_mode="dynamic_group",
+        input_scale_group_size=32,
+        weight_scale_group_size=32,
+        has_zero_point=True,
+        sm_version=BLOCK_SCALED_SM_VERSION,
+    ),
+    _case(
+        "indexed-mxfp8-raw",
+        GemmType.INDEXED,
+        a_dtype=dtypes.float8e4m3,
+        b_dtype=dtypes.float8e4m3,
+        as_dtype=dtypes.float8e8m0,
+        bs_dtype=dtypes.float8e8m0,
+        input_quant_mode="dynamic_group",
+        input_scale_group_size=32,
+        weight_scale_group_size=32,
+        sm_version=BLOCK_SCALED_SM_VERSION,
+    ),
+    _case(
+        "indexed-mxfp8-mxfp6",
+        GemmType.INDEXED,
+        a_dtype=dtypes.float8e4m3,
+        b_dtype=dtypes.float6e3m2,
+        as_dtype=dtypes.float8e8m0,
+        bs_dtype=dtypes.float8e8m0,
+        input_quant_mode="dynamic_group",
+        input_scale_group_size=32,
+        weight_scale_group_size=32,
+        sm_version=BLOCK_SCALED_SM_VERSION,
+    ),
 )
+
+
+@pytest.mark.parametrize("cta_group_size", [1, 2])
+@pytest.mark.parametrize("test_case", SPLIT_ASYNC_LOAD_CASES, ids=str)
 def test_moe_split_async_loads(test_case, cta_group_size, monkeypatch):
     import humming.testing.runner as runner_module
     from humming.tune.sm100 import Sm100UmmaHeuristics
 
     layer = test_case.layer_config
+    compute = test_case.compute_config
     skip_if_unsupported(a_dtype=layer.a_dtype, mma_type="umma")
     if not layer.supports_umma_split_async_loads:
-        pytest.skip("Requires native MXFP8 x MXFP4 UMMA")
+        pytest.skip("Layer does not support UMMA split async loads")
 
-    config = get_heuristics_config(layer, shape_m=512, gemm_type=GemmType.INDEXED)
-    block_m = 112 if cta_group_size == 2 else 32
+    config = get_heuristics_config(
+        layer,
+        shape_m=512,
+        gemm_type=compute.gemm_type,
+        use_m_major_input_scale=compute.use_m_major_input_scale,
+    )
+    block_m = (128 if not layer.use_raw_weight else 112) if cta_group_size == 2 else 32
+    block_k = 64 if layer.a_dtype.num_bits == 16 or layer.shape_k % 128 != 0 else 128
     stages = 8 if cta_group_size == 2 else 3
     while not Sm100UmmaHeuristics._fits_resources(
-        layer, (block_m, 128, 128), stages, 1, GemmType.INDEXED, cta_group_size, 32
+        layer,
+        (block_m, 128, block_k),
+        stages,
+        1,
+        compute.gemm_type,
+        cta_group_size,
+        32,
+        compute.use_m_major_input_scale,
     ):
         stages -= 1
         assert stages >= 2
     config.update(
-        block_shape=(block_m, 128, 128),
-        warp_shape=(block_m, 32, 128),
+        mma_type="umma",
+        block_shape=(block_m, 128, block_k),
+        warp_shape=(block_m, 32, block_k),
         num_stages=stages,
         num_ctas_per_sm=1,
+        use_warp_spec=True,
+        use_tma=True,
+        use_tma_a=False,
         umma_cta_group_size=cta_group_size,
         umma_split_async_loads=True,
         use_stream_k=cta_group_size == 1,
@@ -440,11 +528,60 @@ def test_moe_split_async_loads(test_case, cta_group_size, monkeypatch):
         consumer_stage_unroll=8,
         evict_weights_first=True,
     )
+    if compute.gemm_type == GemmType.INDEXED:
+        config["use_tma_c"] = False
+        config["use_tma_as"] = False
     monkeypatch.setenv("HUMMING_TEST_TUNING_SOURCE", "sampled1")
     monkeypatch.setattr(runner_module, "sample_test_tuning_configs", lambda *_args, **_kwargs: [config])
     results = KernelTestRunner(test_case).run()
     assert all(result.tuning_config.umma_split_async_loads for result in results)
     assert_kernel_test_shape_coverage(results)
+
+
+def test_umma_split_async_loads_validation():
+    base_kwargs = dict(
+        shape_n=256,
+        shape_k=256,
+        num_experts=NUM_EXPERTS,
+        a_dtype=dtypes.bfloat16,
+        b_dtype=dtypes.uint4,
+        c_dtype=dtypes.bfloat16,
+        bs_dtype=dtypes.bfloat16,
+        sm_version=103,
+    )
+    assert LayerConfig(**base_kwargs, weight_scale_group_size=128).supports_umma_split_async_loads
+    assert LayerConfig(
+        **base_kwargs, weight_scale_group_size=128, has_zero_point=True
+    ).supports_umma_split_async_loads
+    assert not LayerConfig(**base_kwargs, has_zero_point=True).supports_umma_split_async_loads
+    assert not LayerConfig(**(base_kwargs | {"sm_version": 90})).supports_umma_split_async_loads
+
+    if current_device.sm_version // 10 not in (10, 11):
+        return
+    device_kwargs = base_kwargs | {"sm_version": current_device.sm_version}
+    layer_group = LayerConfig(**device_kwargs, weight_scale_group_size=128)
+    common = dict(
+        gemm_type=GemmType.INDEXED,
+        mma_type="umma",
+        block_shape=(32, 128, 64),
+        warp_shape=(32, 32, 64),
+        num_stages=2,
+        use_warp_spec=True,
+        use_tma=True,
+        use_tma_a=False,
+        use_tma_c=False,
+        umma_split_async_loads=True,
+    )
+    with pytest.raises(AssertionError, match="non-TMA activation"):
+        HummingKernel(
+            **layer_group.to_dict(),
+            **(common | {"gemm_type": GemmType.GROUPED_CONTIGUOUS, "use_tma_a": True}),
+        )
+    with pytest.raises(AssertionError, match="TMA weight"):
+        HummingKernel(**layer_group.to_dict(), **(common | {"use_tma_bs": False}))
+    layer_channel_zp = LayerConfig(**device_kwargs, has_zero_point=True)
+    with pytest.raises(AssertionError, match="unsupported"):
+        HummingKernel(**layer_channel_zp.to_dict(), **common)
 
 
 def test_moe_case_coverage():

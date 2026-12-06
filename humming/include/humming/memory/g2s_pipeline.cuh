@@ -195,9 +195,10 @@ public:
       if (thread_id < kNumStages) {
         constexpr uint32_t cp_async_thread_count = kHasStageCpAsyncMBarrier ? kNumLoadThreads : 0;
         constexpr uint32_t tma_thread_count = kHasStageTmaMBarrier ? 1 : 0;
-        if constexpr (Ctx::kUseUmmaAsyncActivationLoads)
-          count = kNumLoadThreads + (kIsGroupInputScale && kUseTmaAS ? 1 : 0);
-        else count = Ctx::kUseUmmaCooperativeTma ? 2 : cp_async_thread_count + tma_thread_count;
+        if constexpr (Ctx::kUseUmmaAsyncActivationLoads) {
+          constexpr uint32_t async_load_threads = Ctx::kUseUmmaSplitLoads ? (kNumLoadThreads - 32) : kNumLoadThreads;
+          count = async_load_threads + (kIsGroupInputScale && kUseTmaAS ? 1 : 0);
+        } else count = Ctx::kUseUmmaCooperativeTma ? 2 : cp_async_thread_count + tma_thread_count;
       } else if (thread_id == kNumStages) {
         constexpr uint32_t cp_async_thread_count = kHasFirstStageCpAsyncMBarrier ? kNumLoadThreads : 0;
         constexpr uint32_t tma_thread_count = kHasFirstStageTmaMBarrier ? 1 : 0;
@@ -301,9 +302,6 @@ public:
         if (ctx.load_thread_id() == 0 && blockIdx.x % Ctx::kUmmaCtaGroupSize == 0) tma_expect_tx(weight_mbar, bytes * 2);
       } else if (ctx.load_thread_id() == 0) tma_expect_tx(weight_mbar, bytes);
     }
-    // Both producer warps participate in the activation-stage arrival count.
-    // B/BS completion is tracked independently by weight_mbar.
-    if constexpr (Ctx::kUseUmmaSplitLoads && Ctx::kUseUmmaAsyncActivationLoads) commit_cp_async_load<true>(stage_id);
   }
 
   template <bool kShouldAdvance = true, bool kIsFirst = false>
@@ -314,6 +312,8 @@ public:
       loader_a.template load<kShouldAdvance>(stage.a, &ctx.smem.load_mbar[stage_id], stage_id);
       if constexpr (kIsGroupInputScale) loader_as.template load<kShouldAdvance>(stage.as, &ctx.smem.load_mbar[stage_id]);
       commit_cp_async_load<true>(stage_id);
+      if constexpr (kIsGroupInputScale && kUseTmaAS)
+        if (ctx.load_thread_id() == 32) tma_expect_tx(&ctx.smem.load_mbar[stage_id], SharedStorage::kStageTmaBytesAS);
       return;
     }
     const uint32_t mbar_index = kIsFirst && !kUseContinuousRing ? kNumStages : stage_id;

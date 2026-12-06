@@ -493,19 +493,6 @@ class HummingKernel(KernelRuntime, LayerConfig, ComputeConfig, TuningConfig):
                 assert self.a_dtype in allowed_f16_dtypes
 
     def check_config(self):
-        if self.umma_split_async_loads:
-            assert self.use_umma_ss and self.gemm_type == GemmType.INDEXED, (
-                "umma_split_async_loads requires indexed UMMA SS"
-            )
-            assert self.supports_umma_split_async_loads, (
-                "umma_split_async_loads requires MXFP8 inputs and MXFP4 weights"
-            )
-            assert self.block_shape[2] % (4 * self.input_scale_group_size) == 0, (
-                "umma_split_async_loads requires whole input-scale words"
-            )
-            assert self.use_tma_b and self.use_tma_bs and not self.use_tma_a, (
-                "umma_split_async_loads requires TMA weight and scale loads and indexed input gathers"
-            )
         if self.wgmma_use_late_as:
             assert self.mma_type == MmaType.WGMMA, "wgmma_use_late_as requires WGMMA"
             assert self.is_group_input_scale, "wgmma_use_late_as requires per-group input scales"
@@ -653,6 +640,19 @@ class HummingKernel(KernelRuntime, LayerConfig, ComputeConfig, TuningConfig):
             assert not self.use_tma_c, "indexed GEMM does not support TMA output stores"
             assert not self.use_tma_as, "indexed GEMM does not support TMA input scale loads"
             assert not self.use_tma_as2, "indexed GEMM does not support TMA secondary input scale loads"
+
+        if self.umma_split_async_loads:
+            assert self.mma_type == MmaType.UMMA, "umma_split_async_loads requires mma_type=umma"
+            assert self.supports_umma_split_async_loads, (
+                "umma_split_async_loads is unsupported for this layer configuration"
+            )
+            assert not self.use_tma_a, "umma_split_async_loads requires non-TMA activation loads"
+            has_stage_weight_scale = self.is_group_weight_scale or self.is_block_weight_scale
+            has_tma_weight_scale = not has_stage_weight_scale or self.use_tma_bs
+            has_tma_zero_point = not self.has_zero_point or (self.is_group_weight_scale and self.use_tma_bzp)
+            assert self.use_tma_b and has_tma_weight_scale and has_tma_zero_point, (
+                "umma_split_async_loads requires TMA weight, group scale, and zero-point loads"
+            )
 
         # The scheduler maps multicast CTAs along one axis. Across M, MoE
         # clusters can cross expert boundaries and therefore cannot share B.

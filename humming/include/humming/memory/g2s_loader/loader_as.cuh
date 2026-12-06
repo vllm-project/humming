@@ -19,7 +19,7 @@ private:
   static constexpr bool kIsGroupedGemm = Ctx::kIsGroupedGemm;
 
   static constexpr bool kSplitAsyncLoads = Ctx::kUseUmmaSplitLoads && Ctx::kUseUmmaAsyncActivationLoads;
-  static constexpr uint32_t kNumLoadThreads = kSplitAsyncLoads ? 32 : Ctx::kNumLoadThreads;
+  static constexpr uint32_t kNumLoadThreads = kSplitAsyncLoads ? Ctx::kNumLoadThreads - 32 : Ctx::kNumLoadThreads;
   static constexpr uint32_t kLoadThreadOffset = Ctx::kLoadThreadOffset;
 
   static constexpr bool kConfiguredInputScale = kSecondary ? Ctx::kHasInputScale2 : Ctx::kHasInputScale;
@@ -112,6 +112,12 @@ public:
   template <bool kShouldAdvance = true>
   CUDA_INLINE void load(void *smem_ptr, void *mbar_ptr) {
     counter = kLoadsPerGroup != 1 ? (counter + 1) % kLoadsPerGroup : 0;
+    if constexpr (kSplitAsyncLoads && !kUseTma) {
+      if (ctx.load_thread_id() < 32) {
+        if constexpr (kShouldAdvance) advance();
+        return;
+      }
+    }
     if constexpr (kUseMxScale) {
       if constexpr (kUseTma) load_mx_tma(smem_ptr, mbar_ptr);
       else if constexpr (kMMajorInputScale) load_mx_legacy_m_major(smem_ptr);

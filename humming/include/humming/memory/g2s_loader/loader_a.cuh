@@ -18,7 +18,7 @@ private:
   static constexpr bool kIsIndexedGemm = Ctx::kIsIndexedGemm;
 
   static constexpr bool kSplitAsyncLoads = Ctx::kUseUmmaSplitLoads && Ctx::kUseUmmaAsyncActivationLoads;
-  static constexpr uint32_t kNumLoadThreads = kSplitAsyncLoads ? 32 : Ctx::kNumLoadThreads;
+  static constexpr uint32_t kNumLoadThreads = kSplitAsyncLoads ? Ctx::kNumLoadThreads - 32 : Ctx::kNumLoadThreads;
   static constexpr uint32_t kMultiCastSizeA = Ctx::kMultiCastSizeA;
 
   static constexpr uint32_t kSmemStride = BlockShape::K * ElementA::kBits / 32 / 4;
