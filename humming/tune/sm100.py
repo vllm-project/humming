@@ -274,11 +274,10 @@ class Sm100UmmaHeuristics(DeviceHeuristics):
         data_parallel_waves = (output_tiles - stream_tiles) // resident_ctas
         scale_group = max(layer_config.input_scale_group_size, layer_config.weight_scale_group_size, 1)
         blocks_per_group = max(scale_group // block_k, 1)
-        alignment = math.lcm(blocks_per_group, num_stages)
         max_slices = 1 << (layer_config.c_dtype.mantissa_bits // 2)
-        min_slice_iters = math.ceil((k_iters - 1) / (max_slices - 1))
+        min_slice_iters = max(min(k_iters, 2), math.ceil((k_iters - 1) / (max_slices - 1)))
         slice_iters = max(math.ceil(stream_tiles * k_iters / resident_ctas), min_slice_iters)
-        slice_iters = round_up(slice_iters, alignment) if stream_tiles else 0
+        slice_iters = round_up(slice_iters, blocks_per_group) if stream_tiles else 0
         return data_parallel_waves * k_iters + slice_iters
 
     @classmethod
