@@ -77,14 +77,14 @@ public:
     smem_offset += (col_offset / kSwizzleSizeK) * (BlockShape::M * kSwizzleBytes / 16);
     smem_offset = smem_offset * sizeof(int4);
 
-    base_desc_lo = (cast_smem_ptr_to_uint(ctx.smem.stages[0].a) + smem_offset) >> 4;
+    base_desc_lo = (ctx.smem_stage_a_addr(0) + smem_offset) >> 4;
     if constexpr (Ctx::kUseWgmmaSs) {
       static_assert(Ctx::kUseFlatWeight);
       static_assert((WarpShape::K * ElementQB::kBits) % 128 == 0);
       static_assert((kPartMmaShapeK * ElementQB::kBits) % 128 == 0);
       const uint32_t base_row = ctx.n_warp_id() / 4 * (Ctx::kUseWgmmaTmaNPermute ? MmaShape::N : (WarpShape::N * 4));
       const uint32_t base_col_bytes = ctx.k_warp_offset() * ElementQB::kBits / 128 * BlockShape::N * 16;
-      const uint32_t base_b_addr = cast_smem_ptr_to_uint(ctx.smem.stages[0].b) + base_col_bytes + base_row * 16;
+      const uint32_t base_b_addr = ctx.smem_stage_b_addr(0) + base_col_bytes + base_row * 16;
       base_b_desc_lo = base_b_addr >> 4;
     }
   }
