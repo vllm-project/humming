@@ -71,20 +71,31 @@ public:
   }
 
   template <bool kShouldAdvance = true, uint32_t kCtaGroupSize = 1>
-  CUDA_INLINE void load(int4 *smem_ptr, void *mbar_ptr) {
+  CUDA_INLINE void load_at(uint32_t smem_addr, void *mbar_ptr) {
     counter = kLoadsPerGroup != 1 ? (counter + 1) % kLoadsPerGroup : 0;
-    if constexpr (kUseTma) load_tma<kCtaGroupSize>(smem_ptr, mbar_ptr);
-    else load_legacy(smem_ptr);
+    if constexpr (kUseTma) load_tma<kCtaGroupSize>(smem_addr, mbar_ptr);
+    else load_legacy(smem_addr);
     if constexpr (kShouldAdvance) advance();
   };
 
+  template <bool kShouldAdvance = true, uint32_t kCtaGroupSize = 1>
+  CUDA_INLINE void load(uint32_t stage_id, void *mbar_ptr) {
+    load_at<kShouldAdvance, kCtaGroupSize>(ctx.smem_stage_bs_addr(stage_id), mbar_ptr);
+  };
+
+  CUDA_INLINE void load_channel(void *mbar_ptr) {
+    if constexpr (Ctx::kIsChannelWeightScale) {
+      load_at<false, 1>(ctx.smem_channel_bs_addr(), mbar_ptr);
+    }
+  };
+
   template <uint32_t kCtaGroupSize = 1>
-  CUDA_INLINE void load_tma(int4 *smem_ptr, void *mbar_ptr) {
+  CUDA_INLINE void load_tma(uint32_t smem_addr, void *mbar_ptr) {
     if (ctx.load_thread_id() == 0) {
       uint32_t row = row_offset - expert_row_start;
-      if constexpr (!kUseMxScale) tma_load_4d<1, kEvictWeightsFirst, kCtaGroupSize>(tensor_map_ptr, smem_ptr, mbar_ptr, 0, col_offset, row, expert_index);
-      else if constexpr (kMxTmaWidth > 256) tma_load_4d<1, false, kCtaGroupSize>(tensor_map_ptr, smem_ptr, mbar_ptr, 0, col_offset / 8, row, expert_index);
-      else tma_load_3d<1, false, kCtaGroupSize>(tensor_map_ptr, smem_ptr, mbar_ptr, col_offset, row, expert_index);
+      if constexpr (!kUseMxScale) tma_load_4d<1, kEvictWeightsFirst, kCtaGroupSize>(tensor_map_ptr, smem_addr, mbar_ptr, 0, col_offset, row, expert_index);
+      else if constexpr (kMxTmaWidth > 256) tma_load_4d<1, false, kCtaGroupSize>(tensor_map_ptr, smem_addr, mbar_ptr, 0, col_offset / 8, row, expert_index);
+      else tma_load_3d<1, false, kCtaGroupSize>(tensor_map_ptr, smem_addr, mbar_ptr, col_offset, row, expert_index);
     }
   }
 
@@ -101,7 +112,7 @@ public:
   }
 
   CUDA_INLINE
-  void load_legacy(int4 *smem_ptr) {
+  void load_legacy(uint32_t smem_addr) {
     if constexpr (kIsBlock) {
       constexpr uint32_t kLoadStride = ProblemShape::N / kGroupSizeN;
       constexpr uint32_t kNW = CEIL_DIV(BlockShape::N, kGroupSizeN);
@@ -110,22 +121,21 @@ public:
       const uint32_t thread_id = ctx.load_thread_id();
       if (thread_id < kNumScales) {
         const uint32_t *gmem_ptr_load = reinterpret_cast<const uint32_t *>(gmem_ptr_raw);
-        uint32_t *smem_ptr_load = reinterpret_cast<uint32_t *>(smem_ptr);
         uint32_t gmem_row = row_offset + thread_id / kNW;
         uint32_t gmem_col = col_offset + thread_id % kNW;
         bool valid = gmem_row - expert_row_start < kProblemNumGroups && gmem_col < kLoadStride;
-        legacy_load_zfill<kUseCpAsync>(&gmem_ptr_load[gmem_row * kLoadStride + gmem_col], &smem_ptr_load[thread_id], valid);
+        legacy_load_zfill<kUseCpAsync>(&gmem_ptr_load[gmem_row * kLoadStride + gmem_col], smem_addr + thread_id * sizeof(uint32_t), valid);
       }
     } else if constexpr (kUseMxScale && ProblemShape::N % BlockShape::N == 0 && ProblemShape::K % BlockShape::K == 0) {
-      legacy_load_2d<kUseCpAsync, kMxNumInt4s, kNumLoadThreads, kMxGmemStride, kMxSmemStride, kLoadThreadOffset>(gmem_ptr, smem_ptr);
+      legacy_load_2d<kUseCpAsync, kMxNumInt4s, kNumLoadThreads, kMxGmemStride, kMxSmemStride, kLoadThreadOffset>(gmem_ptr, smem_addr);
     } else if constexpr (kUseMxScale) {
       legacy_load_2d_zfill<kUseCpAsync, kMxNumInt4s, kNumLoadThreads, kMxGmemStride, kMxSmemStride, kLoadThreadOffset>(
-          gmem_ptr, smem_ptr, row_offset - expert_row_start, col_offset / 4, kRowsPerExpert, kMxGmemStride);
+          gmem_ptr, smem_addr, row_offset - expert_row_start, col_offset / 4, kRowsPerExpert, kMxGmemStride);
     } else if constexpr (ProblemShape::N % BlockShape::N == 0 && ProblemShape::K % BlockShape::K == 0) {
-      legacy_load_2d<kUseCpAsync, kNumInt4s, kNumLoadThreads, kGmemStride, kSmemStride, kLoadThreadOffset>(gmem_ptr, smem_ptr);
+      legacy_load_2d<kUseCpAsync, kNumInt4s, kNumLoadThreads, kGmemStride, kSmemStride, kLoadThreadOffset>(gmem_ptr, smem_addr);
     } else {
       legacy_load_2d_zfill<kUseCpAsync, kNumInt4s, kNumLoadThreads, kGmemStride, kSmemStride, kLoadThreadOffset>(
-          gmem_ptr, smem_ptr, row_offset - expert_row_start, col_offset * ElementBS::kBits / 8, kProblemNumGroups, kGmemStride);
+          gmem_ptr, smem_addr, row_offset - expert_row_start, col_offset * ElementBS::kBits / 8, kProblemNumGroups, kGmemStride);
     }
   }
 
