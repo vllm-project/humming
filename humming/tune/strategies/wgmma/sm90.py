@@ -120,7 +120,7 @@ class Sm90WgmmaStrategy(BaseMmaStrategy):
 
     def is_applicable(self, problem: TuningProblem) -> bool:
         return (
-            self._is_supported_device_match(problem, batch_invariant=False)
+            self._is_supported_device_match(problem)
             and self._has_supported_dtypes_and_scales(problem)
             and self._has_supported_f16_accum(problem)
         )
@@ -909,34 +909,6 @@ class Sm90H20WgmmaStrategy(Sm90WgmmaStrategy):
     """Dense WGMMA (mma_type='wgmma') strategy for Hopper H20 (low-TFLOPS SM90)."""
 
     name: ClassVar[str] = "sm90_h20_wgmma"
-    use_multicast: ClassVar[bool] = False
-    compute_to_bw_scale: ClassVar[float] = 3.2
-
-    @classmethod
-    def _matches_device(cls, device: DeviceProfile) -> bool:
-        return device.sm_version == 90 and cls._is_h20_device(device)
-
-
-class BatchInvariantSm90WgmmaStrategy(Sm90WgmmaStrategy):
-    """Batch-invariant WGMMA strategy for Hopper SM90 (H100/H200/H800)."""
-
-    name: ClassVar[str] = "sm90_batch_invariant_wgmma"
-
-    def is_applicable(self, problem: TuningProblem) -> bool:
-        return (
-            self._is_supported_device_match(problem, batch_invariant=True)
-            and self._has_supported_dtypes_and_scales(problem)
-            and self._has_supported_f16_accum(problem)
-        )
-
-    def _disallows_stream_k(self, problem: TuningProblem, config: dict[str, Any]) -> bool:
-        return True
-
-
-class BatchInvariantSm90H20WgmmaStrategy(BatchInvariantSm90WgmmaStrategy):
-    """Batch-invariant Dense WGMMA strategy for Hopper H20 (low-TFLOPS SM90)."""
-
-    name: ClassVar[str] = "sm90_h20_batch_invariant_wgmma"
     use_multicast: ClassVar[bool] = False
     compute_to_bw_scale: ClassVar[float] = 3.2
 

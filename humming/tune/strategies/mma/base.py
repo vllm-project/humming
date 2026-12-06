@@ -258,7 +258,7 @@ class BaseMmaStrategy(Strategy):
         distributions = get_moe_distributions(problem.expert_probability_cv)
         return analyze_moe_rows(problem.shape_m, problem.layer_config.num_experts, block_m, distributions)
 
-    def _is_supported_device_match(self, problem: TuningProblem, *, batch_invariant: bool = False) -> bool:
+    def _is_supported_device_match(self, problem: TuningProblem) -> bool:
         layer, device = problem.layer_config, problem.device
         has_device = (
             device.sm_version == layer.sm_version
@@ -268,7 +268,7 @@ class BaseMmaStrategy(Strategy):
         )
         has_dense = problem.gemm_type == GemmType.DENSE and not layer.num_experts
         has_moe = self._is_moe(problem)
-        return has_device and (has_dense or has_moe) and problem.use_batch_invariant == batch_invariant
+        return has_device and (has_dense or has_moe)
 
     @staticmethod
     def _can_use_tma_as(problem: TuningProblem, block_m: int) -> bool:
@@ -995,7 +995,7 @@ class BaseMmaStrategy(Strategy):
         return result
 
     def _disallows_stream_k(self, problem: TuningProblem, config: dict[str, Any]) -> bool:
-        return False
+        return problem.use_batch_invariant
 
     @staticmethod
     def _is_bi_partial_accum_depth_valid(problem: TuningProblem, block_k: int) -> bool:

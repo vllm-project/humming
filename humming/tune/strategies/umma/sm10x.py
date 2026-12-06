@@ -39,9 +39,7 @@ class Sm10xUmmaStrategy(BaseMmaStrategy):
         return True
 
     def is_applicable(self, problem: TuningProblem) -> bool:
-        return self._is_supported_device_match(
-            problem, batch_invariant=False
-        ) and self._has_supported_dtypes_and_scales(problem)
+        return self._is_supported_device_match(problem) and self._has_supported_dtypes_and_scales(problem)
 
     @staticmethod
     def _align_m(problem: TuningProblem, rows: int, cta_group: int = 1) -> int:
@@ -78,6 +76,12 @@ class Sm10xUmmaStrategy(BaseMmaStrategy):
         block, warp = config["block_shape"], config["warp_shape"]
         bm, bn, bk = block
         a_bits = layer.a_dtype.num_bits
+
+        if problem.use_batch_invariant:
+            if config.get("use_stream_k", False):
+                return False
+            if not self._is_bi_partial_accum_depth_valid(problem, bk):
+                return False
 
         if warp != (bm, 32, bk):
             return False
@@ -760,24 +764,3 @@ class Sm10xUmmaStrategy(BaseMmaStrategy):
             raster_cfg = validate(config | {"raster_group_m": raster})
             if raster_cfg is not None:
                 yield raster_cfg
-
-
-class BatchInvariantSm10xUmmaStrategy(Sm10xUmmaStrategy):
-    """Batch-invariant UMMA strategy for Blackwell SM100/103/107/110."""
-
-    name: ClassVar[str] = "sm10x_batch_invariant_umma"
-
-    def is_applicable(self, problem: TuningProblem) -> bool:
-        return self._is_supported_device_match(
-            problem, batch_invariant=True
-        ) and self._has_supported_dtypes_and_scales(problem)
-
-    def _disallows_stream_k(self, problem: TuningProblem, config: dict[str, Any]) -> bool:
-        return True
-
-    def _fits_config(self, problem: TuningProblem, config: dict[str, Any]) -> bool:
-        if config.get("use_stream_k", False):
-            return False
-        if not self._is_bi_partial_accum_depth_valid(problem, config["block_shape"][2]):
-            return False
-        return super()._fits_config(problem, config)

@@ -16,10 +16,32 @@ class Sm75Sm8xMmaStrategy(BaseMmaStrategy):
 
     def is_applicable(self, problem: TuningProblem) -> bool:
         return (
-            self._is_supported_device_match(problem, batch_invariant=False)
+            self._is_supported_device_match(problem)
             and self._has_supported_dtypes_and_scales(problem)
             and self._has_supported_f16_accum(problem)
         )
+
+    @classmethod
+    def _is_bi_partial_accum_depth_valid(cls, problem: TuningProblem, block_k: int) -> bool:
+        """Keep partial-accum flush cadence identical across M for batch invariance."""
+        layer = problem.layer_config
+        groups = []
+        if layer.is_group_input_scale and layer.input_scale_group_size:
+            groups.append(layer.input_scale_group_size)
+        has_group_weight = (
+            layer.is_group_weight_scale or layer.is_block_weight_scale
+        ) and not layer.use_fused_e8m0_scale
+        if has_group_weight and layer.weight_scale_group_size:
+            groups.append(layer.weight_scale_group_size)
+        if not groups:
+            return True
+        max_group = max(groups)
+        k_scale = cls._k_scale(problem)
+        if problem.device.sm_version in (80, 87) and max_group > 32 * k_scale:
+            return block_k == 32 * k_scale
+        if max_group <= 128 * k_scale:
+            return block_k >= max_group and block_k % max_group == 0
+        return block_k == 64 * k_scale
 
     def _has_supported_dtypes_and_scales(self, problem: TuningProblem) -> bool:
         layer, sm = problem.layer_config, problem.device.sm_version
@@ -465,7 +487,7 @@ class Sm75Sm8xMmaStrategy(BaseMmaStrategy):
     def propose(self, problem: TuningProblem) -> Iterator[dict[str, Any]]:
         if not self.is_applicable(problem):
             return
-        yield from self._propose_candidates(problem, batch_invariant=False)
+        yield from self._propose_candidates(problem, batch_invariant=problem.use_batch_invariant)
 
     def refine(self, problem: TuningProblem, config: dict[str, Any]) -> Iterator[dict[str, Any]]:
         if not self.is_applicable(problem):
@@ -540,45 +562,6 @@ class Sm75Sm8xMmaStrategy(BaseMmaStrategy):
             raster_cfg = validate(config | {"raster_group_m": raster})
             if raster_cfg is not None:
                 yield raster_cfg
-
-
-class BatchInvariantSm75Sm8xMmaStrategy(Sm75Sm8xMmaStrategy):
-    name: ClassVar[str] = "sm75_sm8x_batch_invariant_mma"
-    architectures: ClassVar[tuple[int, ...]] = (75, 80, 86, 87, 89)
-
-    def is_applicable(self, problem: TuningProblem) -> bool:
-        return (
-            self._is_supported_device_match(problem, batch_invariant=True)
-            and self._has_supported_dtypes_and_scales(problem)
-            and self._has_supported_f16_accum(problem)
-        )
-
-    @classmethod
-    def _is_bi_partial_accum_depth_valid(cls, problem: TuningProblem, block_k: int) -> bool:
-        """Keep partial-accum flush cadence identical across M for batch invariance."""
-        layer = problem.layer_config
-        groups = []
-        if layer.is_group_input_scale and layer.input_scale_group_size:
-            groups.append(layer.input_scale_group_size)
-        has_group_weight = (
-            layer.is_group_weight_scale or layer.is_block_weight_scale
-        ) and not layer.use_fused_e8m0_scale
-        if has_group_weight and layer.weight_scale_group_size:
-            groups.append(layer.weight_scale_group_size)
-        if not groups:
-            return True
-        max_group = max(groups)
-        k_scale = cls._k_scale(problem)
-        if problem.device.sm_version in (80, 87) and max_group > 32 * k_scale:
-            return block_k == 32 * k_scale
-        if max_group <= 128 * k_scale:
-            return block_k >= max_group and block_k % max_group == 0
-        return block_k == 64 * k_scale
-
-    def propose(self, problem: TuningProblem) -> Iterator[dict[str, Any]]:
-        if not self.is_applicable(problem):
-            return
-        yield from self._propose_candidates(problem, batch_invariant=True)
 
 
 class Sm75MmaStrategy(Sm75Sm8xMmaStrategy):

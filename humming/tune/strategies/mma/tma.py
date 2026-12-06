@@ -103,7 +103,7 @@ class TmaMmaStrategy(BaseMmaStrategy):
 
     def is_applicable(self, problem: TuningProblem) -> bool:
         return (
-            self._is_supported_device_match(problem, batch_invariant=False)
+            self._is_supported_device_match(problem)
             and self._has_supported_dtypes_and_scales(problem)
             and self._has_supported_accum(problem)
         )
@@ -111,12 +111,17 @@ class TmaMmaStrategy(BaseMmaStrategy):
     def propose(self, problem: TuningProblem) -> Iterator[dict[str, Any]]:
         if not self.is_applicable(problem):
             return
-        yield from self._propose_candidates(problem, batch_invariant=False)
+        yield from self._propose_candidates(problem, batch_invariant=problem.use_batch_invariant)
 
     def _fits_config(self, problem: TuningProblem, config: dict[str, Any]) -> bool:
         layer, device = problem.layer_config, problem.device
         assert device.num_sms is not None
         block, warp = config["block_shape"], config["warp_shape"]
+        if problem.use_batch_invariant:
+            if config.get("use_stream_k", False) or warp[2] != block[2]:
+                return False
+            if not self._is_bi_partial_accum_depth_valid(problem, block[2]):
+                return False
         if any(b % w != 0 for b, w in zip(block, warp, strict=True)):
             return False
         if layer.shape_k % block[2] != 0 or layer.shape_n % block[1] != 0:
@@ -938,30 +943,3 @@ class TmaMmaStrategy(BaseMmaStrategy):
             raster_cfg = validate(config | {"raster_group_m": raster})
             if raster_cfg is not None:
                 yield raster_cfg
-
-
-class BatchInvariantTmaMmaStrategy(TmaMmaStrategy):
-    """Shared batch-invariant MMA strategy base for Hopper (SM90) and Blackwell (SM10x)."""
-
-    def is_applicable(self, problem: TuningProblem) -> bool:
-        return (
-            self._is_supported_device_match(problem, batch_invariant=True)
-            and self._has_supported_dtypes_and_scales(problem)
-            and self._has_supported_accum(problem)
-        )
-
-    def _disallows_stream_k(self, problem: TuningProblem, config: dict[str, Any]) -> bool:
-        return True
-
-    def _fits_config(self, problem: TuningProblem, config: dict[str, Any]) -> bool:
-        block, warp = config["block_shape"], config["warp_shape"]
-        if config.get("use_stream_k", False) or warp[2] != block[2]:
-            return False
-        if not self._is_bi_partial_accum_depth_valid(problem, block[2]):
-            return False
-        return super()._fits_config(problem, config)
-
-    def propose(self, problem: TuningProblem) -> Iterator[dict[str, Any]]:
-        if not self.is_applicable(problem):
-            return
-        yield from self._propose_candidates(problem, batch_invariant=True)
