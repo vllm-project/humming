@@ -942,10 +942,19 @@ class Sm100UmmaHeuristics(DeviceHeuristics):
         minimum_m_tiles = ((counts + 255) // 256).sum(axis=1).mean()
         minimum_output_tiles = minimum_m_tiles * math.ceil(layer_config.shape_n / 256)
         use_output_chunks = gemm_type == GemmType.INDEXED or minimum_output_tiles >= 4 * num_sms
+        has_mxfp8_mxfp4_scales = (
+            layer_config.a_dtype == dtypes.float8e4m3
+            and layer_config.b_dtype == dtypes.float4e2m1
+            and layer_config.as_dtype == layer_config.bs_dtype == dtypes.float8e8m0
+            and layer_config.input_scale_group_size == layer_config.weight_scale_group_size == 32
+            and not layer_config.has_input_scale_2
+            and not layer_config.has_zero_point
+        )
         is_sm103_indexed_mx = (
             layer_config.sm_version == 103
             and gemm_type == GemmType.INDEXED
-            and layer_config.supports_umma_split_async_loads
+            and layer_config.use_raw_weight
+            and has_mxfp8_mxfp4_scales
         )
         has_narrow_cooperative_tiles = layer_config.shape_n % 256 == 0 and layer_config.shape_n % 512 != 0
         scale_group_size = layer_config.input_scale_group_size

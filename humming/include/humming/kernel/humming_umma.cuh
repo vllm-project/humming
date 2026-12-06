@@ -69,7 +69,8 @@ __global__ __launch_bounds__(TuningConfig::kNumThreads, TuningConfig::kNumCtasPe
   static_assert(TuningConfig::kNumThreads == 256 + kNumDequantThreads);
   constexpr bool kCooperative = Ctx::kUmmaCtaGroupSize == 2;
   constexpr bool kHasChannelZeroPoint = Ctx::kHasZeroPoint && Ctx::kIsChannelWeightScale;
-  constexpr bool kEarlyAsyncScales = Ctx::kUseUmmaAsyncActivationLoads && Ctx::kCanPrepareScalesBeforeWeights &&
+  constexpr bool kEarlyAsyncScales = Ctx::kUseUmmaSs && Ctx::kUseUmmaAsyncActivationLoads &&
+                                     Ctx::kCanPrepareScalesBeforeWeights &&
                                      (Ctx::kUmmaCtaGroupSize == 1 || Ctx::kUseUmmaCooperativeTma);
   constexpr bool kSeparateOutputStorage = Ctx::kSmemReuseMode == SmemReuseMode::NONE;
   // Short reductions need the next tile in flight even with eight output rows.
@@ -355,21 +356,29 @@ __global__ __launch_bounds__(TuningConfig::kNumThreads, TuningConfig::kNumCtasPe
             mbarrier_wait(&smem.umma_operand_free[buffer], free_phase);
             tcgen05_fence_after_thread_sync();
           };
+          constexpr bool kWaitActivationBeforeDequant =
+              Ctx::kUseUmmaSplitLoads && Ctx::kIsGroupInputScale && !Ctx::kUseBlockScaledMma;
+          constexpr bool kWaitActivationAfterDequant =
+              Ctx::kUseUmmaSplitLoads && !kWaitActivationBeforeDequant &&
+              (Ctx::kUseBlockScaledMma || kNumReadinessThreads == 0);
           if constexpr (Ctx::kUseUmmaSplitLoads) {
             mbarrier_wait(&smem.umma_weight_ready[pipeline_stage], pipeline_phase);
           } else if constexpr (kHasChannelZeroPoint) {
             if (iter == 0) consumer.template wait_stage<true>(pipeline_stage);
             else consumer.wait_stage(pipeline_stage);
           } else mbarrier_wait(&smem.load_mbar[pipeline_stage], pipeline_phase);
-          if constexpr (Ctx::kUseUmmaSplitLoads && Ctx::kIsGroupInputScale && !Ctx::kUseBlockScaledMma)
+          if constexpr (kWaitActivationBeforeDequant)
             mbarrier_wait(&smem.load_mbar[pipeline_stage], pipeline_phase);
 
-          // With three loading warps, the combined load barrier already covers A.
-          if constexpr (kNumReadinessThreads == 0 && !Ctx::kUseTmaA) tma_fence_async_shared();
+          // With three loading warps, fence A once its load barrier has completed.
+          if constexpr (kNumReadinessThreads == 0 && !Ctx::kUseTmaA && !kWaitActivationAfterDequant)
+            tma_fence_async_shared();
           convert_weight_stage(pipeline_stage, buffer, iter, wait_for_operand);
+          if constexpr (kWaitActivationAfterDequant) {
+            mbarrier_wait(&smem.load_mbar[pipeline_stage], pipeline_phase);
+            if constexpr (kNumReadinessThreads == 0 && !Ctx::kUseTmaA) tma_fence_async_shared();
+          }
           if constexpr (Ctx::kUseBlockScaledMma) {
-            if constexpr (Ctx::kUseUmmaSplitLoads)
-              mbarrier_wait(&smem.load_mbar[pipeline_stage], pipeline_phase);
             PRAGMA_UNROLL
             for (uint32_t group_index = 0; group_index < kGroupsPerWarpgroup; group_index++) {
               ctx.math_group = first_group + group_index * kGroupStride;
