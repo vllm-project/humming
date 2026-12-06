@@ -7,7 +7,7 @@ from humming.config import GemmType, MmaType
 from humming.tune import can_load_row_major_input_scale_with_tma
 from humming.tune.candidate import TuningProblem
 from humming.tune.sm100 import Sm100UmmaHeuristics
-from humming.tune.strategies.mma.base import BaseMmaStrategy, _ProblemEvalContext, _TileStatic
+from humming.tune.strategies.base import BaseMmaStrategy, _ProblemEvalContext, _TileStatic
 from humming.utils.math import round_up
 
 _UMMA_MOE_CLEAN_M_STEPS = tuple(m for m in range(8, 168, 8) if m != 88) + (192, 224, 256)

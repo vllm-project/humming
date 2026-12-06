@@ -1,7 +1,7 @@
 from typing import ClassVar
 
 from humming.tune.candidate import TuningProblem
-from humming.tune.strategies.mma.tma import TmaMmaStrategy
+from humming.tune.strategies.tma import TmaMmaStrategy
 
 
 class Sm10xMmaStrategy(TmaMmaStrategy):
@@ -14,7 +14,7 @@ class Sm10xMmaStrategy(TmaMmaStrategy):
         if not super().is_applicable(problem):
             return False
         if problem.use_batch_invariant:
-            from humming.tune.strategies.umma.sm10x import Sm10xUmmaStrategy
+            from humming.tune.strategies.sm10x_umma import Sm10xUmmaStrategy
 
             if Sm10xUmmaStrategy._has_supported_dtypes_and_scales(problem):
                 return False
