@@ -57,16 +57,22 @@ public:
   }
 
   template <bool kShouldAdvance = true>
-  CUDA_INLINE void load(int4 *smem_ptr, void *mbar_ptr) {
+  CUDA_INLINE void load(uint32_t stage_id, void *mbar_ptr) {
+    uint32_t smem_addr;
+    if constexpr (Ctx::kIsChannelWeightScale) {
+      smem_addr = ctx.smem_channel_bzp_addr();
+    } else {
+      smem_addr = ctx.smem_stage_bzp_addr(stage_id);
+    }
     counter = kLoadsPerGroup != 1 ? (counter + 1) % kLoadsPerGroup : 0;
-    if constexpr (kUseTma) load_tma(smem_ptr, mbar_ptr);
-    else load_legacy(smem_ptr);
+    if constexpr (kUseTma) load_tma(smem_addr, mbar_ptr);
+    else load_legacy(smem_addr);
     if constexpr (kShouldAdvance) advance();
   }
 
   CUDA_INLINE
-  void load_tma(int4 *smem_ptr, void *mbar_ptr) {
-    if (ctx.load_thread_id() == 0) tma_load_3d<1, kEvictWeightsFirst>(tensor_map_ptr, smem_ptr, mbar_ptr, col_offset, row_offset - expert_index * kProblemNumRows, expert_index);
+  void load_tma(uint32_t smem_addr, void *mbar_ptr) {
+    if (ctx.load_thread_id() == 0) tma_load_3d<1, kEvictWeightsFirst>(tensor_map_ptr, smem_addr, mbar_ptr, col_offset, row_offset - expert_index * kProblemNumRows, expert_index);
   }
 
   CUDA_INLINE
@@ -76,12 +82,12 @@ public:
     }
   }
 
-  CUDA_INLINE void load_legacy(int4 *smem_ptr) {
+  CUDA_INLINE void load_legacy(uint32_t smem_addr) {
     if constexpr (ProblemShape::N % BlockShape::N == 0 && ProblemShape::K % BlockShape::K == 0) {
-      legacy_load_2d<kUseCpAsync, kNumInt4s, kNumLoadThreads, kGmemStride, kSmemStride, kLoadThreadOffset>(gmem_ptr, smem_ptr);
+      legacy_load_2d<kUseCpAsync, kNumInt4s, kNumLoadThreads, kGmemStride, kSmemStride, kLoadThreadOffset>(gmem_ptr, smem_addr);
     } else {
       legacy_load_2d_zfill<kUseCpAsync, kNumInt4s, kNumLoadThreads, kGmemStride, kSmemStride, kLoadThreadOffset>(
-          gmem_ptr, smem_ptr, row_offset - expert_index * kProblemNumRows, column_offset, kProblemNumRows, kGmemStride);
+          gmem_ptr, smem_addr, row_offset - expert_index * kProblemNumRows, column_offset, kProblemNumRows, kGmemStride);
     }
   }
 

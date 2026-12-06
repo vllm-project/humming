@@ -19,13 +19,13 @@ public:
   CUDA_INLINE S2RMemoryLoaderA(Ctx &ctx) : ctx(ctx) {}
 
   CUDA_INLINE
-  void load(const int4 *smem_ptr, uint32_t *regs_ptr, uint32_t iter_id, uint32_t stage_id = 0) {
+  void load(uint32_t stage_id, uint32_t *regs_ptr, uint32_t iter_id) {
     if constexpr (USE_PPU && !Ctx::kIsIndexedGemm && Ctx::kUseCpAsync && !Ctx::kUseTmaA)
-      return load_aiu(smem_ptr, regs_ptr, iter_id);
+      return load_aiu(stage_id, regs_ptr, iter_id);
     const uint32_t lane_id = ctx.lane_id();
-    const uint32_t m_iter_id = ctx.m_warp_id();
     const uint32_t k_warp_id = ctx.k_warp_id();
-    uint32_t smem_uint = offsetof(SharedStorage, stages) + stage_id * sizeof(typename SharedStorage::StageStorage);
+    const uint32_t stage_addr = ctx.smem_stage_a_addr(stage_id);
+    uint32_t smem_uint = offsetof(SharedStorage, stages) + stage_id * Ctx::kStageStride;
     uint32_t smem_base = smem_uint / 128 % (BlockShape::K * ElementA::kBits == 512 ? 4 : 8);
 
     PRAGMA_UNROLL
@@ -56,27 +56,28 @@ public:
       uint32_t a_sh_rd = row * 8 + col;
 
       if ((load_iter_id == CEIL_DIV(WarpShape::M, 16) - 1) && WarpShape::M % 16 == 8) {
-        ld_shared<2>(smem_ptr + a_sh_rd, reinterpret_cast<int4 *>(regs_ptr) + load_iter_id);
+        ld_shared<2>(stage_addr + a_sh_rd * sizeof(int4), reinterpret_cast<int4 *>(regs_ptr) + load_iter_id);
       } else {
-        ld_shared<4>(smem_ptr + a_sh_rd, reinterpret_cast<int4 *>(regs_ptr) + load_iter_id);
+        ld_shared<4>(stage_addr + a_sh_rd * sizeof(int4), reinterpret_cast<int4 *>(regs_ptr) + load_iter_id);
       }
     };
   };
 
   CUDA_INLINE
-  void load_aiu(const int4 *smem_ptr, uint32_t *regs_ptr, uint32_t iter_id) {
+  void load_aiu(uint32_t stage_id, uint32_t *regs_ptr, uint32_t iter_id) {
     const uint32_t k_warp_id = ctx.k_warp_id();
     uint32_t col = iter_id * 2 + k_warp_id * (Ctx::kWarpIters * 2);
     uint32_t subblock_id = col / 8;
     col = col % 8;
 
     uint32_t row = ctx.m_warp_offset();
-    const int4 *smem_ptr_new = smem_ptr + subblock_id * (BlockShape::M * 1024 / 128);
+    const uint32_t smem_addr_new =
+        ctx.smem_stage_a_addr(stage_id) + subblock_id * (BlockShape::M * 1024 / 128) * sizeof(int4);
 
     PRAGMA_UNROLL
     for (uint32_t load_iter_id = 0; load_iter_id < CEIL_DIV(WarpShape::M, 16); load_iter_id++) {
       aiu_ld_shared<4>(
-          smem_ptr_new, regs_ptr + load_iter_id * 4,
+          smem_addr_new, regs_ptr + load_iter_id * 4,
           BlockShape::M,
           row, col * 16);
       row += 16;

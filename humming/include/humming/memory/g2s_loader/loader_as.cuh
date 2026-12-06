@@ -66,15 +66,15 @@ private:
   using LoadType = typename LoadTypeChooser<kLoadBytes>::Type;
 
   template <typename T>
-  CUDA_INLINE void load_scale(const T *source, T *destination, bool is_valid_column, bool is_valid_row) {
+  CUDA_INLINE void load_scale(const T *source, uint32_t destination_addr, bool is_valid_column, bool is_valid_row) {
     // The final CTA can extend beyond the input even without explicit padding.
     if constexpr ((ProblemShape::K - PadShape::K) % BlockShape::K != 0 && kIsGroupScale) {
       if constexpr (kUseCpAsync)
-        legacy_load_zfill_pred<true>(source, destination, is_valid_column, is_valid_row);
+        legacy_load_zfill_pred<true>(source, destination_addr, is_valid_column, is_valid_row);
       else if (is_valid_row)
-        legacy_load_zfill<false>(source, destination, is_valid_column);
+        legacy_load_zfill<false>(source, destination_addr, is_valid_column);
     } else {
-      legacy_load_pred<kUseCpAsync>(source, destination, is_valid_row);
+      legacy_load_pred<kUseCpAsync>(source, destination_addr, is_valid_row);
     }
   }
 
@@ -110,7 +110,7 @@ public:
   }
 
   template <bool kShouldAdvance = true>
-  CUDA_INLINE void load(void *smem_ptr, void *mbar_ptr) {
+  CUDA_INLINE void load_at(uint32_t smem_addr, void *mbar_ptr) {
     counter = kLoadsPerGroup != 1 ? (counter + 1) % kLoadsPerGroup : 0;
     if constexpr (kSplitAsyncLoads && !kUseTma) {
       if (ctx.load_thread_id() < 32) {
@@ -119,17 +119,28 @@ public:
       }
     }
     if constexpr (kUseMxScale) {
-      if constexpr (kUseTma) load_mx_tma(smem_ptr, mbar_ptr);
-      else if constexpr (kMMajorInputScale) load_mx_legacy_m_major(smem_ptr);
-      else if constexpr (SharedStorage::kUseUmmaRowMajorSmemInputScale) load_mx_legacy_row_major(smem_ptr);
-      else load_mx_legacy(smem_ptr);
-    } else if constexpr (kUseTma) load_tma(smem_ptr, mbar_ptr);
-    else if constexpr (kUseIndexedScaleCache) load_legacy_indexed_cached(smem_ptr);
-    else load_legacy(smem_ptr);
+      if constexpr (kUseTma) load_mx_tma(smem_addr, mbar_ptr);
+      else if constexpr (kMMajorInputScale) load_mx_legacy_m_major(smem_addr);
+      else if constexpr (SharedStorage::kUseUmmaRowMajorSmemInputScale) load_mx_legacy_row_major(smem_addr);
+      else load_mx_legacy(smem_addr);
+    } else if constexpr (kUseTma) load_tma(smem_addr, mbar_ptr);
+    else if constexpr (kUseIndexedScaleCache) load_legacy_indexed_cached(smem_addr);
+    else load_legacy(smem_addr);
     if constexpr (kShouldAdvance) advance();
   }
 
-  CUDA_INLINE void load_mx_legacy_row_major(void *smem_ptr) {
+  template <bool kShouldAdvance = true>
+  CUDA_INLINE void load(uint32_t stage_id, void *mbar_ptr) {
+    load_at<kShouldAdvance>(ctx.smem_stage_as_addr(stage_id), mbar_ptr);
+  }
+
+  CUDA_INLINE void load_channel(void *mbar_ptr) {
+    if constexpr (kIsChannelScale) {
+      load_at<false>(ctx.smem_channel_as_addr(), mbar_ptr);
+    }
+  }
+
+  CUDA_INLINE void load_mx_legacy_row_major(uint32_t smem_addr) {
     constexpr uint32_t kRowWords = BlockShape::K / (sizeof(uint32_t) * kGroupSize);
     constexpr uint32_t kGmemStrideWords = CEIL_DIV(kProblemNumGroups, 4);
     constexpr bool kHasAlignedRows = kGmemStrideWords % 4 == 0;
@@ -148,20 +159,18 @@ public:
       uint32_t source_row = kIsIndexedGemm ? load_row_index[i] : row;
       bool is_valid_row = kIsIndexedGemm ? (row < BlockShape::M && source_row < shape_m) : (row < block_shape_m);
       const uint32_t *source_words = gmem_ptr + source_row * kGmemStrideWords - source_shift;
-      uint32_t *slot_words = reinterpret_cast<uint32_t *>(smem_ptr) + row * kSlotWords + slot_shift;
+      const uint32_t slot_addr = smem_addr + (row * kSlotWords + slot_shift) * sizeof(uint32_t);
       const auto *source = reinterpret_cast<const RowLoadType *>(source_words);
-      auto *destination = reinterpret_cast<RowLoadType *>(slot_words);
       PRAGMA_UNROLL
       for (uint32_t part = 0; part < kRowLoads; part++) {
         uint32_t word = col_offset / 4 - source_shift + part * kLoadWords;
-        load_scale(source + part, destination + part, word * 4 < kProblemNumGroups, is_valid_row);
+        load_scale(source + part, slot_addr + part * sizeof(RowLoadType), word * 4 < kProblemNumGroups, is_valid_row);
       }
     }
   }
 
-  CUDA_INLINE void load_mx_legacy(void *smem_ptr) {
+  CUDA_INLINE void load_mx_legacy(uint32_t smem_addr) {
     uint32_t thread_id = get_async_load_thread_id();
-    uint32_t *smem_ptr_load = reinterpret_cast<uint32_t *>(smem_ptr);
     const uint32_t *gmem_ptr_load = reinterpret_cast<const uint32_t *>(gmem_ptr);
 
     constexpr uint32_t kNumRows = CEIL_DIV(BlockShape::K / kPartMmaShapeK * kMxScaleVec, 4);
@@ -182,7 +191,7 @@ public:
       uint32_t pred = logical_offset < kNumInts && gmem_row < row_bound;
 
       bool is_valid_column = (col_offset / 4 + gmem_col) * 4 < kProblemNumGroups;
-      load_scale(gmem_ptr_load + gmem_offset, smem_ptr_load + smem_offset, is_valid_column, pred);
+      load_scale(gmem_ptr_load + gmem_offset, smem_addr + smem_offset * sizeof(uint32_t), is_valid_column, pred);
     } else {
       PRAGMA_UNROLL
       for (uint32_t i = 0; i < kNumRows; i++) {
@@ -196,16 +205,15 @@ public:
           uint32_t pred = gmem_row < row_bound;
 
           bool is_valid_column = (col_offset / 4 + i) * 4 < kProblemNumGroups;
-          load_scale(gmem_ptr_load + gmem_offset, smem_ptr_load + smem_offset, is_valid_column, pred);
+          load_scale(gmem_ptr_load + gmem_offset, smem_addr + smem_offset * sizeof(uint32_t), is_valid_column, pred);
         }
       }
     }
   }
 
-  CUDA_INLINE void load_mx_legacy_m_major(void *smem_ptr) {
+  CUDA_INLINE void load_mx_legacy_m_major(uint32_t smem_addr) {
     uint32_t thread_id = get_async_load_thread_id();
     const int4 *gmem_ptr_load = reinterpret_cast<const int4 *>(gmem_ptr);
-    int4 *smem_ptr_load = reinterpret_cast<int4 *>(smem_ptr);
     constexpr uint32_t kNumRows = CEIL_DIV(BlockShape::K / kPartMmaShapeK * kMxScaleVec, 4);
     uint32_t total_shape_m_vecs = total_shape_m / kScaleMAlignment;
     uint32_t load_shape_m = load_row_offset < total_shape_m ? MIN(total_shape_m - load_row_offset, kScaleBlockM) : 0;
@@ -218,19 +226,19 @@ public:
         uint32_t smem_offset = r * kScaleBlockMVecs + m_vec;
         load_scale(
             gmem_ptr_load + gmem_offset,
-            smem_ptr_load + smem_offset,
+            smem_addr + smem_offset * sizeof(int4),
             (col_offset / 4 + r) * 4 < kProblemNumGroups,
             m_vec < kScaleBlockMVecs && m_vec * kScaleMAlignment < load_shape_m);
       }
     }
   }
 
-  CUDA_INLINE void load_tma(void *smem_ptr, void *mbar_ptr) {
+  CUDA_INLINE void load_tma(uint32_t smem_addr, void *mbar_ptr) {
     static_assert(!kIsIndexedGemm && (kMMajorInputScale || kIsChannelScale));
     constexpr uint32_t kLoadThread = Ctx::kUseUmmaSplitLoads && !kIsChannelScale ? 32 : 0;
     if (ctx.load_thread_id() == kLoadThread) {
-      if constexpr (kIsChannelScale) tma_load_1d(tensor_map_ptr, smem_ptr, mbar_ptr, load_row_offset);
-      else tma_load_2d<>(tensor_map_ptr, smem_ptr, mbar_ptr, load_row_offset, col_offset);
+      if constexpr (kIsChannelScale) tma_load_1d(tensor_map_ptr, smem_addr, mbar_ptr, load_row_offset);
+      else tma_load_2d<>(tensor_map_ptr, smem_addr, mbar_ptr, load_row_offset, col_offset);
     }
   }
 
@@ -240,12 +248,12 @@ public:
     return SharedStorage::kUseUmmaWideRowInputScale ? col_offset / 16 * 4 : col_offset / 4;
   }
 
-  CUDA_INLINE void load_mx_tma(void *smem_ptr, void *mbar_ptr) {
+  CUDA_INLINE void load_mx_tma(uint32_t smem_addr, void *mbar_ptr) {
     static_assert(!kIsIndexedGemm);
     constexpr uint32_t kLoadThread = Ctx::kUseUmmaSplitLoads ? 32 : 0;
     if (ctx.load_thread_id() != kLoadThread) return;
-    if constexpr (kMMajorInputScale) tma_load_2d<>(tensor_map_ptr, smem_ptr, mbar_ptr, m_major_tma_row(), col_offset / 4);
-    else tma_load_2d<>(tensor_map_ptr, smem_ptr, mbar_ptr, row_major_tma_column(), load_row_offset);
+    if constexpr (kMMajorInputScale) tma_load_2d<>(tensor_map_ptr, smem_addr, mbar_ptr, m_major_tma_row(), col_offset / 4);
+    else tma_load_2d<>(tensor_map_ptr, smem_addr, mbar_ptr, row_major_tma_column(), load_row_offset);
   }
 
   CUDA_INLINE void prefetch_tma() {
@@ -259,9 +267,8 @@ public:
     }
   }
 
-  CUDA_INLINE void load_legacy_indexed_cached(void *smem_ptr) {
+  CUDA_INLINE void load_legacy_indexed_cached(uint32_t smem_addr) {
     uint32_t thread_id = get_async_load_thread_id();
-    uint32_t *smem_ptr_load = reinterpret_cast<uint32_t *>(smem_ptr);
     const uint32_t component = col_offset % 4;
     PRAGMA_UNROLL
     for (uint32_t i = 0; i < kRowLoadIters; i++) {
@@ -276,20 +283,20 @@ public:
             indexed_scale_cache[i] = *source;
         }
         const uint4 v = indexed_scale_cache[i];
-        smem_ptr_load[row] = component == 0 ? v.x : component == 1 ? v.y
-                                                : component == 2   ? v.z
-                                                                   : v.w;
+        uint32_t val = component == 0 ? v.x : component == 1 ? v.y
+                                          : component == 2   ? v.z
+                                                             : v.w;
+        st_shared_val<uint32_t>(smem_addr + row * sizeof(uint32_t), val);
       }
     }
   }
 
-  CUDA_INLINE void load_legacy(void *smem_ptr) {
+  CUDA_INLINE void load_legacy(uint32_t smem_addr) {
     uint32_t thread_id = get_async_load_thread_id();
     if constexpr (!kIsIndexedGemm && (kMMajorInputScale || kIsChannelScale)) {
       constexpr uint32_t kWindowNumGroups = kMMajorInputScale ? kNumGroups : 1;
       const uint32_t total_shape_m_vecs = total_shape_m / kScaleMAlignment;
       const int4 *gmem_ptr_load = reinterpret_cast<const int4 *>(gmem_ptr);
-      int4 *smem_ptr_load = reinterpret_cast<int4 *>(smem_ptr);
 
       PRAGMA_UNROLL
       for (uint32_t g = 0; g < kWindowNumGroups; g++) {
@@ -300,7 +307,7 @@ public:
             uint32_t global_row = load_row_offset + m_vec * kScaleMAlignment;
             uint32_t gmem_offset = m_vec + (kMMajorInputScale ? g * total_shape_m_vecs : 0);
             uint32_t smem_offset = g * kScaleBlockMVecs + m_vec;
-            load_scale(gmem_ptr_load + gmem_offset, smem_ptr_load + smem_offset,
+            load_scale(gmem_ptr_load + gmem_offset, smem_addr + smem_offset * sizeof(int4),
                 col_offset + g < kProblemNumGroups, global_row < total_shape_m);
           }
         }
@@ -321,10 +328,9 @@ public:
           uint32_t gmem_offset = gmem_row * kGmemStride + smem_col;
 
           const LoadType *gmem_ptr_load = reinterpret_cast<const LoadType *>(gmem_ptr);
-          LoadType *smem_ptr_load = reinterpret_cast<LoadType *>(smem_ptr);
           bool pred = kIsIndexedGemm ? (gmem_row < shape_m) : (smem_row < block_shape_m);
           bool is_valid_column = col_offset + smem_col * (sizeof(LoadType) / 4) < kProblemNumGroups;
-          load_scale(gmem_ptr_load + gmem_offset, smem_ptr_load + smem_offset, is_valid_column, pred);
+          load_scale(gmem_ptr_load + gmem_offset, smem_addr + smem_offset * sizeof(LoadType), is_valid_column, pred);
         }
       }
     }
