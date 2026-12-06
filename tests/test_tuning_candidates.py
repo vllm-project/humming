@@ -813,3 +813,215 @@ def test_sampled_pool_bounds_work_without_losing_parameter_values(monkeypatch):
     for name, count in sizes.items():
         assert {signature[name] for _, signature in pool} == set(range(count))
     assert all(config["geometry"] % 4 != config["scheduling"] % 4 for config, _ in pool)
+
+
+def test_build_range_grid_step_progression():
+    from humming.tune.candidate import DeviceProfile, TuningProblem
+    from humming.tune.experimental.search import SearchOptions, build_range_grid
+
+    device = DeviceProfile(
+        name="RTX6000",
+        sm_version=120,
+        num_sms=188,
+        max_smem_size=99 * 1024,
+        max_smem_per_sm=100 * 1024,
+        max_threads_per_sm=1536,
+        max_registers_per_sm=65536,
+        l2_cache_size=128 * 1024 * 1024,
+    )
+    layer = LayerConfig(
+        sm_version=120,
+        shape_n=4096,
+        shape_k=4096,
+        a_dtype=dtypes.float16,
+        b_dtype=dtypes.uint4,
+        c_dtype=dtypes.float16,
+        bs_dtype=dtypes.float16,
+        weight_scale_group_size=128,
+        has_zero_point=True,
+    )
+    problem = TuningProblem(layer_config=layer, shape_m=1, gemm_type=GemmType.DENSE, device=device)
+    grid = build_range_grid(problem, 1, 8192, SearchOptions())
+    assert grid[:12] == [1, 2, 4, 8, 16, 32, 48, 64, 80, 96, 112, 128]
+    assert [m for m in grid if 128 < m <= 256] == list(range(144, 257, 16))
+    assert [m for m in grid if 256 < m <= 512] == list(range(288, 513, 32))
+    assert [m for m in grid if 512 < m <= 2048] == list(range(576, 2049, 64))
+    assert [m for m in grid if 2048 < m <= 4096] == list(range(2176, 4097, 128))
+    assert [m for m in grid if 4096 < m <= 8192] == list(range(4352, 8193, 256))
+
+
+def test_tuner_absorbs_short_islands_and_deduplicates_refine():
+    from humming.tune.candidate import DeviceProfile, TuningProblem
+    from humming.tune.experimental.search import SearchOptions, Tuner
+
+    device = DeviceProfile(
+        name="RTX6000",
+        sm_version=120,
+        num_sms=188,
+        max_smem_size=99 * 1024,
+        max_smem_per_sm=100 * 1024,
+        max_threads_per_sm=1536,
+        max_registers_per_sm=65536,
+        l2_cache_size=128 * 1024 * 1024,
+    )
+    layer = LayerConfig(
+        sm_version=120,
+        shape_n=4096,
+        shape_k=4096,
+        a_dtype=dtypes.float16,
+        b_dtype=dtypes.uint4,
+        c_dtype=dtypes.float16,
+        bs_dtype=dtypes.float16,
+        weight_scale_group_size=128,
+        has_zero_point=True,
+    )
+    problem = TuningProblem(layer_config=layer, shape_m=1, gemm_type=GemmType.DENSE, device=device)
+
+    cfg_a = {"mma_type": "mma", "block_shape": (64, 128, 64), "warp_shape": (32, 64, 64), "tag": "a"}
+    cfg_b = {"mma_type": "mma", "block_shape": (64, 128, 64), "warp_shape": (32, 64, 64), "tag": "b"}
+    cfg_a_noisy = cfg_a | {"tag": "a_noisy"}
+    cfg_a_fast = cfg_a | {"tag": "a_fast"}
+
+    refine_calls = []
+
+    class FakeStrategy:
+        name = "fake"
+
+        def is_applicable(self, _prob):
+            return True
+
+        def propose(self, prob):
+            # Force a 2-point island of cfg_b around M in [288, 320] within tolerance of cfg_a.
+            if 288 <= prob.shape_m <= 320:
+                return [cfg_b]
+            return [cfg_a]
+
+        def refine(self, prob, cfg):
+            refine_calls.append((prob.shape_m, cfg["tag"]))
+            if cfg["tag"] == "a":
+                return [cfg_a_noisy, cfg_a_fast]
+            return []
+
+    def measure(prob, cfg):
+        tag = cfg["tag"]
+        if tag == "b":
+            return 0.99 if 288 <= prob.shape_m <= 320 else 1.50
+        if tag == "a":
+            return 1.00
+        if tag == "a_noisy":
+            # Only 0.2% faster (< 0.5% min refine gain)
+            return 0.998
+        if tag == "a_fast":
+            # 2% faster (>= 0.5% min refine gain)
+            return 0.98
+        return 2.0
+
+    tuner = Tuner(
+        problem,
+        measure,
+        strategies=[FakeStrategy()],
+        options=SearchOptions(relative_tolerance=0.03, refine=True),
+        normalize=lambda _p, c: dict(c),
+    )
+    intervals = tuner.tune_range(256, 512)
+    # 2-point island cfg_b (1% faster, within 3% tolerance) is absorbed into cfg_a,
+    # and cfg_a is refined once into cfg_a_fast (2% gain).
+    assert len(intervals) == 1
+    assert intervals[0][0] == 255 and intervals[0][1] == 512
+    assert intervals[0][2]["tag"] == "a_fast"
+    assert len(refine_calls) == 1
+
+    # Also verify <0.5% refine noise does not replace winner_key.
+    def measure_noisy(_prob, cfg):
+        return 0.998 if cfg["tag"] == "a_noisy" else (1.0 if cfg["tag"] == "a" else 1.5)
+
+    tuner_noisy = Tuner(
+        problem,
+        measure_noisy,
+        strategies=[FakeStrategy()],
+        options=SearchOptions(relative_tolerance=0.03, refine=True),
+        normalize=lambda _p, c: dict(c),
+    )
+    intervals_noisy = tuner_noisy.tune_range(256, 512)
+    assert len(intervals_noisy) == 1
+    assert intervals_noisy[0][2]["tag"] == "a"
+
+
+def test_dense_integer_wave_boundary_probes_exact_wave_cliff():
+    from humming.tune.candidate import DeviceProfile, TuningProblem
+    from humming.tune.experimental.search import SearchOptions, Tuner, _dense_integer_wave_boundary
+
+    # 188 SMs, N=4096, bn=256 => n_groups=16, 1-wave capacity = 188 // 16 = 11 M-tiles.
+    # For bm=80, sk=0: exact 1-wave cliff is 11 * 80 = 880 (strictly inside grid gap (832, 896)).
+    device = DeviceProfile(
+        name="RTX6000",
+        sm_version=120,
+        num_sms=188,
+        max_smem_size=99 * 1024,
+        max_smem_per_sm=100 * 1024,
+        max_threads_per_sm=1536,
+        max_registers_per_sm=65536,
+        l2_cache_size=128 * 1024 * 1024,
+    )
+    layer = LayerConfig(
+        sm_version=120,
+        shape_n=4096,
+        shape_k=4096,
+        a_dtype=dtypes.float16,
+        b_dtype=dtypes.uint4,
+        c_dtype=dtypes.float16,
+        bs_dtype=dtypes.float16,
+        weight_scale_group_size=128,
+        has_zero_point=True,
+    )
+    problem = TuningProblem(layer_config=layer, shape_m=1, gemm_type=GemmType.DENSE, device=device)
+
+    cfg_80 = {
+        "mma_type": "mma",
+        "block_shape": (80, 256, 128),
+        "warp_shape": (80, 32, 128),
+        "use_stream_k": False,
+        "num_ctas_per_sm": 1,
+    }
+    cfg_96 = {
+        "mma_type": "mma",
+        "block_shape": (96, 256, 128),
+        "warp_shape": (96, 32, 128),
+        "use_stream_k": False,
+        "num_ctas_per_sm": 1,
+    }
+    assert _dense_integer_wave_boundary(problem, cfg_80, 832) == 880
+    assert _dense_integer_wave_boundary(problem, cfg_80, 880) == 880
+    assert _dense_integer_wave_boundary(problem, cfg_96, 896) == 1056
+
+    class WaveStrategy:
+        name = "wave"
+
+        def is_applicable(self, _prob):
+            return True
+
+        def propose(self, _prob):
+            return [cfg_80, cfg_96]
+
+        def refine(self, _prob, _cfg):
+            return []
+
+    def measure(prob, cfg):
+        # cfg_80 is fastest through its exact 1-wave cliff (<= 880), then jumps to 2 waves (> 880).
+        bm = cfg["block_shape"][0]
+        if bm == 80:
+            return 0.90 if prob.shape_m <= 880 else 1.80
+        return 1.00
+
+    tuner = Tuner(
+        problem,
+        measure,
+        strategies=[WaveStrategy()],
+        options=SearchOptions(refine=False),
+        normalize=lambda _p, c: dict(c),
+    )
+    intervals = tuner.tune_range(704, 1024)
+    assert len(intervals) == 2
+    assert intervals[0][0] == 703 and intervals[0][1] == 880 and intervals[0][2]["block_shape"][0] == 80
+    assert intervals[1][0] == 880 and intervals[1][1] == 1024 and intervals[1][2]["block_shape"][0] == 96
+    assert 880 in tuner.probe_ms

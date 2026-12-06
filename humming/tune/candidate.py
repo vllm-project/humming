@@ -9,7 +9,7 @@ from humming.config.mma import (
     get_default_mma_type,
     get_register_budget_error,
 )
-from humming.tune.base import DeviceHeuristics
+from humming.tune.workload import sample_expert_rows
 from humming.utils.smem import estimate_smem_size_layer
 
 
@@ -22,6 +22,11 @@ class DeviceProfile:
     max_smem_per_sm: int | None = None
     max_threads_per_sm: int = 2048
     max_registers_per_sm: int = 64 * 1024
+    l2_cache_size: int = 0
+    is_ppu: bool = False
+    reserved_smem_per_block: int = 0
+    memory_bandwidth_gbps: float = 0.0
+    sm_clock_khz: int = 0
 
     def __post_init__(self) -> None:
         if self.num_sms is not None and self.num_sms <= 0:
@@ -31,6 +36,14 @@ class DeviceProfile:
                 raise ValueError(f"{name} must be positive")
         if self.max_smem_per_sm is not None and self.max_smem_per_sm <= 0:
             raise ValueError("max_smem_per_sm must be positive")
+        if self.l2_cache_size < 0:
+            raise ValueError("l2_cache_size must be nonnegative")
+        if self.reserved_smem_per_block < 0:
+            raise ValueError("reserved_smem_per_block must be nonnegative")
+        if not math.isfinite(self.memory_bandwidth_gbps) or self.memory_bandwidth_gbps < 0:
+            raise ValueError("memory_bandwidth_gbps must be finite and nonnegative")
+        if self.sm_clock_khz < 0:
+            raise ValueError("sm_clock_khz must be nonnegative")
 
     @property
     def resident_smem_size(self) -> int:
@@ -48,7 +61,7 @@ class TuningProblem:
     use_f16_accum: bool = False
     use_batch_invariant: bool = False
     use_m_major_input_scale: bool = False
-    expert_probability_cv: float = DeviceHeuristics.expert_probability_cv
+    expert_probability_cv: float = 0.0
 
     def __post_init__(self) -> None:
         if self.shape_m <= 0:
@@ -59,9 +72,7 @@ class TuningProblem:
     def estimate_num_blocks_m(self, block_shape_m: int) -> int:
         if self.gemm_type == GemmType.DENSE or not self.layer_config.num_experts:
             return math.ceil(self.shape_m / block_shape_m)
-        rows = DeviceHeuristics.get_expert_rows(
-            self.layer_config, self.shape_m, self.gemm_type, self.expert_probability_cv
-        )
+        rows = sample_expert_rows(self.shape_m, self.layer_config.num_experts, self.expert_probability_cv)
         tiles = ((rows + block_shape_m - 1) // block_shape_m).sum(axis=1)
         return math.ceil(float(tiles.mean()))
 
@@ -264,12 +275,8 @@ def _config_bool(
     config: Mapping[str, Any],
     name: str,
     default: bool,
-    *,
-    allow_none: bool = False,
 ) -> bool:
     value = config.get(name, default)
-    if value is None and allow_none:
-        return default
     if not isinstance(value, bool):
         raise ValueError(f"{name} must be a boolean")
     return value
@@ -378,7 +385,11 @@ def _analyze_geometry(
         reasons.append(f"block_shape={block_shape} does not nest warp_shape={warp_shape}")
         ratios = None
     else:
-        ratios = tuple(block // warp for block, warp in zip(block_shape, warp_shape, strict=True))
+        ratios = (
+            block_shape[0] // warp_shape[0],
+            block_shape[1] // warp_shape[1],
+            block_shape[2] // warp_shape[2],
+        )
         if not all(_is_power_of_two(ratio) for ratio in ratios):
             reasons.append(f"block-to-warp ratios must be powers of two: {ratios}")
 
