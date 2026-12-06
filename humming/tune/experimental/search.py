@@ -3,6 +3,7 @@
 import dataclasses
 import json
 import math
+import os
 from collections.abc import Callable, Iterable
 from dataclasses import dataclass
 from enum import Enum
@@ -13,6 +14,7 @@ from humming.config.mma import get_mxmma_scale_config
 from humming.kernel.humming import HummingKernel
 from humming.tune import can_load_row_major_input_scale_with_tma
 from humming.tune.candidate import TuningProblem
+from humming.tune.experimental.cache import TuningCache
 from humming.tune.sm100 import Sm100UmmaHeuristics
 from humming.tune.strategies import Strategy, get_default_strategies
 
@@ -429,6 +431,7 @@ class Tuner:
         options: SearchOptions | None = None,
         normalize: Callable[[TuningProblem, dict], dict] = normalize_config,
         refine: Callable[[dict], Iterable[dict]] | None = None,
+        cache: TuningCache | str | os.PathLike[str] | bool | None = None,
     ):
         self.problem = problem
         self.measure = measure
@@ -439,6 +442,14 @@ class Tuner:
         self.options = options or SearchOptions()
         self.normalize = normalize
         self.refine = refine
+        if isinstance(cache, TuningCache):
+            self.cache: TuningCache | None = cache
+        elif cache is True:
+            self.cache = TuningCache()
+        elif cache is None or cache is False:
+            self.cache = None
+        else:
+            self.cache = TuningCache(cache_dir=cache)
         self.timings: dict[tuple[int, str], float] = {}
         self._timing_batches: dict[tuple[int, str], int] = {}
         self._timing_batch_number = 0
@@ -784,8 +795,25 @@ class Tuner:
     def tune(self, shape_m: int) -> PointResult:
         if shape_m in self.points:
             return self.points[shape_m]
+        if self.cache is not None:
+            cached = self.cache.load_point(self.problem, shape_m)
+            if cached is not None:
+                selected = config_key(cached["config"])
+                raw_finalists = cached["finalists"] or [cached["config"]]
+                finalists = tuple(config_key(cfg) for cfg in raw_finalists)
+                point = PointResult(shape_m, selected, finalists)
+                self.points[shape_m] = point
+                return point
         self._check_point_budget(shape_m)
-        return self._tune_many([shape_m])[shape_m]
+        point = self._tune_many([shape_m])[shape_m]
+        if self.cache is not None:
+            self.cache.save_point(
+                self.problem,
+                shape_m,
+                point.config,
+                finalists=[config_from_key(key) for key in point.finalists],
+            )
+        return point
 
     def _estimate_pending_measurements(
         self,
@@ -1237,7 +1265,13 @@ class Tuner:
         if not 1 <= min_m <= max_m:
             raise ValueError("expected 1 <= min_m <= max_m")
 
-        grid_ms = build_range_grid(self.problem, min_m, max_m, self.options, anchors=anchors)
+        anchor_list = tuple(anchors)
+        if self.cache is not None:
+            cached_intervals = self.cache.load_range(self.problem, min_m, max_m, anchors=anchor_list)
+            if cached_intervals is not None:
+                return cached_intervals
+
+        grid_ms = build_range_grid(self.problem, min_m, max_m, self.options, anchors=anchor_list)
         coarse = self._tune_many(grid_ms, refine=False, publish_points=False)
         selected_by_m = {shape_m: coarse[shape_m].selected for shape_m in grid_ms}
 
@@ -1264,4 +1298,7 @@ class Tuner:
 
         self.probe_ms.update(grid_ms)
         final_intervals = self._intervals_from_points(min_m, grid_ms, selected_by_m)
-        return [(lower, upper, config_from_key(key)) for lower, upper, key, _ in final_intervals]
+        result = [(lower, upper, config_from_key(key)) for lower, upper, key, _ in final_intervals]
+        if self.cache is not None:
+            self.cache.save_range(self.problem, min_m, max_m, result, anchors=anchor_list)
+        return result

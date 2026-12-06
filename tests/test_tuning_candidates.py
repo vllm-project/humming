@@ -1075,3 +1075,171 @@ def test_dense_integer_wave_boundary_probes_exact_wave_cliff():
     assert intervals[0][0] == 703 and intervals[0][1] == 880 and intervals[0][2]["block_shape"][0] == 80
     assert intervals[1][0] == 880 and intervals[1][1] == 1024 and intervals[1][2]["block_shape"][0] == 96
     assert 880 in tuner.probe_ms
+
+
+def test_tuning_cache_roundtrip_and_metadata(tmp_path):
+    import json
+
+    from humming.tune.experimental.cache import TuningCache, get_cuda_code_id
+    from humming.tune.experimental.search import SearchOptions, Tuner
+
+    cuda_dir = tmp_path / "cuda_include"
+    cuda_dir.mkdir()
+    (cuda_dir / "kernel.cuh").write_text("// v1\n", encoding="utf-8")
+    cache_dir = tmp_path / "tune_cache"
+
+    device = DeviceProfile(
+        name="RTX PRO 6000",
+        sm_version=120,
+        num_sms=188,
+        max_smem_size=101376,
+        max_threads_per_sm=1536,
+    )
+    layer = LayerConfig(
+        sm_version=120,
+        shape_n=4096,
+        shape_k=4096,
+        a_dtype=dtypes.bfloat16,
+        b_dtype=dtypes.uint4,
+        c_dtype=dtypes.bfloat16,
+        bs_dtype=dtypes.bfloat16,
+        weight_scale_group_size=128,
+    )
+    problem = TuningProblem(
+        layer_config=layer,
+        shape_m=1,
+        gemm_type=GemmType.DENSE,
+        device=device,
+    )
+    cfg = {
+        "mma_type": "mma",
+        "block_shape": (64, 128, 64),
+        "warp_shape": (64, 32, 64),
+        "use_stream_k": False,
+        "num_ctas_per_sm": 1,
+    }
+
+    class DummyStrategy:
+        name = "dummy"
+
+        def is_applicable(self, _prob):
+            return True
+
+        def propose(self, _prob):
+            return [cfg]
+
+        def refine(self, _prob, _cfg):
+            return []
+
+    calls = 0
+
+    def measure(_prob, _cfg):
+        nonlocal calls
+        calls += 1
+        return 1.0
+
+    cache = TuningCache(cache_dir=cache_dir, cuda_include_dir=cuda_dir)
+    tuner1 = Tuner(
+        problem,
+        measure,
+        strategies=[DummyStrategy()],
+        options=SearchOptions(refine=False),
+        normalize=lambda _p, c: dict(c),
+        cache=cache,
+    )
+    intervals1 = tuner1.tune_range(1, 128)
+    point1 = tuner1.tune(32)
+    assert calls > 0
+    assert intervals1[0][2]["block_shape"] == (64, 128, 64)
+    assert point1.config["block_shape"] == (64, 128, 64)
+
+    cache_files = sorted(cache_dir.glob("*.json"))
+    assert len(cache_files) == 2
+    expected_cuda_id = get_cuda_code_id(cuda_dir)
+    for cache_file in cache_files:
+        payload = json.loads(cache_file.read_text(encoding="utf-8"))
+        assert payload["cuda_code_id"] == expected_cuda_id
+        assert payload["layer_config"]["shape_n"] == 4096
+        assert payload["compute_config"]["gemm_type"] == "dense"
+        assert payload["device"]["name"] == "RTX PRO 6000"
+        assert payload["device"]["sm_version"] == 120
+        assert payload["device"]["num_sms"] == 188
+
+    # Second tuner must hit disk cache with zero measurements.
+    calls_before = calls
+    tuner2 = Tuner(
+        problem,
+        measure,
+        strategies=[DummyStrategy()],
+        options=SearchOptions(refine=False),
+        normalize=lambda _p, c: dict(c),
+        cache=cache,
+    )
+    intervals2 = tuner2.tune_range(1, 128)
+    point2 = tuner2.tune(32)
+    assert calls == calls_before
+    assert intervals2 == intervals1
+    assert point2.config == point1.config
+
+
+def test_tuning_cache_cuda_hash_invalidation_and_force_load_env(tmp_path, monkeypatch):
+    from humming.tune.experimental.cache import (
+        TUNE_CACHE_DIR_ENV,
+        TUNE_CACHE_IGNORE_CUDA_HASH_ENV,
+        TuningCache,
+        get_cuda_code_id,
+        get_tune_cache_dir,
+    )
+
+    cuda_dir = tmp_path / "cuda_include"
+    cuda_dir.mkdir()
+    cuh_file = cuda_dir / "gemm.cuh"
+    cuh_file.write_text("// version 1\n", encoding="utf-8")
+
+    custom_dir = tmp_path / "custom_env_cache"
+    monkeypatch.setenv(TUNE_CACHE_DIR_ENV, str(custom_dir))
+    monkeypatch.delenv(TUNE_CACHE_IGNORE_CUDA_HASH_ENV, raising=False)
+    assert get_tune_cache_dir() == custom_dir
+    assert get_tune_cache_dir(tmp_path / "explicit") == tmp_path / "explicit"
+
+    device = DeviceProfile(
+        name="H100",
+        sm_version=90,
+        num_sms=132,
+        max_smem_size=227 * 1024,
+        max_threads_per_sm=2048,
+    )
+    layer = LayerConfig(
+        sm_version=90,
+        shape_n=4096,
+        shape_k=4096,
+        a_dtype=dtypes.bfloat16,
+        b_dtype=dtypes.uint4,
+        c_dtype=dtypes.bfloat16,
+        bs_dtype=dtypes.bfloat16,
+        weight_scale_group_size=128,
+    )
+    problem = TuningProblem(
+        layer_config=layer,
+        shape_m=1,
+        gemm_type=GemmType.DENSE,
+        device=device,
+    )
+    sample_intervals = [
+        (0, 128, {"mma_type": "wgmma", "block_shape": (64, 128, 64), "warp_shape": (64, 128, 64)})
+    ]
+
+    cache = TuningCache(cuda_include_dir=cuda_dir)
+    hash_v1 = get_cuda_code_id(cuda_dir)
+    cache.save_range(problem, 1, 128, sample_intervals)
+    assert cache.load_range(problem, 1, 128) == sample_intervals
+
+    # Editing CUDA code changes cuda_code_id and invalidates normal cache load.
+    cuh_file.write_text("// version 2 with different kernel code\n", encoding="utf-8")
+    hash_v2 = get_cuda_code_id(cuda_dir)
+    assert hash_v2 != hash_v1
+    assert cache.load_range(problem, 1, 128) is None
+
+    # Setting HUMMING_TUNE_CACHE_IGNORE_CUDA_HASH=1 force-loads the cached entry.
+    monkeypatch.setenv(TUNE_CACHE_IGNORE_CUDA_HASH_ENV, "1")
+    assert cache.load_range(problem, 1, 128) == sample_intervals
