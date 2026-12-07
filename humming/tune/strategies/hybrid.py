@@ -2,7 +2,6 @@
 
 from __future__ import annotations
 
-import math
 from collections.abc import Iterable, Iterator
 from typing import Any, ClassVar
 
@@ -32,10 +31,12 @@ def _interleave_by_share(
     fast_configs: list[dict[str, Any]],
     mma_share: float,
 ) -> Iterator[dict[str, Any]]:
-    """Interleave MMA and fast-backend configs according to target ``mma_share`` in [0, 1].
+    """Interleave MMA and fast-backend configs symmetrically by ``mma_share`` in [0, 1].
 
-    Uses error-accumulating weighted scheduling so any prefix ``[:k]`` maintains
-    the target backend mix and puts the favored backend first.
+    Uses symmetric error-accumulating scheduling so any prefix ``[:k]`` (e.g.
+    top-2, top-4, top-6, top-8) maintains the target backend ratio, puts the
+    favored backend at rank #1, and treats ``share`` and ``1 - share`` as exact
+    mirrors (e.g. 2/3 -> MMFMMF..., 1/3 -> FFMFFM..., 1/2 -> FMFMFM...).
     """
     if mma_share <= 0.0:
         yield from fast_configs
@@ -46,44 +47,46 @@ def _interleave_by_share(
         yield from fast_configs
         return
 
-    mma_idx = 0
-    fast_idx = 0
-    # Bias initial accumulator toward whichever backend has >50% share so rank #1 matches.
-    mma_acc = 0.5 if mma_share > 0.5 else 0.0
-    total = len(mma_configs) + len(fast_configs)
+    if mma_share > 0.5:
+        primary, secondary = mma_configs, fast_configs
+        secondary_share = 1.0 - mma_share
+    else:
+        primary, secondary = fast_configs, mma_configs
+        secondary_share = mma_share
+
+    p_idx = 0
+    s_idx = 0
+    s_acc = 0.0
+    total = len(primary) + len(secondary)
     for _ in range(total):
-        if mma_idx >= len(mma_configs):
-            yield fast_configs[fast_idx]
-            fast_idx += 1
+        if p_idx >= len(primary):
+            yield secondary[s_idx]
+            s_idx += 1
             continue
-        if fast_idx >= len(fast_configs):
-            yield mma_configs[mma_idx]
-            mma_idx += 1
+        if s_idx >= len(secondary):
+            yield primary[p_idx]
+            p_idx += 1
             continue
 
-        mma_acc += mma_share
-        if mma_acc >= 1.0:
-            mma_acc -= 1.0
-            yield mma_configs[mma_idx]
-            mma_idx += 1
+        s_acc += secondary_share
+        if s_acc >= 1.0 - 1e-9:
+            s_acc -= 1.0
+            yield secondary[s_idx]
+            s_idx += 1
         else:
-            yield fast_configs[fast_idx]
-            fast_idx += 1
+            yield primary[p_idx]
+            p_idx += 1
 
 
 class BlendedBackendStrategy(Strategy):
     """Combines a high-throughput backend (WGMMA/UMMA) with an MMA fallback backend.
 
     Selects a regime-aware backend mix based on GPU family, dtype, and effective
-    M (Dense M scaled for small N <= 1024, or MoE tokens-per-expert). The primary
-    backend always keeps its full ``base_limit`` (e.g. 4) candidates, while the
-    secondary backend receives 1 fallback slot (4+1=5) in mild-fallback regimes
-    (``share <= 0.20`` or ``share >= 0.80``) and 2 slots (4+2=6) in transition
-    regimes (``0.20 < share < 0.80``). Refinement is routed directly to the
-    strategy owning the config's ``mma_type``.
+    M (Dense M scaled for small N <= 1024, or MoE tokens-per-expert), and
+    interleaves both backend streams symmetrically so any prefix (top-2, top-4,
+    top-6, top-8, ...) preserves the target ratio. Refinement is routed directly
+    to the strategy owning the config's ``mma_type``.
     """
-
-    default_base_limit: ClassVar[int] = 4
 
     def __init__(self, fast_strategy: Strategy, mma_strategy: Strategy):
         self.fast_strategy = fast_strategy
@@ -105,55 +108,32 @@ class BlendedBackendStrategy(Strategy):
     def _mma_share(self, problem: TuningProblem) -> float:
         raise NotImplementedError
 
-    def _backend_counts(self, problem: TuningProblem, base_limit: int) -> tuple[int, int]:
-        """Return ``(mma_count, fast_count)`` guaranteeing the primary backend keeps ``base_limit``."""
-        has_fast = self.fast_strategy.is_applicable(problem)
-        has_mma = self.mma_strategy.is_applicable(problem)
-        if not has_fast and not has_mma:
-            return (0, 0)
-        if not has_mma:
-            return (0, base_limit)
-        if not has_fast:
-            return (base_limit, 0)
-
-        share = self._mma_share(problem)
-        if share <= 0.0:
-            return (0, base_limit)
-        if share >= 1.0:
-            return (base_limit, 0)
-
-        is_mild_fallback = share <= 0.20 or share >= 0.80
-        secondary_count = (
-            max(1, round(base_limit * 0.25)) if is_mild_fallback else max(1, math.ceil(base_limit * 0.5))
-        )
-        if share > 0.5:
-            return (base_limit, secondary_count)
-        return (secondary_count, base_limit)
-
     def is_applicable(self, problem: TuningProblem) -> bool:
         return self.fast_strategy.is_applicable(problem) or self.mma_strategy.is_applicable(problem)
 
-    def candidate_limit(self, problem: TuningProblem, base_limit: int) -> int:
-        mma_count, fast_count = self._backend_counts(problem, base_limit)
-        return max(base_limit, mma_count + fast_count)
-
     def propose(self, problem: TuningProblem) -> Iterator[dict[str, Any]]:
-        mma_count, fast_count = self._backend_counts(problem, self.default_base_limit)
-        if mma_count == 0 and fast_count == 0:
+        has_fast = self.fast_strategy.is_applicable(problem)
+        has_mma = self.mma_strategy.is_applicable(problem)
+        if not has_fast and not has_mma:
             return
-        if mma_count == 0:
+        if not has_mma:
             yield from self.fast_strategy.propose(problem)
             return
-        if fast_count == 0:
+        if not has_fast:
             yield from self.mma_strategy.propose(problem)
             return
 
         share = self._mma_share(problem)
+        if share <= 0.0:
+            yield from self.fast_strategy.propose(problem)
+            return
+        if share >= 1.0:
+            yield from self.mma_strategy.propose(problem)
+            return
+
         fast_configs = list(self.fast_strategy.propose(problem))
         mma_configs = list(self.mma_strategy.propose(problem))
-        head_share = mma_count / (mma_count + fast_count)
-        yield from _interleave_by_share(mma_configs[:mma_count], fast_configs[:fast_count], head_share)
-        yield from _interleave_by_share(mma_configs[mma_count:], fast_configs[fast_count:], share)
+        yield from _interleave_by_share(mma_configs, fast_configs, share)
 
     def refine(self, problem: TuningProblem, config: dict[str, Any]) -> Iterable[dict[str, Any]]:
         mma_type = _normalize_mma_type(config.get("mma_type"))
@@ -186,32 +166,32 @@ class Sm90Strategy(BlendedBackendStrategy):
             tpe = self._moe_tpe(problem)
             if is_wna16:
                 if tpe <= 8.0:
-                    return 0.67
+                    return 0.75
                 if tpe <= 16.0:
                     return 0.50
                 if tpe <= 40.0:
-                    return 0.34
+                    return 0.25
                 return 0.0
-            return 0.34 if tpe <= 8.0 else 0.0
+            return 0.25 if tpe <= 8.0 else 0.0
 
         eff_m = self._effective_dense_m(problem)
         if is_wna16:
             if eff_m <= 16.0:
-                return 0.84
+                return 0.75
             if eff_m <= 32.0:
-                return 0.67
+                return 2.0 / 3.0
             if eff_m <= 64.0:
                 return 0.50
             if eff_m <= 128.0:
-                return 0.34
-            if eff_m <= 384.0:
-                return 0.17
+                return 1.0 / 3.0
+            if eff_m <= 256.0:
+                return 0.25
             return 0.0
         # Dense INT8 on H200: MMA competitive up to effM <= 64; WGMMA wins 100% above 64.
         if eff_m <= 32.0:
             return 0.50
         if eff_m <= 64.0:
-            return 0.17
+            return 0.25
         return 0.0
 
 
@@ -231,15 +211,15 @@ class Sm90H20Strategy(BlendedBackendStrategy):
             return 0.0
         if self._is_moe(problem):
             tpe = self._moe_tpe(problem)
-            return 0.17 if tpe <= 8.0 else 0.0
+            return 0.25 if tpe <= 8.0 else 0.0
 
         eff_m = self._effective_dense_m(problem)
         if eff_m <= 8.0:
-            return 0.84
+            return 0.75
         if eff_m <= 16.0:
-            return 0.34
+            return 1.0 / 3.0
         if eff_m <= 32.0:
-            return 0.17
+            return 0.25
         return 0.0
 
 
@@ -260,25 +240,23 @@ class Sm10xStrategy(BlendedBackendStrategy):
         if is_wna16:
             if self._is_moe(problem):
                 tpe = self._moe_tpe(problem)
-                if tpe <= 2.5:
-                    return 0.84
+                if tpe <= 4.0:
+                    return 0.75
                 if tpe <= 10.0:
                     return 0.50
-                if tpe <= 24.0:
-                    return 0.34
-                if tpe <= 48.0:
-                    return 0.17
+                if tpe <= 32.0:
+                    return 0.25
                 return 0.0
 
             eff_m = self._effective_dense_m(problem)
             if eff_m <= 16.0:
-                return 0.84
+                return 0.75
             if eff_m <= 64.0:
-                return 0.67
+                return 2.0 / 3.0
             if eff_m <= 128.0:
                 return 0.50
             if eff_m <= 256.0:
-                return 0.17
+                return 0.25
             return 0.0
 
         # Non-WNA16 (FP8, and SM100 INT8 which shares FP8 policy; SM103+ INT8 has
@@ -290,5 +268,5 @@ class Sm10xStrategy(BlendedBackendStrategy):
         if not has_sw_group_scale:
             return 0.0
         if self._is_moe(problem):
-            return 0.17 if self._moe_tpe(problem) <= 8.0 else 0.0
-        return 0.17 if self._effective_dense_m(problem) <= 24.0 else 0.0
+            return 0.25 if self._moe_tpe(problem) <= 8.0 else 0.0
+        return 0.25 if self._effective_dense_m(problem) <= 24.0 else 0.0
