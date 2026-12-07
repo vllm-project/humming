@@ -22,9 +22,10 @@ private:
   using LoadType = typename LoadTypeChooser<kNumIntsPerThread * 4>::Type;
   static constexpr uint32_t kLoadIters = kNumIntsPerThread / (sizeof(LoadType) / 4);
 
+  static constexpr bool kHasDynamicWarpGroup = Ctx::kUseUmma && N_WARPS > 4;
   static constexpr bool kUseCachedDefaultAddr =
-      !Ctx::kUseLdmatrixDequant && !Ctx::kUseRawWeight && !Ctx::kUseFlatWeight &&
-      !Ctx::kUsePackedKLayout && !Ctx::kUseWgmmaSs;
+      !kHasDynamicWarpGroup && !Ctx::kUseLdmatrixDequant && !Ctx::kUseRawWeight &&
+      !Ctx::kUseFlatWeight && !Ctx::kUsePackedKLayout && !Ctx::kUseWgmmaSs;
   static constexpr bool kUseCachedPackedKAddr =
       !Ctx::kUseLdmatrixDequant && !Ctx::kUseRawWeight && !Ctx::kUseFlatWeight &&
       Ctx::kUsePackedKLayout && !Ctx::kUseWgmmaSs;
@@ -32,22 +33,25 @@ private:
   Ctx &ctx;
   uint32_t stage0_b_addr = 0;
 
+  CUDA_INLINE uint32_t default_thread_byte_offset() {
+    uint32_t warp_id = ctx.warp_id();
+    uint32_t n_warp_id = ctx.n_warp_id();
+    if (kIsWarpHalfGroup) n_warp_id = n_warp_id / 2;
+    uint32_t lane_id = ctx.lane_id();
+    constexpr uint32_t warp_weight_blocks = MAX(WarpShape::N / (ElementA::kBits * 4), 1);
+    uint32_t idx = warp_weight_blocks * 32 * n_warp_id + lane_id;
+    if constexpr (K_WARPS > 1) {
+      idx = TRUE_N_WARPS * 32 * warp_weight_blocks * Ctx::kWarpIters * ctx.k_warp_id() + idx;
+    }
+    uint32_t smem_start_idx = idx * kLoadIters;
+    uint32_t elem_offset = kLoadHalfGroup ? (smem_start_idx * 2 + (warp_id % 2) * kLoadIters) : smem_start_idx;
+    return elem_offset * sizeof(LoadType);
+  }
+
 public:
   CUDA_INLINE S2RMemoryLoaderB(Ctx &ctx) : ctx(ctx) {
     if constexpr (kUseCachedDefaultAddr) {
-      uint32_t base_addr = ctx.smem_stage_b_addr(0);
-      uint32_t warp_id = ctx.warp_id();
-      uint32_t n_warp_id = ctx.n_warp_id();
-      if (kIsWarpHalfGroup) n_warp_id = n_warp_id / 2;
-      uint32_t lane_id = ctx.lane_id();
-      constexpr uint32_t warp_weight_blocks = MAX(WarpShape::N / (ElementA::kBits * 4), 1);
-      uint32_t idx = warp_weight_blocks * 32 * n_warp_id + lane_id;
-      if constexpr (K_WARPS > 1) {
-        idx = TRUE_N_WARPS * 32 * warp_weight_blocks * Ctx::kWarpIters * ctx.k_warp_id() + idx;
-      }
-      uint32_t smem_start_idx = idx * kLoadIters;
-      uint32_t elem_offset = kLoadHalfGroup ? (smem_start_idx * 2 + (warp_id % 2) * kLoadIters) : smem_start_idx;
-      stage0_b_addr = base_addr + elem_offset * sizeof(LoadType);
+      stage0_b_addr = ctx.smem_stage_b_addr(0) + default_thread_byte_offset();
     } else if constexpr (kUseCachedPackedKAddr) {
       uint32_t base_addr = ctx.smem_stage_b_addr(0);
       constexpr uint32_t kKChunks = WarpShape::K / 64;
@@ -145,8 +149,13 @@ public:
 
     constexpr uint32_t warp_weight_blocks = MAX(WarpShape::N / (ElementA::kBits * 4), 1);
     constexpr uint32_t stride = kLoadHalfGroup ? (64 * kLoadIters) : (32 * kLoadIters);
-    const uint32_t base_addr =
-        stage0_b_addr + stage_id * Ctx::kStageStride + iter_id * kSmemStride * sizeof(int4);
+    uint32_t stage_addr;
+    if constexpr (kUseCachedDefaultAddr) {
+      stage_addr = stage0_b_addr + stage_id * Ctx::kStageStride;
+    } else {
+      stage_addr = ctx.smem_stage_b_addr(stage_id) + default_thread_byte_offset();
+    }
+    const uint32_t base_addr = stage_addr + iter_id * kSmemStride * sizeof(int4);
     LoadType *reg_ptr_load = reinterpret_cast<LoadType *>(regs_ptr);
 
     PRAGMA_UNROLL
