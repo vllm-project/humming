@@ -1481,7 +1481,26 @@ class BaseMmaStrategy(Strategy):
         ctas_options: Iterable[int] = (1,),
         cta_group: int = 1,
         anchors: Iterable[int] = (64, 128, 256),
-        clean_steps: tuple[int, ...] = (8, 16, 24, 32, 48, 64, 80, 96, 128, 192, 256),
+        clean_steps: tuple[int, ...] = (
+            8,
+            16,
+            24,
+            32,
+            48,
+            64,
+            80,
+            96,
+            112,
+            128,
+            144,
+            160,
+            176,
+            192,
+            208,
+            224,
+            240,
+            256,
+        ),
     ) -> list[int]:
         """Generate dimensionless M-tile candidates from SM-wave, padding, and steady-state geometry."""
         layer, device = problem.layer_config, problem.device

@@ -8,8 +8,8 @@ from humming.tune.candidate import TuningProblem
 from humming.tune.experimental.strategies.base import BaseMmaStrategy, _ProblemEvalContext
 from humming.utils.math import round_up
 
-_SM12X_CLEAN_M_STEPS = (8, 16, 24, 32, 48, 64, 80, 96, 128, 160)
-_SM12X_MOE_LARGE_M_STEPS = (8, 16, 24, 32, 48, 64, 80, 96, 128, 160, 192, 256)
+_SM12X_CLEAN_M_STEPS = (8, 16, 24, 32, 48, 64, 80, 96, 112, 128, 144, 160)
+_SM12X_MOE_LARGE_M_STEPS = (8, 16, 24, 32, 48, 64, 80, 96, 112, 128, 144, 160, 176, 192, 208, 224, 240, 256)
 
 
 class Sm12xMmaStrategy(BaseMmaStrategy):

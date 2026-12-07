@@ -8,8 +8,29 @@ from humming.tune.candidate import DeviceProfile, TuningProblem
 from humming.tune.experimental.strategies.base import BaseMmaStrategy, _ProblemEvalContext
 from humming.utils.math import round_up
 
-_SM90_CLEAN_M_STEPS = (8, 16, 24, 32, 48, 64, 80, 96, 112, 128, 144, 160, 176, 192, 224, 256)
-_SM90_MOE_CLEAN_M_STEPS = (8, 16, 24, 32, 40, 48, 56, 64, 80, 96, 112, 128, 144, 160, 176, 192, 224, 256)
+_SM90_CLEAN_M_STEPS = (8, 16, 24, 32, 48, 64, 80, 96, 112, 128, 144, 160, 176, 192, 208, 224, 240, 256)
+_SM90_MOE_CLEAN_M_STEPS = (
+    8,
+    16,
+    24,
+    32,
+    40,
+    48,
+    56,
+    64,
+    80,
+    96,
+    112,
+    128,
+    144,
+    160,
+    176,
+    192,
+    208,
+    224,
+    240,
+    256,
+)
 _PER_OPERAND_TMA_KEYS = (
     "use_tma_a",
     "use_tma_b",

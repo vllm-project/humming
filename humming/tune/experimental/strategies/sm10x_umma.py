@@ -10,7 +10,7 @@ from humming.tune.experimental.strategies.base import BaseMmaStrategy, _ProblemE
 from humming.tune.sm100 import Sm100UmmaHeuristics
 from humming.utils.math import round_up
 
-_UMMA_MOE_CLEAN_M_STEPS = tuple(m for m in range(8, 168, 8) if m != 88) + (192, 224, 256)
+_UMMA_MOE_CLEAN_M_STEPS = tuple(m for m in range(8, 168, 8) if m != 88) + (176, 192, 208, 224, 240, 256)
 
 
 class Sm10xUmmaStrategy(BaseMmaStrategy):
