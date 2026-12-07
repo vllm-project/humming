@@ -85,11 +85,16 @@ class RepackWeightKernel(KernelRuntime):
             assert shape_k * 32 % self.weight_bits == 0
             shape_k = shape_k * 32 // self.weight_bits
 
+        out_shape_n = shape_n if padded_shape_n is None else padded_shape_n
+        out_shape_k = shape_k if padded_shape_k is None else padded_shape_k
+        assert out_shape_n >= shape_n and out_shape_n % 64 == 0
+        assert out_shape_k >= shape_k and out_shape_k % (512 // self.activation_bits) == 0
+
         device = inputs.device
 
         config = cbd.CUlaunchConfig()
-        config.gridDimX = math.ceil(shape_n / 64)
-        config.gridDimY = math.ceil(shape_k / 64)
+        config.gridDimX = math.ceil(out_shape_n / 64)
+        config.gridDimY = math.ceil(out_shape_k / 64)
         config.gridDimZ = num_experts
         config.blockDimX = 32
         config.blockDimY = 1
@@ -102,8 +107,8 @@ class RepackWeightKernel(KernelRuntime):
             0 if zero_point is None else zero_point.data_ptr(),
             shape_n,
             shape_k,
-            padded_shape_n or shape_n,
-            padded_shape_k or shape_k,
+            out_shape_n,
+            out_shape_k,
             interleave_mode,
         )
 
