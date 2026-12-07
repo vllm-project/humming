@@ -1,7 +1,7 @@
 from typing import ClassVar
 
 from humming.tune.candidate import DeviceProfile, TuningProblem
-from humming.tune.strategies.tma import TmaMmaStrategy
+from humming.tune.experimental.strategies.tma import TmaMmaStrategy
 
 
 class Sm90MmaStrategy(TmaMmaStrategy):
@@ -25,7 +25,7 @@ class Sm90MmaStrategy(TmaMmaStrategy):
         if problem.use_batch_invariant:
             # Defer to Sm90*WgmmaStrategy when WGMMA supports the layer
             # so batch-invariant tuning never mixes WGMMA and MMA across different M values.
-            from humming.tune.strategies.sm90_wgmma import Sm90WgmmaStrategy
+            from humming.tune.experimental.strategies.sm90_wgmma import Sm90WgmmaStrategy
 
             if Sm90WgmmaStrategy._has_supported_dtypes_and_scales(
                 problem

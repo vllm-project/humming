@@ -4,7 +4,7 @@ from typing import Any, ClassVar
 
 from humming import dtypes
 from humming.tune.candidate import TuningProblem
-from humming.tune.strategies.base import BaseMmaStrategy, _ProblemEvalContext, _TileStatic
+from humming.tune.experimental.strategies.base import BaseMmaStrategy, _ProblemEvalContext, _TileStatic
 from humming.utils.math import round_up
 
 _CLEAN_M_STEPS = (8, 16, 32, 48, 64, 80, 96, 112, 128)

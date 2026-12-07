@@ -5,7 +5,7 @@ from typing import Any, ClassVar
 from humming import dtypes
 from humming.config import GemmType, MmaType
 from humming.tune.candidate import DeviceProfile, TuningProblem
-from humming.tune.strategies.base import BaseMmaStrategy, _ProblemEvalContext
+from humming.tune.experimental.strategies.base import BaseMmaStrategy, _ProblemEvalContext
 from humming.utils.math import round_up
 
 _SM90_CLEAN_M_STEPS = (8, 16, 24, 32, 48, 64, 80, 96, 112, 128, 144, 160, 176, 192, 224, 256)

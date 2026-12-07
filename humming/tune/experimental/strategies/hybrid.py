@@ -9,11 +9,11 @@ from typing import Any, ClassVar
 from humming import dtypes
 from humming.config import GemmType, MmaType
 from humming.tune.candidate import TuningProblem
-from humming.tune.strategies.base import Strategy
-from humming.tune.strategies.sm10x_mma import Sm10xMmaStrategy
-from humming.tune.strategies.sm10x_umma import Sm10xUmmaStrategy
-from humming.tune.strategies.sm90_mma import Sm90H20MmaStrategy, Sm90MmaStrategy
-from humming.tune.strategies.sm90_wgmma import Sm90H20WgmmaStrategy, Sm90WgmmaStrategy
+from humming.tune.experimental.strategies.base import Strategy
+from humming.tune.experimental.strategies.sm10x_mma import Sm10xMmaStrategy
+from humming.tune.experimental.strategies.sm10x_umma import Sm10xUmmaStrategy
+from humming.tune.experimental.strategies.sm90_mma import Sm90H20MmaStrategy, Sm90MmaStrategy
+from humming.tune.experimental.strategies.sm90_wgmma import Sm90H20WgmmaStrategy, Sm90WgmmaStrategy
 
 
 def _normalize_mma_type(raw_mma_type: Any) -> MmaType | None:

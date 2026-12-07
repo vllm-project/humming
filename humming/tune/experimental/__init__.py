@@ -22,7 +22,7 @@ from humming.tune.experimental.search import (
     Tuner,
     normalize_config,
 )
-from humming.tune.strategies import Strategy, get_default_strategies
+from humming.tune.experimental.strategies import Strategy, get_default_strategies
 
 __all__ = [
     "TUNE_CACHE_DIR_ENV",

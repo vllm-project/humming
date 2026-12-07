@@ -16,8 +16,8 @@ from humming.kernel.humming import HummingKernel
 from humming.tune import can_load_row_major_input_scale_with_tma
 from humming.tune.candidate import TuningProblem
 from humming.tune.experimental.cache import TuningCache
+from humming.tune.experimental.strategies import Strategy, get_default_strategies
 from humming.tune.sm100 import Sm100UmmaHeuristics
-from humming.tune.strategies import Strategy, get_default_strategies
 
 __all__ = [
     "CandidateRejected",
