@@ -26,6 +26,13 @@ _CUH_MTIME_LOCK = threading.Lock()
 _CUH_MTIME_CACHE: tuple[str, float, str] | None = None
 _FILE_HASH_LOCK = threading.Lock()
 _FILE_HASH_CACHE: dict[str, tuple[int, int, str]] = {}
+_NICE_BIN = shutil.which("nice")
+
+
+def _with_low_priority(cmd: list[str], niceness: int = 10) -> list[str]:
+    if _NICE_BIN is None:
+        return cmd
+    return [_NICE_BIN, "-n", str(niceness), *cmd]
 
 
 def _get_cached_file_hash(path: Path) -> str:
@@ -344,7 +351,7 @@ class _NvrtcWorker:
         self.last_pch_key: str | None = None
         self.last_used: float = time.monotonic()
         self._process = subprocess.Popen(
-            [binary_path, "--worker", "--nvrtc-path", nvrtc_lib_path],
+            _with_low_priority([binary_path, "--worker", "--nvrtc-path", nvrtc_lib_path]),
             stdin=subprocess.PIPE,
             stdout=subprocess.PIPE,
             stderr=subprocess.DEVNULL,
@@ -861,7 +868,9 @@ class NVRTCCompiler(Compiler):
         if stripped_ptx != raw_ptx:
             ptx_file.write_text(stripped_ptx, encoding="utf-8")
 
-        ptxas_result = subprocess.run(ptxas_cmd, stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True)
+        ptxas_result = subprocess.run(
+            _with_low_priority(ptxas_cmd), stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True
+        )
         combined_stdout = stdout + ptxas_result.stdout
         combined_stderr = stderr + ptxas_result.stderr
         if ptxas_result.returncode == 0:
@@ -886,7 +895,9 @@ class NVRTCCompiler(Compiler):
             except (BrokenPipeError, EOFError, OSError):
                 pass
 
-        result = subprocess.run(cmd, stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True)
+        result = subprocess.run(
+            _with_low_priority(cmd), stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True
+        )
         return result.returncode, result.stdout, result.stderr
 
 
@@ -952,5 +963,7 @@ class NVCCCompiler(Compiler):
         with open(cache_dirname / "cmdline.json", "w") as f:
             json.dump(cmd, f, ensure_ascii=False)
 
-        result = subprocess.run(cmd, stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True)
+        result = subprocess.run(
+            _with_low_priority(cmd), stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True
+        )
         return result.returncode, result.stdout, result.stderr

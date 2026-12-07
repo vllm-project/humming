@@ -704,19 +704,25 @@ def test_compile_many_obeys_worker_limit(monkeypatch, limit):
 
 
 @pytest.mark.parametrize(
-    "available, env_value, expected",
+    "available, available_mem_gib, env_value, expected",
     [
-        (8, None, 8),
-        (16, None, 16),
-        (32, None, 16),
-        (64, None, 16),
-        (65, None, 32),
-        (128, None, 32),
-        (128, "64", 64),
-        (8, "64", 8),
+        (1, 64, None, 1),
+        (8, 64, None, 6),
+        (22, 64, None, 17),
+        (53, 64, None, 42),
+        (64, 64, None, 48),
+        (128, 64, None, 48),
+        (64, 16, None, 24),
+        (64, 8, None, 8),
+        (64, 4, None, 1),
+        (64, None, None, 48),
+        (128, 8, "64", 64),
+        (8, 64, "64", 8),
     ],
 )
-def test_get_parallel_build_workers_default_limit(monkeypatch, available, env_value, expected):
+def test_get_parallel_build_workers_default_limit(
+    monkeypatch, available, available_mem_gib, env_value, expected
+):
     from humming.utils import cpu
 
     monkeypatch.delenv("HUMMING_DISABLE_PARALLEL_BUILD", raising=False)
@@ -725,6 +731,8 @@ def test_get_parallel_build_workers_default_limit(monkeypatch, available, env_va
     else:
         monkeypatch.setenv("HUMMING_MAX_PARALLEL_BUILD_WORKERS", env_value)
     monkeypatch.setattr(cpu, "get_available_cpu_count", lambda: available)
+    mem_bytes = None if available_mem_gib is None else available_mem_gib * 1024 * 1024 * 1024
+    monkeypatch.setattr(cpu, "get_available_memory_bytes", lambda: mem_bytes)
     assert cpu.get_parallel_build_workers() == expected
 
 
