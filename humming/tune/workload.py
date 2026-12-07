@@ -7,12 +7,11 @@ from dataclasses import dataclass
 import numpy as np
 
 # Default multi-distribution mixture (probability_cv, weight) covering
-# balanced (0.0), mild skew (0.4), moderate skew (0.8), and hot-expert (1.5).
+# balanced (0.0), mild skew (0.4), and moderate skew (0.8).
 DEFAULT_MOE_DISTRIBUTIONS: tuple[tuple[float, float], ...] = (
-    (0.0, 0.25),
-    (0.4, 0.30),
-    (0.8, 0.25),
-    (1.5, 0.20),
+    (0.0, 0.30),
+    (0.4, 0.40),
+    (0.8, 0.30),
 )
 
 
