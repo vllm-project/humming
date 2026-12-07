@@ -1,5 +1,10 @@
 """Opt-in tuning experiments. Production dispatch does not import this package."""
 
+from humming.tune.experimental.api import (
+    create_layer_benchmark,
+    get_device_profile,
+    get_tuned_config,
+)
 from humming.tune.experimental.benchmark import CuptiBenchmark
 from humming.tune.experimental.cache import (
     TUNE_CACHE_DIR_ENV,
@@ -30,9 +35,12 @@ __all__ = [
     "Strategy",
     "Tuner",
     "TuningCache",
+    "create_layer_benchmark",
     "get_cuda_code_id",
     "get_default_strategies",
+    "get_device_profile",
     "get_tune_cache_dir",
+    "get_tuned_config",
     "normalize_config",
     "should_ignore_cuda_hash",
 ]
