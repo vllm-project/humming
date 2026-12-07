@@ -29,6 +29,15 @@ class Strategy(ABC):
         del problem
         return base_limit
 
+    def select_candidate_indices(
+        self,
+        problem: TuningProblem,
+        configs: list[dict[str, Any]],
+        base_limit: int,
+    ) -> list[int]:
+        limit = self.candidate_limit(problem, base_limit)
+        return list(range(min(len(configs), max(0, limit))))
+
     @abstractmethod
     def is_applicable(self, problem: TuningProblem) -> bool:
         raise NotImplementedError

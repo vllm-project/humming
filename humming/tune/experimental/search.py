@@ -7,6 +7,7 @@ import os
 from collections.abc import Callable, Iterable
 from dataclasses import dataclass
 from enum import Enum
+from typing import Any
 
 from humming import dtypes
 from humming.config import ComputeConfig, GemmType, MmaType, TuningConfig
@@ -670,22 +671,30 @@ class Tuner:
                 continue
             # A strategy error is a programming error, not a candidate rejection.
             strategy_keys: list[str] = []
+            strategy_configs: list[dict[str, Any]] = []
+            seen_strategy_keys: set[str] = set()
             generated = 0
             for config in strategy.propose(problem):
                 generated += 1
                 key = self._candidate(problem, config, strategy.name)
-                if key is not None:
+                if key is not None and key not in seen_strategy_keys:
+                    seen_strategy_keys.add(key)
                     strategy_keys.append(key)
-            strategy_keys = list(dict.fromkeys(strategy_keys))
+                    strategy_configs.append(config)
             legal_unique = len(strategy_keys)
-            limit_fn = getattr(strategy, "candidate_limit", None)
-            candidate_limit = (
-                limit_fn(problem, self.options.candidates_per_strategy)
-                if callable(limit_fn)
-                else self.options.candidates_per_strategy
-            )
-            if len(strategy_keys) > candidate_limit:
-                strategy_keys = strategy_keys[:candidate_limit]
+            select_fn = getattr(strategy, "select_candidate_indices", None)
+            if callable(select_fn):
+                selected_indices = select_fn(problem, strategy_configs, self.options.candidates_per_strategy)
+                strategy_keys = [strategy_keys[idx] for idx in selected_indices]
+            else:
+                limit_fn = getattr(strategy, "candidate_limit", None)
+                candidate_limit = (
+                    limit_fn(problem, self.options.candidates_per_strategy)
+                    if callable(limit_fn)
+                    else self.options.candidates_per_strategy
+                )
+                if len(strategy_keys) > candidate_limit:
+                    strategy_keys = strategy_keys[:candidate_limit]
             self.proposal_counts[shape_m, strategy.name] = {
                 "generated": generated,
                 "legal_unique": legal_unique,

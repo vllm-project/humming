@@ -126,20 +126,30 @@ class BlendedBackendStrategy(Strategy):
         share = self._mma_share(problem)
         if share <= 0.0 or share >= 1.0:
             return base_limit
+        return max(base_limit, math.ceil(base_limit * self.blended_limit_multiplier))
 
-        max_total = max(base_limit, math.ceil(base_limit * self.blended_limit_multiplier))
-        secondary_share = 1.0 - share if share > 0.5 else share
-        p_count = 0
-        s_count = 0
-        s_acc = 0.5 - 1e-9
-        while p_count < base_limit and s_count < base_limit and (p_count + s_count) < max_total:
-            s_acc += secondary_share
-            if s_acc >= 1.0 - 1e-9:
-                s_acc -= 1.0
-                s_count += 1
-            else:
-                p_count += 1
-        return p_count + s_count
+    def select_candidate_indices(
+        self,
+        problem: TuningProblem,
+        configs: list[dict[str, Any]],
+        base_limit: int,
+    ) -> list[int]:
+        max_total = self.candidate_limit(problem, base_limit)
+        if max_total <= base_limit or base_limit <= 0:
+            return list(range(min(len(configs), max(0, max_total))))
+
+        selected: list[int] = []
+        counts_by_backend: dict[MmaType, int] = {}
+        for idx, config in enumerate(configs):
+            backend = _normalize_mma_type(config.get("mma_type")) or MmaType.MMA
+            count = counts_by_backend.get(backend, 0)
+            if count >= base_limit:
+                continue
+            counts_by_backend[backend] = count + 1
+            selected.append(idx)
+            if len(selected) >= max_total:
+                break
+        return selected
 
     def propose(self, problem: TuningProblem) -> Iterator[dict[str, Any]]:
         has_fast = self.fast_strategy.is_applicable(problem)
