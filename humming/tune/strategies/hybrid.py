@@ -75,13 +75,15 @@ class BlendedBackendStrategy(Strategy):
     """Combines a high-throughput backend (WGMMA/UMMA) with an MMA fallback backend.
 
     Selects a regime-aware backend mix based on GPU family, dtype, and effective
-    M (Dense M scaled for small N <= 1024, or MoE tokens-per-expert). When both
-    backends are actively blended, allows ``ceil(base_limit * 1.5)`` candidates
-    per M point. Refinement is routed directly to the strategy owning the
-    config's ``mma_type``.
+    M (Dense M scaled for small N <= 1024, or MoE tokens-per-expert). The primary
+    backend always keeps its full ``base_limit`` (e.g. 4) candidates, while the
+    secondary backend receives 1 fallback slot (4+1=5) in mild-fallback regimes
+    (``share <= 0.20`` or ``share >= 0.80``) and 2 slots (4+2=6) in transition
+    regimes (``0.20 < share < 0.80``). Refinement is routed directly to the
+    strategy owning the config's ``mma_type``.
     """
 
-    blended_limit_multiplier: ClassVar[float] = 1.5
+    default_base_limit: ClassVar[int] = 4
 
     def __init__(self, fast_strategy: Strategy, mma_strategy: Strategy):
         self.fast_strategy = fast_strategy
@@ -103,41 +105,55 @@ class BlendedBackendStrategy(Strategy):
     def _mma_share(self, problem: TuningProblem) -> float:
         raise NotImplementedError
 
+    def _backend_counts(self, problem: TuningProblem, base_limit: int) -> tuple[int, int]:
+        """Return ``(mma_count, fast_count)`` guaranteeing the primary backend keeps ``base_limit``."""
+        has_fast = self.fast_strategy.is_applicable(problem)
+        has_mma = self.mma_strategy.is_applicable(problem)
+        if not has_fast and not has_mma:
+            return (0, 0)
+        if not has_mma:
+            return (0, base_limit)
+        if not has_fast:
+            return (base_limit, 0)
+
+        share = self._mma_share(problem)
+        if share <= 0.0:
+            return (0, base_limit)
+        if share >= 1.0:
+            return (base_limit, 0)
+
+        is_mild_fallback = share <= 0.20 or share >= 0.80
+        secondary_count = (
+            max(1, round(base_limit * 0.25)) if is_mild_fallback else max(1, math.ceil(base_limit * 0.5))
+        )
+        if share > 0.5:
+            return (base_limit, secondary_count)
+        return (secondary_count, base_limit)
+
     def is_applicable(self, problem: TuningProblem) -> bool:
         return self.fast_strategy.is_applicable(problem) or self.mma_strategy.is_applicable(problem)
 
     def candidate_limit(self, problem: TuningProblem, base_limit: int) -> int:
-        has_fast = self.fast_strategy.is_applicable(problem)
-        has_mma = self.mma_strategy.is_applicable(problem)
-        if has_fast and has_mma:
-            share = self._mma_share(problem)
-            if 0.0 < share < 1.0:
-                return max(base_limit, math.ceil(base_limit * self.blended_limit_multiplier))
-        return base_limit
+        mma_count, fast_count = self._backend_counts(problem, base_limit)
+        return max(base_limit, mma_count + fast_count)
 
     def propose(self, problem: TuningProblem) -> Iterator[dict[str, Any]]:
-        has_fast = self.fast_strategy.is_applicable(problem)
-        has_mma = self.mma_strategy.is_applicable(problem)
-        if not has_fast and not has_mma:
+        mma_count, fast_count = self._backend_counts(problem, self.default_base_limit)
+        if mma_count == 0 and fast_count == 0:
             return
-        if not has_mma:
+        if mma_count == 0:
             yield from self.fast_strategy.propose(problem)
             return
-        if not has_fast:
+        if fast_count == 0:
             yield from self.mma_strategy.propose(problem)
             return
 
         share = self._mma_share(problem)
-        if share <= 0.0:
-            yield from self.fast_strategy.propose(problem)
-            return
-        if share >= 1.0:
-            yield from self.mma_strategy.propose(problem)
-            return
-
         fast_configs = list(self.fast_strategy.propose(problem))
         mma_configs = list(self.mma_strategy.propose(problem))
-        yield from _interleave_by_share(mma_configs, fast_configs, share)
+        head_share = mma_count / (mma_count + fast_count)
+        yield from _interleave_by_share(mma_configs[:mma_count], fast_configs[:fast_count], head_share)
+        yield from _interleave_by_share(mma_configs[mma_count:], fast_configs[fast_count:], share)
 
     def refine(self, problem: TuningProblem, config: dict[str, Any]) -> Iterable[dict[str, Any]]:
         mma_type = _normalize_mma_type(config.get("mma_type"))
