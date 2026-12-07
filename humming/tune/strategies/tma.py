@@ -20,6 +20,8 @@ class TmaMmaStrategy(BaseMmaStrategy):
 
     use_multicast: ClassVar[bool] = True
     allow_bm8_int8: ClassVar[bool] = False
+    plain_stage_cap: ClassVar[int] = 6
+    ws_stage_cap: ClassVar[int] = 8
     ws_reuse_order: ClassVar[tuple[str, ...]] = ("none", "last_stage", "all_stages")
 
     @classmethod
@@ -195,7 +197,7 @@ class TmaMmaStrategy(BaseMmaStrategy):
             return None
 
         k_iters = math.ceil((layer.shape_k - layer.pad_shape_k) / bk)
-        top_stages = max(2, min(8, max(2, k_iters // 2) if k_iters <= 8 else k_iters))
+        top_stages = max(2, min(self.plain_stage_cap, max(2, k_iters // 2) if k_iters <= 8 else k_iters))
         tma_fields: dict[str, Any] = {}
         is_indexed = problem.gemm_type == GemmType.INDEXED
         if use_tma:
@@ -255,7 +257,7 @@ class TmaMmaStrategy(BaseMmaStrategy):
         is_moe = self._is_moe(problem)
         is_indexed = problem.gemm_type == GemmType.INDEXED
         k_iters = math.ceil((layer.shape_k - layer.pad_shape_k) / bk)
-        top_stages = max(2, min(8, k_iters))
+        top_stages = max(2, min(self.ws_stage_cap, k_iters))
         if is_indexed:
             tma_c_order: tuple[bool, ...] = (False,)
         elif is_moe:
@@ -929,17 +931,18 @@ class TmaMmaStrategy(BaseMmaStrategy):
             if evicted is not None:
                 yield evicted
 
-        for raster in self._iter_refine_rasters(
-            problem,
-            config,
-            m_groups=m_groups,
-            n_groups=n_groups,
-            multi_cast_a=multi_cast_a,
-            multi_cast_b=multi_cast_b,
-            max_dense_raster=4,
-            allow_dense_raster_one=False,
-            allowed_moe_rasters=(1, 8),
-        ):
-            raster_cfg = validate(config | {"raster_group_m": raster})
-            if raster_cfg is not None:
-                yield raster_cfg
+        if not is_moe:
+            for raster in self._iter_refine_rasters(
+                problem,
+                config,
+                m_groups=m_groups,
+                n_groups=n_groups,
+                multi_cast_a=multi_cast_a,
+                multi_cast_b=multi_cast_b,
+                max_dense_raster=4,
+                allow_dense_raster_one=False,
+                allowed_moe_rasters=(1, 8),
+            ):
+                raster_cfg = validate(config | {"raster_group_m": raster})
+                if raster_cfg is not None:
+                    yield raster_cfg

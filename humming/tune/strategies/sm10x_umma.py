@@ -661,9 +661,8 @@ class Sm10xUmmaStrategy(BaseMmaStrategy):
             seen.add(key)
             return candidate
 
-        can_flip_sk = not (is_moe and config["use_stream_k"]) and self._can_flip_stream_k_in_refine(
-            problem, config
-        )
+        allow_moe_sk_flip = problem.gemm_type == GemmType.GROUPED_CONTIGUOUS and not config["use_stream_k"]
+        can_flip_sk = (not is_moe or allow_moe_sk_flip) and self._can_flip_stream_k_in_refine(problem, config)
         if can_flip_sk:
             flipped = validate(self._apply_schedule(problem, config, not config["use_stream_k"]))
             if flipped is not None:

@@ -156,10 +156,13 @@ class Sm12xMmaStrategy(BaseMmaStrategy):
             return (1, 1)
 
         layer = problem.layer_config
+        bm = config["block_shape"][0]
         _, warp_n, warp_k = config["warp_shape"]
+        ctas = config.get("num_ctas_per_sm", 1)
         is_plain_mxfp8 = layer.mxmma_supported and layer.is_group_input_scale and layer.a_dtype.num_bits == 8
         should_cap_unroll = is_plain_mxfp8 and (warp_k == 64 or warp_n == 64)
-        unroll = 1 if should_cap_unroll else num_stages
+        use_full_unroll = not self._is_moe(problem) and bm <= 32 and ctas == 1 and not should_cap_unroll
+        unroll = num_stages if use_full_unroll else 1
         return (unroll, unroll)
 
     def _make_tile(
@@ -645,12 +648,13 @@ class Sm12xMmaStrategy(BaseMmaStrategy):
                 yield flipped
 
         max_stages = min(8, max(2, k_iters))
-        for delta in (1, -1):
-            next_stages = config["num_stages"] + delta
-            if 2 <= next_stages <= max_stages:
-                staged = validate(self._with_num_stages(problem, config, next_stages))
-                if staged is not None:
-                    yield staged
+        if not is_moe:
+            for delta in (1, -1):
+                next_stages = config["num_stages"] + delta
+                if 2 <= next_stages <= max_stages:
+                    staged = validate(self._with_num_stages(problem, config, next_stages))
+                    if staged is not None:
+                        yield staged
 
         # Toggle per-SM CTA residency to explore higher or lower occupancy.
         for delta in (1, -1):
@@ -701,21 +705,25 @@ class Sm12xMmaStrategy(BaseMmaStrategy):
             and layer.a_dtype.num_bits == 8
         )
         should_cap_unroll = is_plain_mxfp8 and (warp_k == 64 or warp_n == 64)
-        if not is_warp_spec and config["num_stages"] >= 3 and not should_cap_unroll:
-            alt_unrolls = (1,) if is_moe else (1, 2)
-            for alt_unroll in alt_unrolls:
-                if alt_unroll != config.get("producer_stage_unroll") or alt_unroll != config.get(
-                    "consumer_stage_unroll"
-                ):
-                    unroll_cfg = validate(
-                        config
-                        | {
-                            "producer_stage_unroll": alt_unroll,
-                            "consumer_stage_unroll": alt_unroll,
-                        }
-                    )
-                    if unroll_cfg is not None:
-                        yield unroll_cfg
+        can_flip_unroll = (
+            not is_warp_spec
+            and config["num_stages"] >= 3
+            and not should_cap_unroll
+            and problem.gemm_type != GemmType.GROUPED_MASKED
+        )
+        if can_flip_unroll:
+            current_unroll = config.get("producer_stage_unroll", 1)
+            alt_unroll = 1 if current_unroll > 1 else config["num_stages"]
+            if alt_unroll != current_unroll or alt_unroll != config.get("consumer_stage_unroll"):
+                unroll_cfg = validate(
+                    config
+                    | {
+                        "producer_stage_unroll": alt_unroll,
+                        "consumer_stage_unroll": alt_unroll,
+                    }
+                )
+                if unroll_cfg is not None:
+                    yield unroll_cfg
 
         if not is_moe and block_m >= 32:
             current_chunk_rows = config.get("output_chunk_rows", 0)
@@ -737,7 +745,7 @@ class Sm12xMmaStrategy(BaseMmaStrategy):
             if tma_a_cfg is not None:
                 yield tma_a_cfg
 
-        if self._can_flip_evict_weights(
+        if not is_moe and self._can_flip_evict_weights(
             problem, config, m_tiles=m_tiles, max_m_tiles=4, allow_disable_dense=False
         ):
             evicted = validate(config | {"evict_weights_first": not config["evict_weights_first"]})

@@ -11,6 +11,8 @@ class Sm90MmaStrategy(TmaMmaStrategy):
     architectures: ClassVar[tuple[int, ...]] = (90,)
     use_multicast: ClassVar[bool] = True
     allow_bm8_int8: ClassVar[bool] = True
+    plain_stage_cap: ClassVar[int] = 5
+    ws_stage_cap: ClassVar[int] = 6
     ws_reuse_order: ClassVar[tuple[str, ...]] = ("last_stage", "none", "all_stages")
 
     @classmethod

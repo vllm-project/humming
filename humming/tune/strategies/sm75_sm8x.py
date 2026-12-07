@@ -184,7 +184,8 @@ class Sm75Sm8xMmaStrategy(BaseMmaStrategy):
             return None
 
         k_iters = math.ceil((layer.shape_k - layer.pad_shape_k) / bk)
-        top_stages = max(2, min(6, max(2, k_iters // 2) if k_iters <= 8 else k_iters))
+        stage_cap = 5 if problem.device.sm_version == 80 else 6
+        top_stages = max(2, min(stage_cap, max(2, k_iters // 2) if k_iters <= 8 else k_iters))
 
         # Prefer the deepest pipeline that fits SMEM, using output_chunk_rows=32 only when needed.
         for num_stages in range(top_stages, 1, -1):

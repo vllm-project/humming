@@ -273,7 +273,10 @@ class Sm90WgmmaStrategy(BaseMmaStrategy):
         is_same_width = a_bits == layer.b_dtype.num_bits
         k_iters = math.ceil((layer.shape_k - layer.pad_shape_k) / bk)
         # Multi-CTA A16 RS-WGMMA achieves peak SK overlap at 4 stages (shorter drain & lower SMEM).
-        stage_cap = 4 if (a_bits == 16 and not is_same_width and ctas >= 2) else 8
+        if a_bits == 16 and not is_same_width and ctas >= 2:
+            stage_cap = 4
+        else:
+            stage_cap = 6 if use_warp_spec else 5
         top_stages = max(3, min(stage_cap, k_iters))
 
         is_moe = self._is_moe(problem)
@@ -295,7 +298,8 @@ class Sm90WgmmaStrategy(BaseMmaStrategy):
         split_issue_wait = bool(use_warp_spec and a_bits == 8 and not is_same_width and bm >= 64)
         extra_fields: dict[str, Any] = {}
         if use_warp_spec:
-            extra_fields["producer_registers"] = 24 if a_bits == 16 else 40
+            needs_indexed_producer_regs = is_indexed and bm > 64 and ctas <= 2
+            extra_fields["producer_registers"] = 40 if (a_bits != 16 or needs_indexed_producer_regs) else 24
         if use_tma and is_indexed:
             extra_fields["use_tma_a"] = False
         if layer.is_group_input_scale:
@@ -764,8 +768,14 @@ class Sm90WgmmaStrategy(BaseMmaStrategy):
             if tma_a_flipped is not None:
                 yield tma_a_flipped
 
-        if not is_moe and config.get("producer_registers") != 48:
-            producer_regs_cfg = validate(config | {"producer_registers": 48})
+        can_bump_indexed_regs = (
+            is_indexed
+            and bm > 64
+            and config["num_ctas_per_sm"] <= 2
+            and config.get("producer_registers") != 56
+        )
+        if can_bump_indexed_regs:
+            producer_regs_cfg = validate(config | {"producer_registers": 56})
             if producer_regs_cfg is not None:
                 yield producer_regs_cfg
 
@@ -890,19 +900,20 @@ class Sm90WgmmaStrategy(BaseMmaStrategy):
             if evicted is not None:
                 yield evicted
 
-        for raster in self._iter_refine_rasters(
-            problem,
-            config,
-            m_groups=m_groups,
-            n_groups=n_groups,
-            multi_cast_a=multi_cast_a,
-            multi_cast_b=multi_cast_b,
-            max_dense_raster=4,
-            allowed_moe_rasters=(1, 8),
-        ):
-            raster_cfg = validate(config | {"raster_group_m": raster})
-            if raster_cfg is not None:
-                yield raster_cfg
+        if not is_moe or problem.gemm_type == GemmType.INDEXED:
+            for raster in self._iter_refine_rasters(
+                problem,
+                config,
+                m_groups=m_groups,
+                n_groups=n_groups,
+                multi_cast_a=multi_cast_a,
+                multi_cast_b=multi_cast_b,
+                max_dense_raster=4,
+                allowed_moe_rasters=(1, 8),
+            ):
+                raster_cfg = validate(config | {"raster_group_m": raster})
+                if raster_cfg is not None:
+                    yield raster_cfg
 
 
 class Sm90H20WgmmaStrategy(Sm90WgmmaStrategy):
