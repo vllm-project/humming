@@ -145,12 +145,10 @@ def _collect_kineto_range_kernel_times(events: list, prefix: str) -> dict[str, f
 
 
 def _aggregate_sample_times(values: Sequence[float]) -> float:
-    """Aggregate valid per-sample timings, rejecting high-latency outliers."""
+    """Drop the slowest outlier (when >= 3 samples) and return the median."""
     sorted_values = sorted(values)
-    if len(sorted_values) == 1:
-        return sorted_values[0]
-    if len(sorted_values) <= 3:
-        return 0.5 * (sorted_values[0] + sorted_values[1])
+    if len(sorted_values) >= 3:
+        sorted_values = sorted_values[:-1]
     return statistics.median(sorted_values)
 
 
@@ -178,7 +176,7 @@ class CuptiBenchmark:
         prepare: Callable[[TuningProblem, dict], PreparedBenchmark],
         check: Callable[[TuningProblem, dict, object], None] | None = None,
         *,
-        samples: int = 3,
+        samples: int | None = None,
         sleep_cycles: int | None = None,
         eviction_bytes: int | None = None,
         prepare_many: Callable[[TuningProblem, list[dict]], None] | None = None,
@@ -189,7 +187,7 @@ class CuptiBenchmark:
         # without a gap. Keep the measured starting point explicit/overridable.
         if sleep_cycles is None:
             sleep_cycles = 500_000 if "B300" in current_device.name else 0
-        if samples < 1 or sleep_cycles < 0 or max_jobs_per_session < 1:
+        if (samples is not None and samples < 1) or sleep_cycles < 0 or max_jobs_per_session < 1:
             raise ValueError("samples and max_jobs_per_session must be positive and sleep_cycles nonnegative")
         # 1.25x L2 with read+write add_(1) moves 2.5x L2 of non-zero data through L2,
         # which empirically matches 4x L2 cold-cache latency while cutting flush time ~38%.
@@ -203,7 +201,8 @@ class CuptiBenchmark:
         self.prepare = prepare
         self.prepare_many = prepare_many
         self.check = check
-        self.samples = samples
+        self._explicit_samples = samples
+        self.samples = 5 if samples is None else samples
         self.sleep_cycles = sleep_cycles
         self.max_jobs_per_session = max_jobs_per_session
         self.overlap_compile = overlap_compile
@@ -369,6 +368,15 @@ class CuptiBenchmark:
             profiler.export_chrome_trace(error_path)
         return error_path
 
+    def _samples_for_chunk(
+        self,
+        chunk: list[tuple[int, list[tuple[int, tuple[WeightedScenario, ...]]]]],
+    ) -> int:
+        if self._explicit_samples is not None:
+            return self._explicit_samples
+        has_multi_scenario = any(len(scenarios) > 1 for _, jobs in chunk for _, scenarios in jobs)
+        return 4 if has_multi_scenario else 5
+
     def _measure_session_chunk(
         self,
         chunk: list[tuple[int, list[tuple[int, tuple[WeightedScenario, ...]]]]],
@@ -377,7 +385,8 @@ class CuptiBenchmark:
         record_last_samples: bool,
     ) -> None:
         activities = [torch.profiler.ProfilerActivity.CPU, torch.profiler.ProfilerActivity.CUDA]
-        minimum_samples = max(1, self.samples - 1) if self.samples <= 3 else max(1, self.samples - 2)
+        num_samples = self._samples_for_chunk(chunk)
+        minimum_samples = max(1, num_samples - 1) if num_samples <= 3 else max(1, num_samples - 2)
         max_attempts = 3
         evict_by_request = self._evict_by_request
 
@@ -402,7 +411,7 @@ class CuptiBenchmark:
                 # Let activity collection settle after the first GPU work, before
                 # issuing the samples that must have complete timestamps.
                 time.sleep(self._startup_delay)
-                for sample in range(self.samples):
+                for sample in range(num_samples):
                     for request_index, jobs in chunk:
                         should_evict = (
                             True if evict_by_request is None else evict_by_request.get(request_index, True)
@@ -429,7 +438,7 @@ class CuptiBenchmark:
                     for scenario_index in range(len(scenarios)):
                         tag_prefix = f"humming_tune/{request_index}/{config_index}/{scenario_index}"
                         scenario_timings[(request_index, config_index, scenario_index)] = [
-                            measured.get(f"{tag_prefix}/{sample}", 0.0) for sample in range(self.samples)
+                            measured.get(f"{tag_prefix}/{sample}", 0.0) for sample in range(num_samples)
                         ]
             if any(value <= 0 for values in scenario_timings.values() for value in values):
                 self._startup_delay = min(0.1, max(0.03, 2 * self._startup_delay))
@@ -461,7 +470,7 @@ class CuptiBenchmark:
                     # zero latency or sum only part of a multi-kernel invocation.
                     complete_indices = [sample for sample, value in enumerate(values) if value > 0]
                     complete_values = [values[sample] for sample in complete_indices]
-                    self.missing_sample_count += self.samples - len(complete_values)
+                    self.missing_sample_count += num_samples - len(complete_values)
                     scenario_median = _aggregate_sample_times(complete_values)
                     medians.append(scenario_median)
                     weighted_sum += weight * scenario_median
