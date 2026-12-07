@@ -144,6 +144,32 @@ def _collect_kineto_range_kernel_times(events: list, prefix: str) -> dict[str, f
     return _correlate_range_kernel_times(ranges_by_thread, launches, kernels)
 
 
+def _aggregate_sample_times(values: Sequence[float]) -> float:
+    """Aggregate valid per-sample timings, rejecting high-latency outliers."""
+    sorted_values = sorted(values)
+    if len(sorted_values) == 1:
+        return sorted_values[0]
+    if len(sorted_values) <= 3:
+        return 0.5 * (sorted_values[0] + sorted_values[1])
+    return statistics.median(sorted_values)
+
+
+def _needs_l2_eviction(problem: TuningProblem, l2_cache_bytes: int) -> bool:
+    """Return False when a single launch already streams >= 1.5x L2 of weight data."""
+    if l2_cache_bytes <= 0:
+        return True
+    layer = problem.layer_config
+    per_expert_bytes = (layer.shape_n * layer.shape_k * layer.b_dtype.num_bits) // 8
+    num_experts = max(1, layer.num_experts or 1)
+    if num_experts == 1:
+        active_weight_bytes = per_expert_bytes
+    else:
+        # Conservatively estimate active experts touched at shape_m under skewed routing (cv<=0.8).
+        active_experts = min(num_experts, max(1, problem.shape_m // 3))
+        active_weight_bytes = per_expert_bytes * active_experts
+    return active_weight_bytes * 2 < l2_cache_bytes * 3
+
+
 class CuptiBenchmark:
     _learned_startup_delay: float = 0.01
 
@@ -152,7 +178,7 @@ class CuptiBenchmark:
         prepare: Callable[[TuningProblem, dict], PreparedBenchmark],
         check: Callable[[TuningProblem, dict, object], None] | None = None,
         *,
-        samples: int = 5,
+        samples: int = 3,
         sleep_cycles: int | None = None,
         eviction_bytes: int | None = None,
         prepare_many: Callable[[TuningProblem, list[dict]], None] | None = None,
@@ -186,6 +212,7 @@ class CuptiBenchmark:
         self.last_estimated_clocks_mhz: dict[int, tuple[float | None, ...]] = {}
         self.missing_sample_count = 0
         self._startup_delay = CuptiBenchmark._learned_startup_delay
+        self._evict_by_request: dict[int, bool] | None = None
 
     def __call__(self, problem: TuningProblem, config: dict) -> float:
         result = self.measure_many(problem, [config])[0]
@@ -350,8 +377,9 @@ class CuptiBenchmark:
         record_last_samples: bool,
     ) -> None:
         activities = [torch.profiler.ProfilerActivity.CPU, torch.profiler.ProfilerActivity.CUDA]
-        minimum_samples = max(1, self.samples - 2)
+        minimum_samples = max(1, self.samples - 1) if self.samples <= 3 else max(1, self.samples - 2)
         max_attempts = 3
+        evict_by_request = self._evict_by_request
 
         sleep_times: dict[str, float] = {}
         scenario_timings: dict[tuple[int, int, int], list[float]] = {}
@@ -360,26 +388,30 @@ class CuptiBenchmark:
             self.eviction_buffer.add_(1)
             torch.cuda.synchronize()
             with torch.profiler.profile(activities=activities) as profiler:
-                # Prime CUPTI and instruction/descriptor caches once per job scenario
-                # without paying full L2 eviction traffic during warmup.
+                # Prime CUPTI and instruction/descriptor caches once per (request, config)
+                # without repeating warmup across every routing scenario or paying L2 eviction.
                 for request_index, jobs in chunk:
                     for config_index, scenarios in jobs:
-                        for scenario_index, (_, run) in enumerate(scenarios):
-                            if self.sleep_cycles:
-                                torch.cuda._sleep(self.sleep_cycles)
-                            tag_prefix = f"humming_tune/{request_index}/{config_index}/{scenario_index}"
-                            with torch.profiler.record_function(f"{tag_prefix}/warmup"):
-                                run()
+                        _, run = scenarios[0]
+                        if self.sleep_cycles:
+                            torch.cuda._sleep(self.sleep_cycles)
+                        tag_prefix = f"humming_tune/{request_index}/{config_index}/0"
+                        with torch.profiler.record_function(f"{tag_prefix}/warmup"):
+                            run()
                 torch.cuda.synchronize()
                 # Let activity collection settle after the first GPU work, before
                 # issuing the samples that must have complete timestamps.
                 time.sleep(self._startup_delay)
                 for sample in range(self.samples):
                     for request_index, jobs in chunk:
+                        should_evict = (
+                            True if evict_by_request is None else evict_by_request.get(request_index, True)
+                        )
                         offset = sample % len(jobs)
                         for config_index, scenarios in jobs[offset:] + jobs[:offset]:
                             for scenario_index, (_, run) in enumerate(scenarios):
-                                self.eviction_buffer.add_(1)
+                                if should_evict:
+                                    self.eviction_buffer.add_(1)
                                 tag_suffix = f"{request_index}/{config_index}/{scenario_index}/{sample}"
                                 if self.sleep_cycles:
                                     with torch.profiler.record_function(f"humming_clock/{tag_suffix}"):
@@ -430,7 +462,7 @@ class CuptiBenchmark:
                     complete_indices = [sample for sample, value in enumerate(values) if value > 0]
                     complete_values = [values[sample] for sample in complete_indices]
                     self.missing_sample_count += self.samples - len(complete_values)
-                    scenario_median = statistics.median(complete_values)
+                    scenario_median = _aggregate_sample_times(complete_values)
                     medians.append(scenario_median)
                     weighted_sum += weight * scenario_median
                     if record_last_samples and scenario_index == 0:
@@ -594,7 +626,14 @@ class CuptiBenchmark:
                             chunk_scenario_count += sum(len(scenarios) for _, scenarios in jobs)
 
                     if chunk:
-                        self._measure_session_chunk(chunk, all_results, record_last_samples=False)
+                        self._evict_by_request = {
+                            req_idx: _needs_l2_eviction(requests[req_idx][0], current_device.l2_cache_size)
+                            for req_idx, _ in chunk
+                        }
+                        try:
+                            self._measure_session_chunk(chunk, all_results, record_last_samples=False)
+                        finally:
+                            self._evict_by_request = None
             except BaseException:
                 for pending_future in in_flight:
                     pending_future.cancel()
@@ -655,5 +694,12 @@ class CuptiBenchmark:
 
         record_last_samples = len(requests) == 1
         for chunk in chunks:
-            self._measure_session_chunk(chunk, all_results, record_last_samples=record_last_samples)
+            self._evict_by_request = {
+                req_idx: _needs_l2_eviction(requests[req_idx][0], current_device.l2_cache_size)
+                for req_idx, _ in chunk
+            }
+            try:
+                self._measure_session_chunk(chunk, all_results, record_last_samples=record_last_samples)
+            finally:
+                self._evict_by_request = None
         return all_results
