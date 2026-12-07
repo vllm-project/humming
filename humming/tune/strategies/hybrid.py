@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import math
 from collections.abc import Iterable, Iterator
 from typing import Any, ClassVar
 
@@ -56,7 +57,10 @@ def _interleave_by_share(
 
     p_idx = 0
     s_idx = 0
-    s_acc = 0.0
+    # Center the initial phase at 0.5 so primary always takes rank #1 and
+    # secondary slots are evenly centered (e.g. 2/3 -> MFM MFM -> 4+2 at K=6,
+    # 3/4 -> MFMMM -> 4+1 at K=5, 1/2 -> FMFMFM -> 3+3 at K=6).
+    s_acc = 0.5 - 1e-9
     total = len(primary) + len(secondary)
     for _ in range(total):
         if p_idx >= len(primary):
@@ -108,8 +112,34 @@ class BlendedBackendStrategy(Strategy):
     def _mma_share(self, problem: TuningProblem) -> float:
         raise NotImplementedError
 
+    blended_limit_multiplier: ClassVar[float] = 1.5
+
     def is_applicable(self, problem: TuningProblem) -> bool:
         return self.fast_strategy.is_applicable(problem) or self.mma_strategy.is_applicable(problem)
+
+    def candidate_limit(self, problem: TuningProblem, base_limit: int) -> int:
+        has_fast = self.fast_strategy.is_applicable(problem)
+        has_mma = self.mma_strategy.is_applicable(problem)
+        if not (has_fast and has_mma) or base_limit <= 0:
+            return base_limit
+
+        share = self._mma_share(problem)
+        if share <= 0.0 or share >= 1.0:
+            return base_limit
+
+        max_total = max(base_limit, math.ceil(base_limit * self.blended_limit_multiplier))
+        secondary_share = 1.0 - share if share > 0.5 else share
+        p_count = 0
+        s_count = 0
+        s_acc = 0.5 - 1e-9
+        while p_count < base_limit and s_count < base_limit and (p_count + s_count) < max_total:
+            s_acc += secondary_share
+            if s_acc >= 1.0 - 1e-9:
+                s_acc -= 1.0
+                s_count += 1
+            else:
+                p_count += 1
+        return p_count + s_count
 
     def propose(self, problem: TuningProblem) -> Iterator[dict[str, Any]]:
         has_fast = self.fast_strategy.is_applicable(problem)
