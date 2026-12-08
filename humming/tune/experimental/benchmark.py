@@ -156,6 +156,7 @@ def _aggregate_drift_normalized(
     config_indices: Sequence[int],
     values_by_config: dict[int, list[float]],
     minimum_samples: int,
+    sleep_by_config: dict[int, list[float]] | None = None,
 ) -> dict[int, float]:
     """Cancel common GPU clock drift across samples by per-sample geomean normalization."""
     if len(config_indices) < 2:
@@ -175,6 +176,25 @@ def _aggregate_drift_normalized(
             cfg_idx: _aggregate_sample_times([v for v in values_by_config[cfg_idx] if v > 0])
             for cfg_idx in config_indices
         }
+
+    # Drop samples where GPU SM clock stepped >5% mid-sample across configs
+    # (detected via the pre-kernel sleep probe), keeping at least 2 samples.
+    if sleep_by_config is not None and len(shared_samples) > 2:
+        spread_by_sample: list[tuple[float, int]] = []
+        for sample in shared_samples:
+            sleeps = [sleep_by_config[cfg_idx][sample] for cfg_idx in config_indices]
+            if all(val > 0 for val in sleeps):
+                spread = max(sleeps) / min(sleeps)
+            else:
+                spread = 1.0
+            spread_by_sample.append((spread, sample))
+        stable_samples = [sample for spread, sample in spread_by_sample if spread <= 1.05]
+        if len(stable_samples) >= 2:
+            shared_samples = stable_samples
+        else:
+            spread_by_sample.sort()
+            keep_count = max(2, len(spread_by_sample) // 2)
+            shared_samples = [sample for _, sample in spread_by_sample[:keep_count]]
 
     scales: dict[int, float] = {}
     for sample in shared_samples:
@@ -202,13 +222,19 @@ class CuptiBenchmark:
         eviction_bytes: int | None = None,
         prepare_many: Callable[[TuningProblem, list[dict]], None] | None = None,
         max_jobs_per_session: int = 256,
-        overlap_compile: bool = True,
+        overlap_compile: bool | None = None,
     ):
         # B300 cold-cache UMMA validation showed repeatable power-cap throttling
         # without a longer gap; other GPUs still need a brief ~10-15us drain gap
         # after L2 eviction so writebacks do not collide with sub-25us GEMMs.
         if sleep_cycles is None:
             sleep_cycles = 500_000 if "B300" in current_device.name else 25_000
+        if overlap_compile is None:
+            # Integrated unified-memory GPUs (e.g. GB10 / Orin) share DRAM bandwidth
+            # between CPU nvcc/ptxas workers and GPU GEMMs, so compile overlap injects
+            # memory-contention spikes into kernel timings.
+            props = torch.cuda.get_device_properties(torch.cuda.current_device())
+            overlap_compile = not bool(getattr(props, "is_integrated", False))
         if (samples is not None and samples < 1) or sleep_cycles < 0 or max_jobs_per_session < 1:
             raise ValueError("samples and max_jobs_per_session must be positive and sleep_cycles nonnegative")
         minimum_bytes = max(64 * 1024 * 1024, (5 * current_device.l2_cache_size + 3) // 4)
@@ -482,7 +508,26 @@ class CuptiBenchmark:
                         cfg_idx: scenario_timings[(request_index, cfg_idx, scenario_index)]
                         for cfg_idx in config_indices
                     }
-                    agg = _aggregate_drift_normalized(config_indices, values_by_config, minimum_samples)
+                    sleep_by_config = (
+                        {
+                            cfg_idx: [
+                                sleep_times.get(
+                                    f"humming_clock/{request_index}/{cfg_idx}/{scenario_index}/{sample}",
+                                    0.0,
+                                )
+                                for sample in range(num_samples)
+                            ]
+                            for cfg_idx in config_indices
+                        }
+                        if self.sleep_cycles
+                        else None
+                    )
+                    agg = _aggregate_drift_normalized(
+                        config_indices,
+                        values_by_config,
+                        minimum_samples,
+                        sleep_by_config=sleep_by_config,
+                    )
                     for cfg_idx in config_indices:
                         scenario_medians_by_config[cfg_idx].append(agg[cfg_idx])
 
