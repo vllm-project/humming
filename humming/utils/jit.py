@@ -25,6 +25,7 @@ def get_native_artifact_name(component: str) -> str:
         "launcher": "humming_launcher.dll" if IS_WINDOWS else "libhumming_launcher.so",
         "cubin_patcher": "cubinpatch.dll" if IS_WINDOWS else "libcubinpatch.so",
         "device_info": "_device_info.pyd" if IS_WINDOWS else "_device_info.abi3.so",
+        "cupti_profiler": "_cupti_profiler.pyd" if IS_WINDOWS else "_cupti_profiler.so",
         "nvrtc_compile": "nvrtc_compile.exe" if IS_WINDOWS else "nvrtc_compile",
     }[component]
 

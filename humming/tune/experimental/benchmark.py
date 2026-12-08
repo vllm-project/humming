@@ -1,15 +1,12 @@
-import bisect
 import json
 import math
 import os
 import statistics
-import tempfile
 import time
 from collections import defaultdict, deque
 from collections.abc import Callable, Sequence
 from concurrent.futures import FIRST_COMPLETED, Future, ThreadPoolExecutor, wait
 from enum import Enum
-from pathlib import Path
 from typing import Any
 
 import torch
@@ -18,6 +15,7 @@ from humming.device import current_device
 from humming.kernel.humming import HummingKernel
 from humming.tune.candidate import TuningProblem
 from humming.tune.experimental.search import CandidateRejected
+from humming.utils.benchmark import CuptiSession
 from humming.utils.cpu import get_parallel_build_workers
 
 __all__ = ["CuptiBenchmark"]
@@ -46,102 +44,6 @@ def _normalize_prepared_scenarios(prepared: PreparedBenchmark) -> tuple[Weighted
             raise ValueError("scenario runner must be callable")
         scenarios.append((float(weight), runner))
     return tuple(scenarios)
-
-
-def _correlate_range_kernel_times(
-    ranges_by_thread: dict[Any, list[tuple[int | float, int | float, str]]],
-    launches: list[tuple[Any, int | float, int, str]],
-    kernels: list[tuple[int, float]],
-) -> dict[str, float]:
-    timings: dict[str, float] = {}
-    start_indices: dict[Any, list[int | float]] = {}
-    for thread_key, ranges in ranges_by_thread.items():
-        ranges.sort(key=lambda item: item[0])
-        start_indices[thread_key] = [item[0] for item in ranges]
-        for _, _, region_name in ranges:
-            timings[region_name] = 0.0
-
-    correlations: dict[int, str] = {}
-    expected: dict[str, set[int]] = defaultdict(set)
-    for thread_key, timestamp, correlation, event_name in launches:
-        thread_starts = start_indices.get(thread_key)
-        if thread_starts is None:
-            continue
-        index = bisect.bisect_right(thread_starts, timestamp) - 1
-        if index < 0:
-            continue
-        _, region_end, region_name = ranges_by_thread[thread_key][index]
-        if timestamp >= region_end:
-            continue
-        correlations[correlation] = region_name
-        if "Launch" in event_name and "Kernel" in event_name:
-            expected[region_name].add(correlation)
-
-    recorded: set[int] = set()
-    for correlation, duration_ms in kernels:
-        region_name = correlations.get(correlation)
-        if region_name is not None:
-            timings[region_name] += duration_ms
-            recorded.add(correlation)
-
-    for region_name, identifiers in expected.items():
-        if not identifiers.issubset(recorded):
-            timings[region_name] = 0.0
-    return timings
-
-
-def _collect_range_kernel_times(trace: dict, prefix: str) -> dict[str, float]:
-    ranges_by_thread: dict[tuple[Any, Any], list[tuple[int | float, int | float, str]]] = defaultdict(list)
-    launches: list[tuple[tuple[Any, Any], int | float, int, str]] = []
-    kernels: list[tuple[int, float]] = []
-    for event in trace["traceEvents"]:
-        category = event.get("cat")
-        if category == "user_annotation" and event["name"].startswith(prefix):
-            thread_key = (event.get("pid"), event.get("tid"))
-            start = event["ts"]
-            ranges_by_thread[thread_key].append((start, start + event["dur"], event["name"]))
-        elif category in ("cuda_runtime", "cuda_driver"):
-            correlation = event.get("args", {}).get("correlation")
-            if correlation is not None:
-                thread_key = (event.get("pid"), event.get("tid"))
-                launches.append((thread_key, event["ts"], correlation, event["name"]))
-        elif category == "kernel":
-            correlation = event.get("args", {}).get("correlation")
-            if correlation is not None:
-                kernels.append((correlation, event["dur"] / 1000))
-    return _correlate_range_kernel_times(ranges_by_thread, launches, kernels)
-
-
-def _get_kineto_events(profiler) -> list | None:
-    inner = getattr(profiler, "profiler", None)
-    kineto_results = getattr(inner, "kineto_results", None)
-    if kineto_results is None:
-        return None
-    events = kineto_results.events()
-    if not events or not hasattr(events[0], "activity_type"):
-        return None
-    return events
-
-
-def _collect_kineto_range_kernel_times(events: list, prefix: str) -> dict[str, float]:
-    ranges_by_thread: dict[int, list[tuple[int | float, int | float, str]]] = defaultdict(list)
-    launches: list[tuple[int, int | float, int, str]] = []
-    kernels: list[tuple[int, float]] = []
-    for event in events:
-        activity = event.activity_type()
-        if activity == "user_annotation":
-            name = event.name()
-            if name.startswith(prefix):
-                ranges_by_thread[event.start_thread_id()].append((event.start_ns(), event.end_ns(), name))
-        elif activity in ("cuda_runtime", "cuda_driver"):
-            correlation = event.correlation_id()
-            if correlation:
-                launches.append((event.start_thread_id(), event.start_ns(), correlation, event.name()))
-        elif activity == "kernel":
-            correlation = event.correlation_id()
-            if correlation:
-                kernels.append((correlation, event.duration_ns() / 1_000_000))
-    return _correlate_range_kernel_times(ranges_by_thread, launches, kernels)
 
 
 def _aggregate_sample_times(values: Sequence[float]) -> float:
@@ -210,8 +112,6 @@ def _aggregate_drift_normalized(
 
 
 class CuptiBenchmark:
-    _learned_startup_delay: float = 0.01
-
     def __init__(
         self,
         prepare: Callable[[TuningProblem, dict], PreparedBenchmark],
@@ -254,7 +154,6 @@ class CuptiBenchmark:
         self.last_scenario_medians_ms: dict[int, tuple[float, ...]] = {}
         self.last_estimated_clocks_mhz: dict[int, tuple[float | None, ...]] = {}
         self.missing_sample_count = 0
-        self._startup_delay = CuptiBenchmark._learned_startup_delay
 
     def __call__(self, problem: TuningProblem, config: dict) -> float:
         result = self.measure_many(problem, [config])[0]
@@ -374,43 +273,6 @@ class CuptiBenchmark:
                 jobs.append((config_index, scenarios))
         return jobs
 
-    def _extract_session_timings(
-        self,
-        profiler,
-        *,
-        record_last_samples: bool,
-    ) -> tuple[dict[str, float], dict[str, float], dict | None]:
-        should_collect_clocks = record_last_samples and bool(self.sleep_cycles)
-        kineto_events = _get_kineto_events(profiler)
-        if kineto_events is not None:
-            measured = _collect_kineto_range_kernel_times(kineto_events, "humming_tune/")
-            sleep_times = (
-                _collect_kineto_range_kernel_times(kineto_events, "humming_clock/")
-                if should_collect_clocks
-                else {}
-            )
-            return measured, sleep_times, None
-
-        with tempfile.TemporaryDirectory(prefix="humming-cupti-") as directory:
-            path = Path(directory) / "trace.json"
-            profiler.export_chrome_trace(str(path))
-            trace = json.loads(path.read_text())
-        measured = _collect_range_kernel_times(trace, "humming_tune/")
-        sleep_times = _collect_range_kernel_times(trace, "humming_clock/") if should_collect_clocks else {}
-        return measured, sleep_times, trace
-
-    @staticmethod
-    def _save_diagnostic_trace(profiler, trace: dict | None) -> str:
-        with tempfile.NamedTemporaryFile(
-            mode="w", prefix="humming-cupti-error-", suffix=".json", delete=False
-        ) as file:
-            error_path = file.name
-        if trace is not None:
-            Path(error_path).write_text(json.dumps(trace))
-        else:
-            profiler.export_chrome_trace(error_path)
-        return error_path
-
     @staticmethod
     def _estimate_min_kernel_us(problem: TuningProblem) -> float:
         """Lower-bound kernel duration in microseconds from DRAM traffic and Tensor Core FLOPs."""
@@ -450,10 +312,10 @@ class CuptiBenchmark:
         chunk: list[tuple[int, list[tuple[int, tuple[WeightedScenario, ...]]]]],
         all_results: list[list[float | CandidateRejected]],
         *,
+        session: CuptiSession,
         record_last_samples: bool,
         requests: list[tuple[TuningProblem, list[dict]]] | None = None,
     ) -> None:
-        activities = [torch.profiler.ProfilerActivity.CPU, torch.profiler.ProfilerActivity.CUDA]
         samples_by_request: dict[int, int] = {}
         min_samples_by_request: dict[int, int] = {}
         for request_index, jobs in chunk:
@@ -463,73 +325,67 @@ class CuptiBenchmark:
             min_samples_by_request[request_index] = (
                 max(1, req_samples - 1) if req_samples <= 3 else max(1, req_samples - 2)
             )
-        max_attempts = 3
 
-        sleep_times: dict[str, float] = {}
-        scenario_timings: dict[tuple[int, int, int], list[float]] = {}
+        self.eviction_buffer.zero_()
+        # Prime instruction/descriptor caches once per (request, config) outside tags.
+        for _, jobs in chunk:
+            for _, scenarios in jobs:
+                _, run = scenarios[0]
+                if self.sleep_cycles:
+                    torch.cuda._sleep(self.sleep_cycles)
+                run()
+        torch.cuda.synchronize()
+        session.flush()
 
-        for attempt in range(max_attempts):
-            self.eviction_buffer.zero_()
-            torch.cuda.synchronize()
-            with torch.profiler.profile(activities=activities) as profiler:
-                # Prime CUPTI and instruction/descriptor caches once per (request, config)
-                # without repeating warmup across every routing scenario or paying L2 eviction.
-                for request_index, jobs in chunk:
-                    for config_index, scenarios in jobs:
-                        _, run = scenarios[0]
+        next_tag_id = 1
+        kernel_tags: dict[tuple[int, int, int, int], int] = {}
+        clock_tags: dict[tuple[int, int, int, int], int] = {}
+        for request_index, jobs in chunk:
+            req_samples = samples_by_request[request_index]
+            for sample in range(req_samples):
+                offset = sample % len(jobs)
+                for config_index, scenarios in jobs[offset:] + jobs[:offset]:
+                    for scenario_index, (_, run) in enumerate(scenarios):
+                        self.eviction_buffer.zero_()
+                        key = (request_index, config_index, scenario_index, sample)
                         if self.sleep_cycles:
-                            torch.cuda._sleep(self.sleep_cycles)
-                        tag_prefix = f"humming_tune/{request_index}/{config_index}/0"
-                        with torch.profiler.record_function(f"{tag_prefix}/warmup"):
+                            clock_tag = next_tag_id
+                            next_tag_id += 1
+                            clock_tags[key] = clock_tag
+                            session.push_tag(clock_tag)
+                            try:
+                                torch.cuda._sleep(self.sleep_cycles)
+                            finally:
+                                session.pop_tag()
+                        kernel_tag = next_tag_id
+                        next_tag_id += 1
+                        kernel_tags[key] = kernel_tag
+                        session.push_tag(kernel_tag)
+                        try:
                             run()
-                torch.cuda.synchronize()
-                # Let activity collection settle after the first GPU work, before
-                # issuing the samples that must have complete timestamps.
-                time.sleep(self._startup_delay)
-                for request_index, jobs in chunk:
-                    req_samples = samples_by_request[request_index]
-                    for sample in range(req_samples):
-                        offset = sample % len(jobs)
-                        for config_index, scenarios in jobs[offset:] + jobs[:offset]:
-                            for scenario_index, (_, run) in enumerate(scenarios):
-                                self.eviction_buffer.zero_()
-                                tag_suffix = f"{request_index}/{config_index}/{scenario_index}/{sample}"
-                                if self.sleep_cycles:
-                                    with torch.profiler.record_function(f"humming_clock/{tag_suffix}"):
-                                        torch.cuda._sleep(self.sleep_cycles)
-                                with torch.profiler.record_function(f"humming_tune/{tag_suffix}"):
-                                    run()
-                torch.cuda.synchronize()
+                        finally:
+                            session.pop_tag()
+        torch.cuda.synchronize()
+        measured = session.flush()
 
-            measured, sleep_times, trace = self._extract_session_timings(
-                profiler, record_last_samples=record_last_samples
-            )
-            scenario_timings = {}
-            for request_index, jobs in chunk:
-                req_samples = samples_by_request[request_index]
-                for config_index, scenarios in jobs:
-                    for scenario_index in range(len(scenarios)):
-                        tag_prefix = f"humming_tune/{request_index}/{config_index}/{scenario_index}"
-                        scenario_timings[(request_index, config_index, scenario_index)] = [
-                            measured.get(f"{tag_prefix}/{sample}", 0.0) for sample in range(req_samples)
-                        ]
-            if any(value <= 0 for values in scenario_timings.values() for value in values):
-                self._startup_delay = min(0.1, max(0.03, 2 * self._startup_delay))
-                CuptiBenchmark._learned_startup_delay = max(
-                    CuptiBenchmark._learned_startup_delay, self._startup_delay
-                )
+        scenario_timings: dict[tuple[int, int, int], list[float]] = {}
+        for request_index, jobs in chunk:
+            req_samples = samples_by_request[request_index]
+            for config_index, scenarios in jobs:
+                for scenario_index in range(len(scenarios)):
+                    scenario_timings[(request_index, config_index, scenario_index)] = [
+                        measured.get(kernel_tags[(request_index, config_index, scenario_index, sample)], 0.0)
+                        for sample in range(req_samples)
+                    ]
 
-            has_sufficient_samples = all(
-                sum(1 for value in values if value > 0) >= min_samples_by_request[req_idx]
-                for (req_idx, _, _), values in scenario_timings.items()
+        has_sufficient_samples = all(
+            sum(1 for value in values if value > 0) >= min_samples_by_request[req_idx]
+            for (req_idx, _, _), values in scenario_timings.items()
+        )
+        if not has_sufficient_samples:
+            raise RuntimeError(
+                "CUPTI session did not record correlated GPU timestamps for all benchmarked kernels"
             )
-            if has_sufficient_samples:
-                break
-            if attempt + 1 == max_attempts:
-                error_path = self._save_diagnostic_trace(profiler, trace)
-                raise RuntimeError(
-                    f"CUPTI trace lacks correlated GPU timestamps; diagnostic trace: {error_path}"
-                )
 
         for request_index, jobs in chunk:
             req_samples = samples_by_request[request_index]
@@ -548,8 +404,8 @@ class CuptiBenchmark:
                     sleep_by_config = (
                         {
                             cfg_idx: [
-                                sleep_times.get(
-                                    f"humming_clock/{request_index}/{cfg_idx}/{scenario_index}/{sample}",
+                                measured.get(
+                                    clock_tags[(request_index, cfg_idx, scenario_index, sample)],
                                     0.0,
                                 )
                                 for sample in range(req_samples)
@@ -574,9 +430,6 @@ class CuptiBenchmark:
                 medians: list[float] = []
                 for scenario_index, (weight, _) in enumerate(scenarios):
                     values = scenario_timings[(request_index, config_index, scenario_index)]
-                    # Some CUPTI versions truncate the start of a trace even after
-                    # priming. Discard incomplete invocations, never count them as
-                    # zero latency or sum only part of a multi-kernel invocation.
                     complete_indices = [sample for sample, value in enumerate(values) if value > 0]
                     complete_values = [values[sample] for sample in complete_indices]
                     self.missing_sample_count += req_samples - len(complete_values)
@@ -592,10 +445,8 @@ class CuptiBenchmark:
                         self.last_samples_ms[config_index] = tuple(complete_values)
                         clocks = []
                         for sample in complete_indices:
-                            clock_key = (
-                                f"humming_clock/{request_index}/{config_index}/{scenario_index}/{sample}"
-                            )
-                            elapsed = sleep_times.get(clock_key, 0.0)
+                            clock_tag = clock_tags.get((request_index, config_index, scenario_index, sample))
+                            elapsed = measured.get(clock_tag, 0.0) if clock_tag is not None else 0.0
                             clocks.append(self.sleep_cycles / (elapsed * 1000) if elapsed > 0 else None)
                         self.last_estimated_clocks_mhz[config_index] = tuple(clocks)
                 if record_last_samples:
@@ -640,6 +491,7 @@ class CuptiBenchmark:
         self,
         requests: list[tuple[TuningProblem, list[dict]]],
         all_results: list[list[float | CandidateRejected]],
+        session: CuptiSession,
     ) -> bool:
         """Stream GPU measurement chunks as background CPU compilations finish.
 
@@ -750,7 +602,11 @@ class CuptiBenchmark:
 
                     if chunk:
                         self._measure_session_chunk(
-                            chunk, all_results, record_last_samples=False, requests=requests
+                            chunk,
+                            all_results,
+                            session=session,
+                            record_last_samples=False,
+                            requests=requests,
                         )
             except BaseException:
                 for pending_future in in_flight:
@@ -762,11 +618,6 @@ class CuptiBenchmark:
     def measure_many_problems(
         self, requests: list[tuple[TuningProblem, list[dict]]]
     ) -> list[list[float | CandidateRejected]]:
-        if torch.cuda.is_current_stream_capturing():
-            raise RuntimeError("autotuning must run outside CUDA graph capture")
-        if torch.profiler.ProfilerActivity.CUDA not in torch.profiler.supported_activities():
-            raise RuntimeError("CUPTI/Kineto CUDA profiling is unavailable; no timing fallback is used")
-
         all_results: list[list[float | CandidateRejected]] = [
             [CandidateRejected("not measured") for _ in configs] for _, configs in requests
         ]
@@ -774,45 +625,50 @@ class CuptiBenchmark:
         self.last_scenario_medians_ms = {}
         self.last_estimated_clocks_mhz = {}
 
-        can_overlap = self.overlap_compile and self.prepare_many is not None and len(requests) > 1
-        if can_overlap and self._measure_with_overlapped_compile(requests, all_results):
-            return all_results
+        with CuptiSession() as session:
+            can_overlap = self.overlap_compile and self.prepare_many is not None and len(requests) > 1
+            if can_overlap and self._measure_with_overlapped_compile(requests, all_results, session):
+                return all_results
 
-        self._compile_requests(requests)
+            self._compile_requests(requests)
 
-        prepared_requests: list[tuple[int, list[tuple[int, tuple[WeightedScenario, ...]]]]] = []
-        for request_index, (problem, configs) in enumerate(requests):
-            jobs = self._prepare_request_jobs(request_index, problem, configs, all_results)
-            if jobs:
-                prepared_requests.append((request_index, jobs))
+            prepared_requests: list[tuple[int, list[tuple[int, tuple[WeightedScenario, ...]]]]] = []
+            for request_index, (problem, configs) in enumerate(requests):
+                jobs = self._prepare_request_jobs(request_index, problem, configs, all_results)
+                if jobs:
+                    prepared_requests.append((request_index, jobs))
 
-        if not prepared_requests:
-            return all_results
+            if not prepared_requests:
+                return all_results
 
-        max_scenarios_per_session = self._max_scenarios_per_session()
-        chunks: list[list[tuple[int, list[tuple[int, tuple[WeightedScenario, ...]]]]]] = []
-        current_chunk: list[tuple[int, list[tuple[int, tuple[WeightedScenario, ...]]]]] = []
-        current_job_count = 0
-        current_scenario_count = 0
-        for item in prepared_requests:
-            job_count = len(item[1])
-            scenario_count = sum(len(scenarios) for _, scenarios in item[1])
-            exceeds_jobs = current_job_count + job_count > self.max_jobs_per_session
-            exceeds_scenarios = current_scenario_count + scenario_count > max_scenarios_per_session
-            if current_chunk and (exceeds_jobs or exceeds_scenarios):
+            max_scenarios_per_session = self._max_scenarios_per_session()
+            chunks: list[list[tuple[int, list[tuple[int, tuple[WeightedScenario, ...]]]]]] = []
+            current_chunk: list[tuple[int, list[tuple[int, tuple[WeightedScenario, ...]]]]] = []
+            current_job_count = 0
+            current_scenario_count = 0
+            for item in prepared_requests:
+                job_count = len(item[1])
+                scenario_count = sum(len(scenarios) for _, scenarios in item[1])
+                exceeds_jobs = current_job_count + job_count > self.max_jobs_per_session
+                exceeds_scenarios = current_scenario_count + scenario_count > max_scenarios_per_session
+                if current_chunk and (exceeds_jobs or exceeds_scenarios):
+                    chunks.append(current_chunk)
+                    current_chunk = []
+                    current_job_count = 0
+                    current_scenario_count = 0
+                current_chunk.append(item)
+                current_job_count += job_count
+                current_scenario_count += scenario_count
+            if current_chunk:
                 chunks.append(current_chunk)
-                current_chunk = []
-                current_job_count = 0
-                current_scenario_count = 0
-            current_chunk.append(item)
-            current_job_count += job_count
-            current_scenario_count += scenario_count
-        if current_chunk:
-            chunks.append(current_chunk)
 
-        record_last_samples = len(requests) == 1
-        for chunk in chunks:
-            self._measure_session_chunk(
-                chunk, all_results, record_last_samples=record_last_samples, requests=requests
-            )
+            record_last_samples = len(requests) == 1
+            for chunk in chunks:
+                self._measure_session_chunk(
+                    chunk,
+                    all_results,
+                    session=session,
+                    record_last_samples=record_last_samples,
+                    requests=requests,
+                )
         return all_results
