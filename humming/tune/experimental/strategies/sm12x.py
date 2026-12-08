@@ -301,31 +301,42 @@ class Sm12xMmaStrategy(BaseMmaStrategy):
         is_int4_fast_ws = (
             is_moe and a_bits == 4 and bm == 8 and bn >= 128 and ctas >= 2 and self._moe_tpe(problem) <= 12.0
         )
+        is_bw_starved = (
+            device.memory_bandwidth_gbps > 0.0 and (device.memory_bandwidth_gbps / device.num_sms) < 7.0
+        )
         is_decode_ws = (
             use_ws
             and not is_int4_fast_ws
             and (bm <= 16 or (bn == 64 and math_warps <= 4) or (not is_native and math_warps <= 4))
         )
-        ws_tc_scale = (1.10 if is_decode_ws else 0.92) if use_ws else 1.0
+        if use_ws:
+            if is_decode_ws:
+                ws_tc_scale = 1.03 if is_native else 1.10
+                load_eff = 0.98 if is_native else 1.12
+            elif not is_native and bm < 64:
+                # WNA16 at small/medium bm has high dequant ALU work; avoid over-rewarding WS.
+                ws_tc_scale = 0.98
+                load_eff = 0.92
+            else:
+                ws_tc_scale = 0.94
+                load_eff = 0.84
+        elif use_tma:
+            ws_tc_scale = 1.0
+            if is_moe:
+                load_eff = 0.90 if is_bw_starved else 0.95
+            else:
+                load_eff = 0.94 if (is_bw_starved and mma_type == "mxmma") else 1.08
+        else:
+            ws_tc_scale = 1.0
+            load_eff = 1.0
+
         tc_warp_eff = warp_eff * accum_pressure * ws_tc_scale
-        is_bw_starved = (
-            device.memory_bandwidth_gbps > 0.0 and (device.memory_bandwidth_gbps / device.num_sms) < 7.0
-        )
         iter_mult = 1.0
         if is_moe and not is_bw_starved:
             if bm >= 192 and bn == 64:
                 iter_mult *= 1.40
             elif bm >= 160 and bn <= 128:
                 iter_mult *= 1.18
-        if use_ws:
-            load_eff = 1.15 if is_decode_ws else 0.80
-        elif use_tma:
-            if is_moe:
-                load_eff = 0.90 if is_bw_starved else 0.95
-            else:
-                load_eff = 0.94 if (is_bw_starved and mma_type == "mxmma") else 1.16
-        else:
-            load_eff = 1.0
 
         extra_iter_clk = 0.0
         if k_ratio >= 4.0 and (bm >= 32 or has_partial):
@@ -334,7 +345,7 @@ class Sm12xMmaStrategy(BaseMmaStrategy):
         if has_partial and scale_group > 0 and bk < scale_group:
             extra_iter_clk += 95.0
         if is_decode_ws:
-            extra_iter_clk += 95.0
+            extra_iter_clk += 40.0 if is_native else 95.0
         split_k_epilogue = 0.0
         is_emulated_i4_split_k = is_int4_a and bn == 64
         if is_moe and ((warps_k >= 4 and shape_n > 512) or warps_k >= 8) and not is_emulated_i4_split_k:
@@ -342,8 +353,11 @@ class Sm12xMmaStrategy(BaseMmaStrategy):
             split_k_epilogue = 240.0 * (warps_k - 2)
 
         tma_epilogue = 160.0 if (is_moe and not use_tma_c) else 220.0
+        decode_ws_epilogue = 300.0 if is_native else 440.0
         epilogue_base = (
-            (480.0 if is_decode_ws else 240.0) if use_ws else (tma_epilogue if use_tma else 150.0)
+            (decode_ws_epilogue if is_decode_ws else 240.0)
+            if use_ws
+            else (tma_epilogue if use_tma else 150.0)
         ) + split_k_epilogue
         if is_moe:
             eff_bm_tc = float(round_up(bm, 16)) if is_int4_a else float(max(bm, 8))
@@ -611,7 +625,7 @@ class Sm12xMmaStrategy(BaseMmaStrategy):
             axis_fn=axis_fn,
             top_k=self.max_candidates,
             diverse_prefix=4,
-            axis_ratio_limit=1.40,
+            axis_ratio_limit=1.55,
             config_key_fn=eval_ctx.config_key,
         )
         yield from self._finalize_proposed_configs(problem, selected)

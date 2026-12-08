@@ -99,15 +99,23 @@ class BlendedBackendStrategy(Strategy):
     def _effective_dense_m(self, problem: TuningProblem) -> float:
         layer = problem.layer_config
         eff_n = max(1, layer.shape_n - layer.pad_shape_n)
-        # Small N <= 1024 underfills WGMMA/UMMA SM waves, extending MMA's advantage by ~2x.
-        return problem.shape_m / 2.0 if eff_n <= 1024 else float(problem.shape_m)
+        # WGMMA/UMMA require bn >= 128; narrow N underfills SM waves and extends MMA's advantage.
+        if eff_n <= 256:
+            return problem.shape_m / 4.5
+        if eff_n <= 1024:
+            return problem.shape_m / 3.0
+        return float(problem.shape_m)
 
     def _is_moe(self, problem: TuningProblem) -> bool:
         return problem.gemm_type != GemmType.DENSE and bool(problem.layer_config.num_experts)
 
     def _moe_tpe(self, problem: TuningProblem) -> float:
-        num_experts = max(1, problem.layer_config.num_experts or 1)
-        return problem.shape_m / num_experts
+        layer = problem.layer_config
+        num_experts = max(1, layer.num_experts or 1)
+        tpe = problem.shape_m / num_experts
+        eff_n = max(1, layer.shape_n - layer.pad_shape_n)
+        # Narrow-N MoE (eff_n <= 384) similarly underfills WGMMA/UMMA bn >= 128 tiles.
+        return tpe / 2.0 if eff_n <= 384 else tpe
 
     def _mma_share(self, problem: TuningProblem) -> float:
         raise NotImplementedError
@@ -205,26 +213,26 @@ class Sm90Strategy(BlendedBackendStrategy):
         if self._is_moe(problem):
             tpe = self._moe_tpe(problem)
             if is_wna16:
-                if tpe <= 8.0:
+                if tpe <= 6.0:
                     return 0.75
-                if tpe <= 16.0:
+                if tpe <= 14.0:
                     return 0.50
-                if tpe <= 40.0:
+                if tpe <= 28.0:
                     return 0.25
                 return 0.0
+            if tpe <= 2.0:
+                return 0.50
             return 0.25 if tpe <= 8.0 else 0.0
 
         eff_m = self._effective_dense_m(problem)
         if is_wna16:
             if eff_m <= 16.0:
                 return 0.75
-            if eff_m <= 32.0:
+            if eff_m <= 48.0:
                 return 2.0 / 3.0
-            if eff_m <= 64.0:
+            if eff_m <= 96.0:
                 return 0.50
-            if eff_m <= 128.0:
-                return 1.0 / 3.0
-            if eff_m <= 256.0:
+            if eff_m <= 180.0:
                 return 0.25
             return 0.0
         # Dense INT8 on H200: MMA competitive up to effM <= 64; WGMMA wins 100% above 64.
@@ -251,7 +259,9 @@ class Sm90H20Strategy(BlendedBackendStrategy):
             return 0.0
         if self._is_moe(problem):
             tpe = self._moe_tpe(problem)
-            return 0.25 if tpe <= 8.0 else 0.0
+            if tpe <= 2.0:
+                return 0.50
+            return 0.25 if tpe <= 6.0 else 0.0
 
         eff_m = self._effective_dense_m(problem)
         if eff_m <= 8.0:
@@ -280,22 +290,22 @@ class Sm10xStrategy(BlendedBackendStrategy):
         if is_wna16:
             if self._is_moe(problem):
                 tpe = self._moe_tpe(problem)
-                if tpe <= 4.0:
+                if tpe <= 5.0:
                     return 0.75
-                if tpe <= 10.0:
+                if tpe <= 12.0:
                     return 0.50
-                if tpe <= 32.0:
+                if tpe <= 20.0:
                     return 0.25
                 return 0.0
 
             eff_m = self._effective_dense_m(problem)
-            if eff_m <= 16.0:
+            if eff_m <= 24.0:
                 return 0.75
             if eff_m <= 64.0:
                 return 2.0 / 3.0
-            if eff_m <= 128.0:
+            if eff_m <= 112.0:
                 return 0.50
-            if eff_m <= 256.0:
+            if eff_m <= 180.0:
                 return 0.25
             return 0.0
 
