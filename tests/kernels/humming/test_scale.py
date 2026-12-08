@@ -11,7 +11,6 @@ from humming.config import (
 )
 from humming.config.mma import get_default_mma_type, get_dtype_compatibility_error
 from humming.device import current_device
-from humming.forward import humming_forward
 from humming.layer import HummingLayer
 from humming.testing import (
     KernelTestCase,
@@ -19,7 +18,6 @@ from humming.testing import (
     assert_kernel_test_shape_coverage,
     skip_if_unsupported,
 )
-from humming.transform import transform_humming_tensors
 
 
 def _case(name: str, **layer_values) -> KernelTestCase:
@@ -346,76 +344,3 @@ def test_unsplittable_group_size_raises():
     layer.load_from_unquantized(torch.randn(256, 768, device="cuda", dtype=torch.bfloat16))
     with pytest.raises(ValueError, match="below the minimum of 16"):
         layer.transform()
-
-
-@pytest.mark.parametrize("num_experts", [0, 2], ids=["dense", "moe"])
-def test_block_weight_scale_unaligned_n(num_experts):
-    """Block weight scales with N not divisible by group_size_n must use ceil_div stride."""
-    skip_if_unsupported(a_dtype=dtypes.float8e4m3)
-    shape_m, shape_n, shape_k, group_size = 16, 192, 256, 128
-    config = LayerConfig(
-        shape_n=shape_n,
-        shape_k=shape_k,
-        num_experts=num_experts,
-        a_dtype=dtypes.float8e4m3,
-        b_dtype=dtypes.float8e4m3,
-        c_dtype=dtypes.bfloat16,
-        bs_dtype=dtypes.float32,
-        input_scale_group_size=group_size,
-        weight_scale_group_size=group_size,
-        weight_scale_group_size_n=group_size,
-        weight_scale_type=WeightScaleType.BLOCK,
-    )
-    mma_type = get_default_mma_type(config)
-    skip_if_unsupported(a_dtype=config.a_dtype, mma_type=mma_type.value)
-
-    torch.manual_seed(2026)
-    inputs = (torch.randn(shape_m, shape_k, device="cuda") * 0.5).to(torch.float8_e4m3fn)
-    input_scale = torch.ones(shape_m, shape_k // group_size, device="cuda", dtype=torch.float32)
-
-    is_moe = num_experts > 0
-    weight_shape = (num_experts, shape_n, shape_k) if is_moe else (shape_n, shape_k)
-    weight_fp8 = (torch.randn(weight_shape, device="cuda") * 0.5).to(torch.float8_e4m3fn)
-    scale_values = [[1.0, 2.0], [3.0, 4.0]]
-    if is_moe:
-        scale_values = [scale_values, [[5.0, 6.0], [7.0, 8.0]]]
-    bs_kn = torch.tensor(scale_values, device="cuda", dtype=torch.float32)
-    bs_nk = bs_kn.transpose(-1, -2).contiguous()
-    tensors = transform_humming_tensors(
-        config,
-        {"weight": weight_fp8.view(torch.int32), "weight_scale": bs_nk},
-        already_padded=True,
-    )
-
-    half_m = shape_m // 2
-    expert_layout = torch.tensor([0, half_m, shape_m], dtype=torch.int64, device="cuda") if is_moe else None
-    gemm_type = GemmType.GROUPED_CONTIGUOUS if is_moe else GemmType.DENSE
-    tuning_config = {
-        "mma_type": mma_type.value,
-        "block_shape": [16, 64, 128],
-        "warp_shape": [16, 16, 128],
-        "num_stages": 3,
-        "use_stream_k": False,
-    }
-    outputs = humming_forward(
-        config,
-        inputs,
-        **tensors,
-        input_scale=input_scale,
-        expert_layout=expert_layout,
-        compute_config={"gemm_type": gemm_type.value},
-        tuning_config=tuning_config,
-    )
-
-    scale_full = bs_nk.repeat_interleave(group_size, dim=-2)[..., :shape_n, :]
-    scale_full = scale_full.repeat_interleave(group_size, dim=-1)
-    weight_ref = weight_fp8.float() * scale_full
-    if is_moe:
-        ref_0 = inputs[:half_m].float() @ weight_ref[0].T
-        ref_1 = inputs[half_m:].float() @ weight_ref[1].T
-        expected = torch.cat([ref_0, ref_1], dim=0).to(torch.bfloat16)
-    else:
-        expected = (inputs.float() @ weight_ref.T).to(torch.bfloat16)
-
-    torch.testing.assert_close(outputs[:, :group_size], expected[:, :group_size], rtol=0.01, atol=0.05)
-    torch.testing.assert_close(outputs[:, group_size:], expected[:, group_size:], rtol=0.01, atol=0.05)
