@@ -387,6 +387,10 @@ def build_range_grid(
 
     if options.min_step <= 8:
         points.update(m for m in (1, 2, 4, 8) if min_m <= m <= max_m)
+    if device.sm_version == 90:
+        # SM90 WGMMA uses block_m=168 (21*8); its 1- and 2-tile ceilings sit
+        # between 16-aligned grid steps (160/176 and 320/352).
+        points.update(m for m in (168, 336) if min_m <= m <= max_m)
 
     base_small_step = 8 if device.sm_version == 90 else 16
     current_m = max(base_small_step, options.min_step)
@@ -1299,6 +1303,28 @@ class Tuner:
                 pad_m = _worst_padding_probe_m(self.problem, config_from_key(winner_key), lower, upper)
                 if pad_m is not None:
                     rep_ms.append(pad_m)
+
+            # Guard against DP (non-Stream-K) wave cliffs inside narrow intervals:
+            # if any DP candidate crosses a wave boundary between rep_ms[0] and upper,
+            # evaluate at upper as well so a mid-interval 1->2 wave cliff cannot win.
+            if len(interval_ms) >= 2 and upper not in rep_ms and not self.problem.layer_config.num_experts:
+                num_sms = self.problem.device.num_sms or 0
+                shape_n = self.problem.layer_config.shape_n - self.problem.layer_config.pad_shape_n
+                if num_sms > 0:
+                    probe_m = rep_ms[0]
+                    for key in candidate_keys:
+                        cfg = config_from_key(key)
+                        if cfg.get("use_stream_k", False):
+                            continue
+                        bm, bn, _ = cfg["block_shape"]
+                        ctas = max(1, int(cfg.get("num_ctas_per_sm", 1)))
+                        grid = num_sms * ctas
+                        n_tiles = max(1, math.ceil(shape_n / bn))
+                        waves_probe = math.ceil((math.ceil(probe_m / bm) * n_tiles) / grid)
+                        waves_upper = math.ceil((math.ceil(upper / bm) * n_tiles) / grid)
+                        if waves_probe <= 4 and waves_upper > waves_probe:
+                            rep_ms.append(upper)
+                            break
 
             rep_ms = list(dict.fromkeys(rep_ms))
             if len(candidate_keys) <= 1:
