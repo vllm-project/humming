@@ -1416,7 +1416,17 @@ class BaseMmaStrategy(Strategy):
         b_time_per_byte = eff_b_miss / per_sm_hbm_bw + (1.0 - eff_b_miss) / l2_bw
         a_time_per_byte = eff_a_miss / per_sm_hbm_bw + (1.0 - eff_a_miss) / l2_bw
         b_cta_mult = active_ctas * (0.94 if (active_ctas > 1 and has_b_reuse) else 1.0)
-        t_b_clk = b_cta_mult * b_bytes_cta * b_time_per_byte
+        # Non-TMA loaders issue 128-bit (int4) loads across math_warps * 32 threads.
+        # Tiny low-bit B tiles (e.g. w1a16/w2a16 bn=64, bk=64) have fewer int4s than
+        # load threads, leaving most warps idle and hurting memory-level parallelism.
+        b_load_underfill = 1.0
+        if not ts.use_tma:
+            b_bits = problem.layer_config.b_dtype.num_bits
+            b_int4s = (bn * bk * b_bits) / 128.0
+            load_threads = float(max(32, math_warps * 32))
+            if b_int4s < load_threads:
+                b_load_underfill = (load_threads / max(1.0, b_int4s)) ** 0.45
+        t_b_clk = b_cta_mult * b_bytes_cta * b_time_per_byte * b_load_underfill
         t_a_clk = active_ctas * a_bytes_cta * a_time_per_byte
         t_smem_clk = active_ctas * (a_bytes_cta + b_bytes_cta) / 128.0
         t_mem_clk = max((t_b_clk + t_a_clk) * load_eff * mem_warp_eff, t_smem_clk)
