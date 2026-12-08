@@ -411,14 +411,39 @@ class CuptiBenchmark:
             profiler.export_chrome_trace(error_path)
         return error_path
 
-    def _samples_for_chunk(
+    @staticmethod
+    def _estimate_min_kernel_us(problem: TuningProblem) -> float:
+        """Lower-bound kernel duration in microseconds from DRAM traffic and Tensor Core FLOPs."""
+        layer = problem.layer_config
+        device = problem.device
+        shape_n = max(1, layer.shape_n - layer.pad_shape_n)
+        shape_k = max(1, layer.shape_k - layer.pad_shape_k)
+        bw_gbps = device.memory_bandwidth_gbps if device.memory_bandwidth_gbps > 0.0 else 1000.0
+        num_experts = layer.num_experts or 0
+        active_experts = min(num_experts, max(1, problem.shape_m)) if num_experts > 0 else 1
+        weight_bytes = active_experts * shape_n * shape_k * (layer.b_dtype.num_bits / 8.0)
+        est_mem_us = weight_bytes / (bw_gbps * 1_000.0)
+
+        num_sms = device.num_sms or 64
+        a_bits = layer.a_dtype.num_bits
+        # Rough per-SM Tensor Core throughput (TFLOPs) for sub-25us gating only.
+        per_sm_tflops = (2.0 if device.sm_version < 90 else 7.5) * (16.0 / a_bits)
+        flops = 2.0 * problem.shape_m * shape_n * shape_k
+        est_compute_us = flops / (num_sms * per_sm_tflops * 1_000_000.0)
+        return max(est_mem_us, est_compute_us)
+
+    def _samples_for_request(
         self,
-        chunk: list[tuple[int, list[tuple[int, tuple[WeightedScenario, ...]]]]],
+        problem: TuningProblem | None,
+        jobs: list[tuple[int, tuple[WeightedScenario, ...]]],
     ) -> int:
         if self._explicit_samples is not None:
             return self._explicit_samples
-        has_multi_scenario = any(len(scenarios) > 1 for _, jobs in chunk for _, scenarios in jobs)
-        return 4 if has_multi_scenario else 5
+        has_multi_scenario = any(len(scenarios) > 1 for _, scenarios in jobs)
+        is_ultra_short = problem is not None and self._estimate_min_kernel_us(problem) < 25.0
+        if has_multi_scenario:
+            return 6 if is_ultra_short else 4
+        return 9 if is_ultra_short else 5
 
     def _measure_session_chunk(
         self,
@@ -426,10 +451,18 @@ class CuptiBenchmark:
         all_results: list[list[float | CandidateRejected]],
         *,
         record_last_samples: bool,
+        requests: list[tuple[TuningProblem, list[dict]]] | None = None,
     ) -> None:
         activities = [torch.profiler.ProfilerActivity.CPU, torch.profiler.ProfilerActivity.CUDA]
-        num_samples = self._samples_for_chunk(chunk)
-        minimum_samples = max(1, num_samples - 1) if num_samples <= 3 else max(1, num_samples - 2)
+        samples_by_request: dict[int, int] = {}
+        min_samples_by_request: dict[int, int] = {}
+        for request_index, jobs in chunk:
+            problem = requests[request_index][0] if requests is not None else None
+            req_samples = self._samples_for_request(problem, jobs)
+            samples_by_request[request_index] = req_samples
+            min_samples_by_request[request_index] = (
+                max(1, req_samples - 1) if req_samples <= 3 else max(1, req_samples - 2)
+            )
         max_attempts = 3
 
         sleep_times: dict[str, float] = {}
@@ -454,7 +487,8 @@ class CuptiBenchmark:
                 # issuing the samples that must have complete timestamps.
                 time.sleep(self._startup_delay)
                 for request_index, jobs in chunk:
-                    for sample in range(num_samples):
+                    req_samples = samples_by_request[request_index]
+                    for sample in range(req_samples):
                         offset = sample % len(jobs)
                         for config_index, scenarios in jobs[offset:] + jobs[:offset]:
                             for scenario_index, (_, run) in enumerate(scenarios):
@@ -472,11 +506,12 @@ class CuptiBenchmark:
             )
             scenario_timings = {}
             for request_index, jobs in chunk:
+                req_samples = samples_by_request[request_index]
                 for config_index, scenarios in jobs:
                     for scenario_index in range(len(scenarios)):
                         tag_prefix = f"humming_tune/{request_index}/{config_index}/{scenario_index}"
                         scenario_timings[(request_index, config_index, scenario_index)] = [
-                            measured.get(f"{tag_prefix}/{sample}", 0.0) for sample in range(num_samples)
+                            measured.get(f"{tag_prefix}/{sample}", 0.0) for sample in range(req_samples)
                         ]
             if any(value <= 0 for values in scenario_timings.values() for value in values):
                 self._startup_delay = min(0.1, max(0.03, 2 * self._startup_delay))
@@ -485,8 +520,8 @@ class CuptiBenchmark:
                 )
 
             has_sufficient_samples = all(
-                sum(1 for value in values if value > 0) >= minimum_samples
-                for values in scenario_timings.values()
+                sum(1 for value in values if value > 0) >= min_samples_by_request[req_idx]
+                for (req_idx, _, _), values in scenario_timings.items()
             )
             if has_sufficient_samples:
                 break
@@ -497,6 +532,8 @@ class CuptiBenchmark:
                 )
 
         for request_index, jobs in chunk:
+            req_samples = samples_by_request[request_index]
+            req_min_samples = min_samples_by_request[request_index]
             config_indices = [config_index for config_index, _ in jobs]
             num_scenarios = len(jobs[0][1]) if jobs else 0
             all_same_scenario_count = all(len(scenarios) == num_scenarios for _, scenarios in jobs)
@@ -515,7 +552,7 @@ class CuptiBenchmark:
                                     f"humming_clock/{request_index}/{cfg_idx}/{scenario_index}/{sample}",
                                     0.0,
                                 )
-                                for sample in range(num_samples)
+                                for sample in range(req_samples)
                             ]
                             for cfg_idx in config_indices
                         }
@@ -525,7 +562,7 @@ class CuptiBenchmark:
                     agg = _aggregate_drift_normalized(
                         config_indices,
                         values_by_config,
-                        minimum_samples,
+                        req_min_samples,
                         sleep_by_config=sleep_by_config,
                     )
                     for cfg_idx in config_indices:
@@ -542,7 +579,7 @@ class CuptiBenchmark:
                     # zero latency or sum only part of a multi-kernel invocation.
                     complete_indices = [sample for sample, value in enumerate(values) if value > 0]
                     complete_values = [values[sample] for sample in complete_indices]
-                    self.missing_sample_count += num_samples - len(complete_values)
+                    self.missing_sample_count += req_samples - len(complete_values)
                     if all_same_scenario_count and scenario_index < len(
                         scenario_medians_by_config[config_index]
                     ):
@@ -712,7 +749,9 @@ class CuptiBenchmark:
                             chunk_scenario_count += sum(len(scenarios) for _, scenarios in jobs)
 
                     if chunk:
-                        self._measure_session_chunk(chunk, all_results, record_last_samples=False)
+                        self._measure_session_chunk(
+                            chunk, all_results, record_last_samples=False, requests=requests
+                        )
             except BaseException:
                 for pending_future in in_flight:
                     pending_future.cancel()
@@ -773,5 +812,7 @@ class CuptiBenchmark:
 
         record_last_samples = len(requests) == 1
         for chunk in chunks:
-            self._measure_session_chunk(chunk, all_results, record_last_samples=record_last_samples)
+            self._measure_session_chunk(
+                chunk, all_results, record_last_samples=record_last_samples, requests=requests
+            )
         return all_results

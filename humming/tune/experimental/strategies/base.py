@@ -1681,9 +1681,10 @@ class BaseMmaStrategy(Strategy):
             try_add(best_choice[1])
             record_features(best_choice[1])
 
-        # Fill any remaining prefix slots (distinct regimes) and tail slots up to limit by raw score.
+        # Fill remaining slots up to limit with distinct regimes by raw score first,
+        # falling back to duplicate regimes only if fewer than limit regimes exist.
         for _, cfg in ranked[1:]:
-            if len(selected) >= diverse_prefix:
+            if len(selected) >= limit:
                 break
             if regime_key_fn(cfg) not in used_regimes:
                 try_add(cfg)
