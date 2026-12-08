@@ -1242,7 +1242,7 @@ class Tuner:
                 rep_ms = [upper]
             elif span_ratio < 1.5:
                 rep_ms = [interval_ms[len(interval_ms) // 2]]
-            elif len(interval_ms) >= 5 and span_ratio >= 3.0:
+            elif len(interval_ms) >= 3 and span_ratio >= 2.5:
                 rep_ms = [interval_ms[0], interval_ms[len(interval_ms) // 2], interval_ms[-1]]
             else:
                 rep_ms = [interval_ms[0], interval_ms[-1]]

@@ -319,9 +319,9 @@ class BaseMmaStrategy(Strategy):
         )
 
     def _default_evict_weights(self, problem: TuningProblem, rows: int) -> bool:
-        if problem.device.sm_version < 80:
-            return False
         if self._is_moe(problem):
+            if problem.device.sm_version < 80:
+                return False
             tpe_ratio = self._moe_tpe(problem) / max(1, rows)
             if tpe_ratio <= 0.60:
                 return True
