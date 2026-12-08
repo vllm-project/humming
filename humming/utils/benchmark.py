@@ -91,8 +91,13 @@ def find_cupti_paths() -> tuple[list[str], str]:
     for env in matching_major:
         found = _find_cupti_in_root(env["path"], list(env["include_paths"]), target_major)
         if found is not None:
-            _cached_cupti_env = found
-            return found
+            include_paths, lib_path = found
+            for other_env in matching_major:
+                for extra_inc in other_env["include_paths"]:
+                    if extra_inc not in include_paths:
+                        include_paths.append(extra_inc)
+            _cached_cupti_env = (include_paths, lib_path)
+            return _cached_cupti_env
 
     raise RuntimeError(
         "Could not locate matching cupti.h and libcupti.so for CUDA "
