@@ -963,6 +963,10 @@ class Sm90WgmmaStrategy(BaseMmaStrategy):
                 raster_cfg = validate(config | {"raster_group_m": raster})
                 if raster_cfg is not None:
                     yield raster_cfg
+        elif config.get("raster_group_m", 1) > 1:
+            raster_fallback = validate(config | {"raster_group_m": 1})
+            if raster_fallback is not None:
+                yield raster_fallback
 
 
 class Sm90H20WgmmaStrategy(Sm90WgmmaStrategy):
