@@ -47,7 +47,9 @@ class Strategy(ABC):
         raise NotImplementedError
 
     @abstractmethod
-    def refine(self, problem: TuningProblem, config: dict[str, Any]) -> Iterable[dict[str, Any]]:
+    def refine(
+        self, problem: TuningProblem, config: dict[str, Any], *, level: int = 1
+    ) -> Iterable[dict[str, Any]]:
         raise NotImplementedError
 
 

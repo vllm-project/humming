@@ -183,12 +183,16 @@ class BlendedBackendStrategy(Strategy):
         mma_configs = list(self.mma_strategy.propose(problem))
         yield from _interleave_by_share(mma_configs, fast_configs, share)
 
-    def refine(self, problem: TuningProblem, config: dict[str, Any]) -> Iterable[dict[str, Any]]:
+    def refine(
+        self, problem: TuningProblem, config: dict[str, Any], *, level: int = 1
+    ) -> Iterable[dict[str, Any]]:
+        if level <= 0:
+            return ()
         mma_type = _normalize_mma_type(config.get("mma_type"))
         if mma_type == self.fast_strategy.backend:
-            return self.fast_strategy.refine(problem, config)
+            return self.fast_strategy.refine(problem, config, level=level)
         if mma_type == self.mma_strategy.backend:
-            return self.mma_strategy.refine(problem, config)
+            return self.mma_strategy.refine(problem, config, level=level)
         return ()
 
 

@@ -845,8 +845,10 @@ class Sm90WgmmaStrategy(BaseMmaStrategy):
             if mc_cfg is not None:
                 yield mc_cfg
 
-    def refine(self, problem: TuningProblem, config: dict[str, Any]) -> Iterator[dict[str, Any]]:
-        if not self.is_applicable(problem):
+    def refine(
+        self, problem: TuningProblem, config: dict[str, Any], *, level: int = 1
+    ) -> Iterator[dict[str, Any]]:
+        if level <= 0 or not self.is_applicable(problem):
             return
         layer, device = problem.layer_config, problem.device
         assert device.num_sms is not None
@@ -869,7 +871,7 @@ class Sm90WgmmaStrategy(BaseMmaStrategy):
             return candidate
 
         is_moe = self._is_moe(problem)
-        can_flip_sk = (is_moe or config["use_stream_k"]) and self._can_flip_stream_k_in_refine(
+        can_flip_sk = (level >= 2 or is_moe or config["use_stream_k"]) and self._can_flip_stream_k_in_refine(
             problem, config
         )
         if can_flip_sk:
@@ -891,12 +893,16 @@ class Sm90WgmmaStrategy(BaseMmaStrategy):
             yield split_flipped
 
         max_stages = min(8, max(3, k_iters))
-        for delta in (1, -1):
-            next_stages = config["num_stages"] + delta
-            if 3 <= next_stages <= max_stages:
-                staged = validate(self._with_num_stages(problem, config, next_stages))
-                if staged is not None:
-                    yield staged
+        if level >= 2:
+            stage_list = [s for s in range(3, max_stages + 1) if s != config["num_stages"]]
+        else:
+            stage_list = [
+                config["num_stages"] + d for d in (1, -1) if 3 <= config["num_stages"] + d <= max_stages
+            ]
+        for next_stages in stage_list:
+            staged = validate(self._with_num_stages(problem, config, next_stages))
+            if staged is not None:
+                yield staged
 
         if not is_warp_spec:
             yield from self._refine_plain_wgmma(problem, config, validate=validate)
@@ -909,19 +915,32 @@ class Sm90WgmmaStrategy(BaseMmaStrategy):
                 validate=validate,
             )
 
-        if self._can_flip_evict_weights(
-            problem,
-            config,
-            m_tiles=m_tiles,
-            max_m_tiles=4,
-            cluster_size=cluster_size,
-            allow_disable_dense=False,
-        ):
-            evicted = validate(config | {"evict_weights_first": not config["evict_weights_first"]})
-            if evicted is not None:
-                yield evicted
+        if level >= 2:
+            cur_stages = config["num_stages"]
+            unroll_pairs = (
+                ((1, 1), (1, 2), (1, cur_stages), (2, 2))
+                if is_warp_spec
+                else ((1, 1), (2, 2), (cur_stages, cur_stages))
+            )
+            for p_u, c_u in unroll_pairs:
+                if p_u > cur_stages or c_u > cur_stages:
+                    continue
+                unroll_cfg = validate(config | {"producer_stage_unroll": p_u, "consumer_stage_unroll": c_u})
+                if unroll_cfg is not None:
+                    yield unroll_cfg
 
-        if not is_moe or problem.gemm_type == GemmType.INDEXED:
+            if self._can_flip_evict_weights(
+                problem,
+                config,
+                m_tiles=m_tiles,
+                max_m_tiles=4,
+                cluster_size=cluster_size,
+                allow_disable_dense=False,
+            ):
+                evicted = validate(config | {"evict_weights_first": not config["evict_weights_first"]})
+                if evicted is not None:
+                    yield evicted
+
             for raster in self._iter_refine_rasters(
                 problem,
                 config,
@@ -929,8 +948,8 @@ class Sm90WgmmaStrategy(BaseMmaStrategy):
                 n_groups=n_groups,
                 multi_cast_a=multi_cast_a,
                 multi_cast_b=multi_cast_b,
-                max_dense_raster=4,
-                allowed_moe_rasters=(1, 8),
+                max_dense_raster=8,
+                allowed_moe_rasters=(1, 4, 8),
             ):
                 raster_cfg = validate(config | {"raster_group_m": raster})
                 if raster_cfg is not None:

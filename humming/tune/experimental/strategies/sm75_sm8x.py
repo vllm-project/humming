@@ -490,8 +490,10 @@ class Sm75Sm8xMmaStrategy(BaseMmaStrategy):
             return
         yield from self._propose_candidates(problem, batch_invariant=problem.use_batch_invariant)
 
-    def refine(self, problem: TuningProblem, config: dict[str, Any]) -> Iterator[dict[str, Any]]:
-        if not self.is_applicable(problem):
+    def refine(
+        self, problem: TuningProblem, config: dict[str, Any], *, level: int = 1
+    ) -> Iterator[dict[str, Any]]:
+        if level <= 0 or not self.is_applicable(problem):
             return
         layer, device = problem.layer_config, problem.device
         assert device.num_sms is not None
@@ -512,27 +514,27 @@ class Sm75Sm8xMmaStrategy(BaseMmaStrategy):
 
         is_moe = self._is_moe(problem)
         can_flip_sk = (
-            config["use_stream_k"]
+            (config["use_stream_k"] or level >= 2)
             and not problem.use_batch_invariant
             and self._can_flip_stream_k_in_refine(problem, config)
         )
         if can_flip_sk:
-            flipped = validate(self._apply_schedule(problem, config, False))
+            flipped = validate(self._apply_schedule(problem, config, not config["use_stream_k"]))
             if flipped is not None:
                 yield flipped
 
-        stage_deltas = (-1,) if is_moe else (1, -1)
-        for delta in stage_deltas:
-            next_stages = config["num_stages"] + delta
-            if 2 <= next_stages <= max(2, k_iters):
-                staged = validate(self._with_num_stages(problem, config, next_stages))
-                if staged is not None:
-                    yield staged
-
-        if self._can_flip_evict_weights(problem, config, m_tiles=m_tiles, max_m_tiles=4):
-            evicted = validate(config | {"evict_weights_first": not config["evict_weights_first"]})
-            if evicted is not None:
-                yield evicted
+        max_stages = min(8, max(2, k_iters))
+        if level >= 2:
+            stage_candidates_list = [s for s in range(2, max_stages + 1) if s != config["num_stages"]]
+        else:
+            stage_deltas = (-1,) if is_moe else (1, -1)
+            stage_candidates_list = [
+                config["num_stages"] + d for d in stage_deltas if 2 <= config["num_stages"] + d <= max_stages
+            ]
+        for next_stages in stage_candidates_list:
+            staged = validate(self._with_num_stages(problem, config, next_stages))
+            if staged is not None:
+                yield staged
 
         for delta in (1, -1):
             next_cta = config["num_ctas_per_sm"] + delta
@@ -552,17 +554,33 @@ class Sm75Sm8xMmaStrategy(BaseMmaStrategy):
                         yield cta_cfg
                         break
 
-        for raster in self._iter_refine_rasters(
-            problem,
-            config,
-            m_groups=m_tiles,
-            n_groups=n_tiles,
-            max_dense_raster=4,
-            allowed_moe_rasters=(1, 8),
-        ):
-            raster_cfg = validate(config | {"raster_group_m": raster})
-            if raster_cfg is not None:
-                yield raster_cfg
+        if level >= 2:
+            cur_stages = config["num_stages"]
+            for unroll in (1, 2, cur_stages):
+                if unroll > cur_stages:
+                    continue
+                unroll_cfg = validate(
+                    config | {"producer_stage_unroll": unroll, "consumer_stage_unroll": unroll}
+                )
+                if unroll_cfg is not None:
+                    yield unroll_cfg
+
+            if self._can_flip_evict_weights(problem, config, m_tiles=m_tiles, max_m_tiles=4):
+                evicted = validate(config | {"evict_weights_first": not config["evict_weights_first"]})
+                if evicted is not None:
+                    yield evicted
+
+            for raster in self._iter_refine_rasters(
+                problem,
+                config,
+                m_groups=m_tiles,
+                n_groups=n_tiles,
+                max_dense_raster=8,
+                allowed_moe_rasters=(1, 4, 8),
+            ):
+                raster_cfg = validate(config | {"raster_group_m": raster})
+                if raster_cfg is not None:
+                    yield raster_cfg
 
 
 class Sm75MmaStrategy(Sm75Sm8xMmaStrategy):

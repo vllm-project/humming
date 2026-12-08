@@ -146,7 +146,12 @@ class SearchOptions:
     candidates_per_strategy: int = 4
     min_step: int = 1
     refine: bool = True
+    refine_level: int = 1
     adaptive_step: bool = True
+
+    @property
+    def effective_refine_level(self) -> int:
+        return self.refine_level if self.refine else 0
 
     def __post_init__(self):
         if self.finalists not in (1, 2):
@@ -154,6 +159,8 @@ class SearchOptions:
         for name in ("max_measurements", "max_points", "min_step", "candidates_per_strategy"):
             if getattr(self, name) < 1:
                 raise ValueError(f"{name} must be positive")
+        if self.refine_level not in (0, 1, 2, 3):
+            raise ValueError("refine_level must be 0, 1, 2, or 3")
         if not math.isfinite(self.relative_tolerance) or self.relative_tolerance < 0:
             raise ValueError("relative_tolerance must be finite and nonnegative")
 
@@ -706,7 +713,13 @@ class Tuner:
         unique_keys = list(dict.fromkeys(keys))
         return unique_keys, first_candidates
 
-    def _expand_refinement_keys(self, problem: TuningProblem, seed_key: str) -> list[str]:
+    def _expand_refinement_keys(
+        self, problem: TuningProblem, seed_key: str, *, level: int | None = None
+    ) -> list[str]:
+        eff_level = self.options.effective_refine_level if level is None else level
+        if eff_level <= 0:
+            return []
+        strategy_level = min(eff_level, 2)
         seed_config = config_from_key(seed_key)
         if self.refine is not None:
             refinements = list(self.refine(seed_config))
@@ -716,7 +729,10 @@ class Tuner:
             for source_name in source_names:
                 source_strategy = self._strategies_by_name.get(source_name)
                 if source_strategy is not None:
-                    refinements.extend(source_strategy.refine(problem, seed_config))
+                    try:
+                        refinements.extend(source_strategy.refine(problem, seed_config, level=strategy_level))
+                    except TypeError:
+                        refinements.extend(source_strategy.refine(problem, seed_config))
 
         refined_keys: list[str] = []
         seed_sources = self.sources.get(seed_key, set()) - {"refine"}
@@ -754,7 +770,12 @@ class Tuner:
         refine: bool | None = None,
         publish_points: bool = True,
     ) -> dict[int, PointResult]:
-        use_refine = self.options.refine if refine is None else refine
+        eff_refine_level = (
+            self.options.effective_refine_level
+            if refine is None
+            else (max(1, self.options.refine_level) if refine else 0)
+        )
+        use_refine = eff_refine_level > 0
         ordered_ms = list(dict.fromkeys(shape_ms))
         pending_ms = [shape_m for shape_m in ordered_ms if shape_m not in self.points]
         if not pending_ms:
@@ -781,6 +802,7 @@ class Tuner:
             ranked_by_m[shape_m] = ranked
 
         if use_refine:
+            pre_refine_winners = {shape_m: ranked_by_m[shape_m][0] for shape_m in pending_ms}
             refine_requests: list[tuple[int, list[str]]] = []
             for shape_m in pending_ms:
                 ranked = ranked_by_m[shape_m]
@@ -794,6 +816,22 @@ class Tuner:
                     if not refined:
                         raise ValueError(f"no valid measured candidates after refinement at M={shape_m}")
                     ranked_by_m[shape_m] = refined
+
+            if eff_refine_level >= 3:
+                round2_requests: list[tuple[int, list[str]]] = []
+                for shape_m in pending_ms:
+                    winner = ranked_by_m[shape_m][0]
+                    if winner == pre_refine_winners[shape_m]:
+                        continue
+                    extra_keys = self._expand_refinement_keys(self._problem_at(shape_m), winner, level=2)
+                    round2_keys = list(dict.fromkeys([winner, *extra_keys]))
+                    if len(round2_keys) > 1:
+                        round2_requests.append((shape_m, round2_keys))
+                if round2_requests:
+                    round2_lists = self._rank_many(round2_requests, require_same_batch=True)
+                    for (shape_m, _), refined2 in zip(round2_requests, round2_lists, strict=True):
+                        if refined2:
+                            ranked_by_m[shape_m] = refined2
 
         results: dict[int, PointResult] = {
             shape_m: self.points[shape_m] for shape_m in ordered_ms if shape_m in self.points
@@ -1296,9 +1334,21 @@ class Tuner:
         )
         self._absorb_short_intervals(min_m, grid_ms, selected_by_m, max_len=2)
 
-        if self.options.refine:
+        eff_refine_level = self.options.effective_refine_level
+        if eff_refine_level > 0:
             intervals = self._intervals_from_points(min_m, grid_ms, selected_by_m)
             refined = self._refine_intervals(intervals)
+            if eff_refine_level >= 3:
+                changed_indices = [
+                    idx
+                    for idx, (old_iv, new_iv) in enumerate(zip(intervals, refined, strict=True))
+                    if new_iv[2] != old_iv[2]
+                ]
+                if changed_indices:
+                    changed_intervals = [refined[idx] for idx in changed_indices]
+                    refined_round2 = self._refine_intervals(changed_intervals)
+                    for idx, new_iv in zip(changed_indices, refined_round2, strict=True):
+                        refined[idx] = new_iv
             for _, _, best_key, interval_ms in refined:
                 for shape_m in interval_ms:
                     selected_by_m[shape_m] = best_key

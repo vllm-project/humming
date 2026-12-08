@@ -630,8 +630,10 @@ class Sm12xMmaStrategy(BaseMmaStrategy):
         )
         yield from self._finalize_proposed_configs(problem, selected)
 
-    def refine(self, problem: TuningProblem, config: dict[str, Any]) -> Iterator[dict[str, Any]]:
-        if not self.is_applicable(problem):
+    def refine(
+        self, problem: TuningProblem, config: dict[str, Any], *, level: int = 1
+    ) -> Iterator[dict[str, Any]]:
+        if level <= 0 or not self.is_applicable(problem):
             return
         layer, device = problem.layer_config, problem.device
         assert device.num_sms is not None
@@ -653,31 +655,47 @@ class Sm12xMmaStrategy(BaseMmaStrategy):
             seen.add(key)
             return candidate
 
-        can_flip_sk = not (is_moe and not config["use_stream_k"]) and self._can_flip_stream_k_in_refine(
-            problem, config
-        )
+        can_flip_sk = (
+            level >= 2 or not (is_moe and not config["use_stream_k"])
+        ) and self._can_flip_stream_k_in_refine(problem, config)
         if can_flip_sk:
             flipped = validate(self._apply_schedule(problem, config, not config["use_stream_k"]))
             if flipped is not None:
                 yield flipped
 
         max_stages = min(8, max(2, k_iters))
-        if not is_moe:
-            for delta in (1, -1):
-                next_stages = config["num_stages"] + delta
-                if 2 <= next_stages <= max_stages:
-                    staged = validate(self._with_num_stages(problem, config, next_stages))
-                    if staged is not None:
-                        yield staged
+        if level >= 2:
+            stage_list = [s for s in range(2, max_stages + 1) if s != config["num_stages"]]
+        elif not is_moe:
+            stage_list = [
+                config["num_stages"] + d for d in (1, -1) if 2 <= config["num_stages"] + d <= max_stages
+            ]
+        else:
+            stage_list = []
+        for next_stages in stage_list:
+            staged = validate(self._with_num_stages(problem, config, next_stages))
+            if staged is not None:
+                yield staged
 
         # Toggle per-SM CTA residency to explore higher or lower occupancy.
         for delta in (1, -1):
             next_ctas = config["num_ctas_per_sm"] + delta
             if 1 <= next_ctas <= (2 if block_m >= 64 else 4):
-                cta_base = config | {"num_ctas_per_sm": next_ctas, "raster_group_m": None}
-                cta_cfg = validate(self._apply_schedule(problem, cta_base, config["use_stream_k"]))
-                if cta_cfg is not None:
-                    yield cta_cfg
+                stage_opts = (
+                    range(config["num_stages"], 1, -1)
+                    if (level >= 2 and delta > 0)
+                    else (config["num_stages"],)
+                )
+                for next_stages in stage_opts:
+                    cta_base = config | {
+                        "num_ctas_per_sm": next_ctas,
+                        "num_stages": next_stages,
+                        "raster_group_m": None,
+                    }
+                    cta_cfg = validate(self._apply_schedule(problem, cta_base, config["use_stream_k"]))
+                    if cta_cfg is not None:
+                        yield cta_cfg
+                        break
 
         if is_warp_spec:
             use_tma = bool(config.get("use_tma", False))
@@ -693,14 +711,24 @@ class Sm12xMmaStrategy(BaseMmaStrategy):
                 or uses_cp_async_bs
                 or uses_cp_async_bzp
             )
-            if not is_moe and has_cp_async_producer_load and config.get("producer_registers", 40) != 56:
+            if level >= 2:
+                for prod_regs in (24, 40, 56):
+                    if prod_regs != config.get("producer_registers", 40):
+                        producer_regs_cfg = validate(config | {"producer_registers": prod_regs})
+                        if producer_regs_cfg is not None:
+                            yield producer_regs_cfg
+            elif not is_moe and has_cp_async_producer_load and config.get("producer_registers", 40) != 56:
                 producer_regs_cfg = validate(config | {"producer_registers": 56})
                 if producer_regs_cfg is not None:
                     yield producer_regs_cfg
 
             current_reuse = config.get("smem_reuse_mode", "last_stage")
-            if is_moe:
-                alt_reuses: tuple[str, ...] = ("none",) if current_reuse != "none" else ()
+            if level >= 2:
+                alt_reuses: tuple[str, ...] = tuple(
+                    mode for mode in ("none", "last_stage", "all_stages") if mode != current_reuse
+                )
+            elif is_moe:
+                alt_reuses = ("none",) if current_reuse != "none" else ()
             elif current_reuse == "last_stage":
                 alt_reuses = ("none",)
             elif current_reuse == "all_stages":
@@ -719,25 +747,45 @@ class Sm12xMmaStrategy(BaseMmaStrategy):
             and layer.a_dtype.num_bits == 8
         )
         should_cap_unroll = is_plain_mxfp8 and (warp_k == 64 or warp_n == 64)
-        can_flip_unroll = (
-            not is_warp_spec
-            and config["num_stages"] >= 3
-            and not should_cap_unroll
-            and problem.gemm_type != GemmType.GROUPED_MASKED
-        )
-        if can_flip_unroll:
-            current_unroll = config.get("producer_stage_unroll", 1)
-            alt_unroll = 1 if current_unroll > 1 else config["num_stages"]
-            if alt_unroll != current_unroll or alt_unroll != config.get("consumer_stage_unroll"):
-                unroll_cfg = validate(
-                    config
-                    | {
-                        "producer_stage_unroll": alt_unroll,
-                        "consumer_stage_unroll": alt_unroll,
-                    }
+        if level >= 2:
+            cur_stages = config["num_stages"]
+            if is_warp_spec:
+                unroll_pairs: tuple[tuple[int, int], ...] = (
+                    (1, 1),
+                    (1, 2),
+                    (1, cur_stages),
+                    (2, 2),
                 )
+            elif not should_cap_unroll:
+                unroll_pairs = ((1, 1), (2, 2), (cur_stages, cur_stages))
+            else:
+                unroll_pairs = ()
+            for p_u, c_u in unroll_pairs:
+                if p_u > cur_stages or c_u > cur_stages:
+                    continue
+                unroll_cfg = validate(config | {"producer_stage_unroll": p_u, "consumer_stage_unroll": c_u})
                 if unroll_cfg is not None:
                     yield unroll_cfg
+        else:
+            can_flip_unroll = (
+                not is_warp_spec
+                and config["num_stages"] >= 3
+                and not should_cap_unroll
+                and problem.gemm_type != GemmType.GROUPED_MASKED
+            )
+            if can_flip_unroll:
+                current_unroll = config.get("producer_stage_unroll", 1)
+                alt_unroll = 1 if current_unroll > 1 else config["num_stages"]
+                if alt_unroll != current_unroll or alt_unroll != config.get("consumer_stage_unroll"):
+                    unroll_cfg = validate(
+                        config
+                        | {
+                            "producer_stage_unroll": alt_unroll,
+                            "consumer_stage_unroll": alt_unroll,
+                        }
+                    )
+                    if unroll_cfg is not None:
+                        yield unroll_cfg
 
         if not is_moe and block_m >= 32:
             current_chunk_rows = config.get("output_chunk_rows", 0)
@@ -759,20 +807,23 @@ class Sm12xMmaStrategy(BaseMmaStrategy):
             if tma_a_cfg is not None:
                 yield tma_a_cfg
 
-        if not is_moe and self._can_flip_evict_weights(
-            problem, config, m_tiles=m_tiles, max_m_tiles=4, allow_disable_dense=False
-        ):
-            evicted = validate(config | {"evict_weights_first": not config["evict_weights_first"]})
-            if evicted is not None:
-                yield evicted
+        if level >= 2:
+            if not is_moe and self._can_flip_evict_weights(
+                problem, config, m_tiles=m_tiles, max_m_tiles=4, allow_disable_dense=False
+            ):
+                evicted = validate(config | {"evict_weights_first": not config["evict_weights_first"]})
+                if evicted is not None:
+                    yield evicted
 
-        for raster in self._iter_refine_rasters(
-            problem,
-            config,
-            m_groups=m_tiles,
-            n_groups=n_tiles,
-            allow_dense_raster_one=False,
-        ):
-            raster_cfg = validate(config | {"raster_group_m": raster})
-            if raster_cfg is not None:
-                yield raster_cfg
+            for raster in self._iter_refine_rasters(
+                problem,
+                config,
+                m_groups=m_tiles,
+                n_groups=n_tiles,
+                max_dense_raster=8,
+                allow_dense_raster_one=True,
+                allowed_moe_rasters=(1, 4, 8),
+            ):
+                raster_cfg = validate(config | {"raster_group_m": raster})
+                if raster_cfg is not None:
+                    yield raster_cfg

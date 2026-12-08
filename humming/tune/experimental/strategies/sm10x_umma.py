@@ -636,8 +636,10 @@ class Sm10xUmmaStrategy(BaseMmaStrategy):
                 if one_cta_cfg is not None:
                     yield one_cta_cfg
 
-    def refine(self, problem: TuningProblem, config: dict[str, Any]) -> Iterator[dict[str, Any]]:
-        if not self.is_applicable(problem):
+    def refine(
+        self, problem: TuningProblem, config: dict[str, Any], *, level: int = 1
+    ) -> Iterator[dict[str, Any]]:
+        if level <= 0 or not self.is_applicable(problem):
             return
         layer, device = problem.layer_config, problem.device
         assert device.num_sms is not None
@@ -662,20 +664,26 @@ class Sm10xUmmaStrategy(BaseMmaStrategy):
             return candidate
 
         allow_moe_sk_flip = problem.gemm_type == GemmType.GROUPED_CONTIGUOUS and not config["use_stream_k"]
-        can_flip_sk = (not is_moe or allow_moe_sk_flip) and self._can_flip_stream_k_in_refine(problem, config)
+        can_flip_sk = (level >= 2 or not is_moe or allow_moe_sk_flip) and self._can_flip_stream_k_in_refine(
+            problem, config
+        )
         if can_flip_sk:
             flipped = validate(self._apply_schedule(problem, config, not config["use_stream_k"]))
             if flipped is not None:
                 yield flipped
 
         max_stages = min(8, max(2, k_iters))
-        stage_deltas = (1,) if (not is_moe and config["num_stages"] <= 4) else (1, -1)
-        for delta in stage_deltas:
-            next_stages = config["num_stages"] + delta
-            if 2 <= next_stages <= max_stages:
-                staged = validate(self._with_num_stages(problem, config, next_stages))
-                if staged is not None:
-                    yield staged
+        if level >= 2:
+            stage_list = [s for s in range(2, max_stages + 1) if s != config["num_stages"]]
+        else:
+            stage_deltas = (1,) if (not is_moe and config["num_stages"] <= 4) else (1, -1)
+            stage_list = [
+                config["num_stages"] + d for d in stage_deltas if 2 <= config["num_stages"] + d <= max_stages
+            ]
+        for next_stages in stage_list:
+            staged = validate(self._with_num_stages(problem, config, next_stages))
+            if staged is not None:
+                yield staged
 
         can_bump_dequant_wgs = (
             not is_moe
@@ -708,8 +716,14 @@ class Sm10xUmmaStrategy(BaseMmaStrategy):
         yield from self._refine_cta_group_and_residency(problem, config, validate=validate)
 
         # Tune producer/consumer unroll and non-TMA A for dequantized or small-M tiles.
-        if not layer.use_raw_weight and is_moe:
-            for prod_unroll, cons_unroll in ((1, 2), (2, 2), (2, 4)):
+        if (not layer.use_raw_weight and is_moe) or level >= 2:
+            cur_stages = config["num_stages"]
+            unroll_pairs = (
+                ((1, 1), (1, 2), (2, 2), (2, 4), (1, cur_stages)) if level >= 2 else ((1, 2), (2, 2), (2, 4))
+            )
+            for prod_unroll, cons_unroll in unroll_pairs:
+                if prod_unroll > cur_stages or cons_unroll > cur_stages:
+                    continue
                 unroll_cfg = validate(
                     config | {"producer_stage_unroll": prod_unroll, "consumer_stage_unroll": cons_unroll}
                 )
@@ -738,28 +752,29 @@ class Sm10xUmmaStrategy(BaseMmaStrategy):
             if tma_a_cfg is not None:
                 yield tma_a_cfg
 
-        if not is_moe and self._can_flip_evict_weights(
-            problem,
-            config,
-            m_tiles=m_tiles,
-            max_m_tiles=4,
-            cluster_size=cta_group,
-            allow_disable_dense=False,
-        ):
-            evicted = validate(config | {"evict_weights_first": not config["evict_weights_first"]})
-            if evicted is not None:
-                yield evicted
+        if level >= 2:
+            if not is_moe and self._can_flip_evict_weights(
+                problem,
+                config,
+                m_tiles=m_tiles,
+                max_m_tiles=4,
+                cluster_size=cta_group,
+                allow_disable_dense=False,
+            ):
+                evicted = validate(config | {"evict_weights_first": not config["evict_weights_first"]})
+                if evicted is not None:
+                    yield evicted
 
-        for raster in self._iter_refine_rasters(
-            problem,
-            config,
-            m_groups=m_tiles,
-            n_groups=n_groups,
-            multi_cast_a=cta_group,
-            multi_cast_b=1,
-            max_dense_raster=8,
-            allowed_moe_rasters=(1, 4, 8, 16),
-        ):
-            raster_cfg = validate(config | {"raster_group_m": raster})
-            if raster_cfg is not None:
-                yield raster_cfg
+            for raster in self._iter_refine_rasters(
+                problem,
+                config,
+                m_groups=m_tiles,
+                n_groups=n_groups,
+                multi_cast_a=cta_group,
+                multi_cast_b=1,
+                max_dense_raster=8,
+                allowed_moe_rasters=(1, 4, 8, 16),
+            ):
+                raster_cfg = validate(config | {"raster_group_m": raster})
+                if raster_cfg is not None:
+                    yield raster_cfg
