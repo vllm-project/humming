@@ -61,6 +61,11 @@ public:
         idx += kPlane * kKChunks * ctx.k_warp_id();
       }
       stage0_b_addr = base_addr + idx * kLoadIters * sizeof(LoadType);
+    } else if constexpr (Ctx::kUseFlatInt2ToInt8Dequant) {
+      // A 16-byte flat chunk holds 64 K values of one row; the 4 lanes of a quad read the same row.
+      uint32_t col = ctx.k_warp_offset() / 64;
+      uint32_t row = ctx.n_warp_offset() + ctx.lane_id() / 4;
+      stage0_b_addr = ctx.smem_stage_b_addr(0) + (col * BlockShape::N + row) * sizeof(int4);
     }
   }
 
@@ -142,8 +147,21 @@ public:
   }
 
   CUDA_INLINE
+  void load_flat_int2_to_int8(uint32_t stage_id, uint32_t *regs_ptr, uint32_t iter_id) {
+    const uint32_t base_addr = stage0_b_addr + stage_id * Ctx::kStageStride +
+                               (iter_id / 2) * BlockShape::N * sizeof(int4) +
+                               (iter_id % 2) * sizeof(uint2);
+    uint2 *dst = reinterpret_cast<uint2 *>(regs_ptr);
+    PRAGMA_UNROLL
+    for (uint32_t n = 0; n < WarpShape::N / 8; ++n) {
+      dst[n] = ld_shared_val<uint2>(base_addr + n * 8 * sizeof(int4));
+    }
+  }
+
+  CUDA_INLINE
   void load(uint32_t stage_id, uint32_t *regs_ptr, uint32_t iter_id) {
     if constexpr (Ctx::kUseLdmatrixDequant) return load_dequant(stage_id, regs_ptr, iter_id);
+    if constexpr (Ctx::kUseFlatInt2ToInt8Dequant) return load_flat_int2_to_int8(stage_id, regs_ptr, iter_id);
     if constexpr (Ctx::kUseRawWeight || Ctx::kUseFlatWeight) return load_native(stage_id, regs_ptr, iter_id);
     if constexpr (Ctx::kUsePackedKLayout) return load_packed_k(stage_id, regs_ptr, iter_id);
 
