@@ -19,6 +19,7 @@ MIN_SHAPE_K = 32
 BLOCK_SCALED_SM_VERSION = (
     current_device.sm_version if current_device.sm_version // 10 in (10, 11, 12) else 120
 )
+USE_FLAT_W2A8 = 80 <= current_device.sm_version < 90 and not current_device.is_ppu
 
 
 def _case(
@@ -39,6 +40,7 @@ def _case(
     weight_scale_group_size_n: int = 0,
     mma_type: MmaType | None = None,
     sm_version: int | None = None,
+    use_flat_weight: bool | None = None,
 ) -> KernelTestCase:
     return KernelTestCase(
         name=name,
@@ -58,6 +60,7 @@ def _case(
             weight_scale_group_size=weight_scale_group_size,
             weight_scale_group_size_n=weight_scale_group_size_n,
             sm_version=90 if mma_type == MmaType.WGMMA else sm_version,
+            use_flat_weight=use_flat_weight,
         ),
         compute_config=ComputeConfig(gemm_type=GemmType.DENSE),
         seed=2026,
@@ -142,6 +145,15 @@ PAD_SHAPE_CASES = (
         shape_n=1024,
         shape_k=1024,
         pad_shape_k=352,
+    ),
+    _case(
+        "w2a8-one-third-pad-k",
+        shape_n=1024,
+        shape_k=1024,
+        pad_shape_k=352,  # valid K 672 -> flat weight K 704 (64 mod 128), partial last K block
+        a_dtype=dtypes.int8,
+        b_dtype=dtypes.uint2,
+        use_flat_weight=True if USE_FLAT_W2A8 else None,
     ),
     _case(
         "one-third-pad-nk",

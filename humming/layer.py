@@ -329,6 +329,7 @@ class HummingLayer(torch.nn.Module):
     num_experts: int | None = None
     has_bias: bool = False
     torch_dtype: torch.dtype | None = None
+    use_flat_weight: bool | None = None
 
     def __post_init__(self) -> None:
         super().__init__()
@@ -669,6 +670,7 @@ class HummingLayer(torch.nn.Module):
             device=device,
             tensors=tensors,
             allow_inplace=allow_inplace,
+            use_flat_weight=self.use_flat_weight,
         )
         self._humming_metas = {}
 

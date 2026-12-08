@@ -57,6 +57,15 @@ CUDA_INLINE void repack_native_mxf8f6f4(const uint32_t *qb, uint32_t *res, uint3
 }
 
 
+// Unpack one lane's byte (byte_index in [0, 3]) of four two's-complement INT2 weights into INT8x4.
+// Mirrors uint_to_int<UInt2, Int8>, replacing OR with XOR to undo the two's-complement sign flip.
+CUDA_INLINE uint32_t unpack_flat_int2x4_to_int8x4(uint32_t word, uint32_t byte_index) {
+  uint32_t byte = __byte_perm(word, 0u, 0x4440u | byte_index);
+  uint32_t scattered = (byte & 0xFCu) * 0x00041040u + byte;
+  return (lop3_and_xor(scattered, 0x03030303u, 0x82828282u) - 0x02020202u) ^ 0x80808080u;
+}
+
+
 template <class SourceType, class TargetType, bool kHasZeroPoint, bool kIsFpZeroPoint, uint32_t kNumWarpShapeNSplits = 1>
 CUDA_INLINE void dequant_b3567(const uint32_t *qb, uint32_t *res, uint32_t j, uint32_t *zp_vals = nullptr) {
   static_assert(SourceType::kBits <= TargetType::kBits);
