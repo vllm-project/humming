@@ -514,7 +514,7 @@ class Sm75Sm8xMmaStrategy(BaseMmaStrategy):
 
         is_moe = self._is_moe(problem)
         can_flip_sk = (
-            (config["use_stream_k"] or level >= 2)
+            (not is_moe or config["use_stream_k"] or level >= 2)
             and not problem.use_batch_invariant
             and self._can_flip_stream_k_in_refine(problem, config)
         )

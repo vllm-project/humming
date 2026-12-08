@@ -152,22 +152,6 @@ def _aggregate_sample_times(values: Sequence[float]) -> float:
     return statistics.median(sorted_values)
 
 
-def _needs_l2_eviction(problem: TuningProblem, l2_cache_bytes: int) -> bool:
-    """Return False when a single launch already streams >= 1.5x L2 of weight data."""
-    if l2_cache_bytes <= 0:
-        return True
-    layer = problem.layer_config
-    per_expert_bytes = (layer.shape_n * layer.shape_k * layer.b_dtype.num_bits) // 8
-    num_experts = max(1, layer.num_experts or 1)
-    if num_experts == 1:
-        active_weight_bytes = per_expert_bytes
-    else:
-        # Conservatively estimate active experts touched at shape_m under skewed routing (cv<=0.8).
-        active_experts = min(num_experts, max(1, problem.shape_m // 3))
-        active_weight_bytes = per_expert_bytes * active_experts
-    return active_weight_bytes * 2 < l2_cache_bytes * 3
-
-
 class CuptiBenchmark:
     _learned_startup_delay: float = 0.01
 
@@ -211,7 +195,6 @@ class CuptiBenchmark:
         self.last_estimated_clocks_mhz: dict[int, tuple[float | None, ...]] = {}
         self.missing_sample_count = 0
         self._startup_delay = CuptiBenchmark._learned_startup_delay
-        self._evict_by_request: dict[int, bool] | None = None
 
     def __call__(self, problem: TuningProblem, config: dict) -> float:
         result = self.measure_many(problem, [config])[0]
@@ -388,7 +371,6 @@ class CuptiBenchmark:
         num_samples = self._samples_for_chunk(chunk)
         minimum_samples = max(1, num_samples - 1) if num_samples <= 3 else max(1, num_samples - 2)
         max_attempts = 3
-        evict_by_request = self._evict_by_request
 
         sleep_times: dict[str, float] = {}
         scenario_timings: dict[tuple[int, int, int], list[float]] = {}
@@ -413,14 +395,10 @@ class CuptiBenchmark:
                 time.sleep(self._startup_delay)
                 for sample in range(num_samples):
                     for request_index, jobs in chunk:
-                        should_evict = (
-                            True if evict_by_request is None else evict_by_request.get(request_index, True)
-                        )
                         offset = sample % len(jobs)
                         for config_index, scenarios in jobs[offset:] + jobs[:offset]:
                             for scenario_index, (_, run) in enumerate(scenarios):
-                                if should_evict:
-                                    self.eviction_buffer.add_(1)
+                                self.eviction_buffer.add_(1)
                                 tag_suffix = f"{request_index}/{config_index}/{scenario_index}/{sample}"
                                 if self.sleep_cycles:
                                     with torch.profiler.record_function(f"humming_clock/{tag_suffix}"):
@@ -635,14 +613,7 @@ class CuptiBenchmark:
                             chunk_scenario_count += sum(len(scenarios) for _, scenarios in jobs)
 
                     if chunk:
-                        self._evict_by_request = {
-                            req_idx: _needs_l2_eviction(requests[req_idx][0], current_device.l2_cache_size)
-                            for req_idx, _ in chunk
-                        }
-                        try:
-                            self._measure_session_chunk(chunk, all_results, record_last_samples=False)
-                        finally:
-                            self._evict_by_request = None
+                        self._measure_session_chunk(chunk, all_results, record_last_samples=False)
             except BaseException:
                 for pending_future in in_flight:
                     pending_future.cancel()
@@ -703,12 +674,5 @@ class CuptiBenchmark:
 
         record_last_samples = len(requests) == 1
         for chunk in chunks:
-            self._evict_by_request = {
-                req_idx: _needs_l2_eviction(requests[req_idx][0], current_device.l2_cache_size)
-                for req_idx, _ in chunk
-            }
-            try:
-                self._measure_session_chunk(chunk, all_results, record_last_samples=record_last_samples)
-            finally:
-                self._evict_by_request = None
+            self._measure_session_chunk(chunk, all_results, record_last_samples=record_last_samples)
         return all_results

@@ -140,7 +140,7 @@ class SearchBudgetExceeded(RuntimeError):
 @dataclass(frozen=True)
 class SearchOptions:
     finalists: int = 2
-    relative_tolerance: float = 0.03
+    relative_tolerance: float = 0.015
     max_measurements: int = 4096
     max_points: int = 512
     candidates_per_strategy: int = 4

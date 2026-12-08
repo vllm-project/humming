@@ -880,10 +880,7 @@ class Sm90WgmmaStrategy(BaseMmaStrategy):
             seen.add(key)
             return candidate
 
-        is_moe = self._is_moe(problem)
-        can_flip_sk = (level >= 2 or is_moe or config["use_stream_k"]) and self._can_flip_stream_k_in_refine(
-            problem, config
-        )
+        can_flip_sk = self._can_flip_stream_k_in_refine(problem, config)
         if can_flip_sk:
             flipped = validate(self._apply_schedule(problem, config, not config["use_stream_k"]))
             if flipped is not None:

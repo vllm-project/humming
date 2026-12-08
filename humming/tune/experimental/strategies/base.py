@@ -887,7 +887,9 @@ class BaseMmaStrategy(Strategy):
             return True
         min_sk_k = 512 if lctx.is_a4 else 1024
         max_sk_waves = 8 if ((lctx.is_a4 and ts.k_iters >= 16) or lctx.effective_k >= 2048) else 5
-        return lctx.effective_k >= min_sk_k and waves < max_sk_waves
+        rem_groups = tile_groups % cta_groups
+        has_underhalf_tail = lctx.effective_k >= 2048 and waves <= 24 and rem_groups * 2 < cta_groups
+        return lctx.effective_k >= min_sk_k and (waves < max_sk_waves or has_underhalf_tail)
 
     def _iter_refine_rasters(
         self,
