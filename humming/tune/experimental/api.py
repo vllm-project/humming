@@ -4,7 +4,7 @@ from __future__ import annotations
 
 import math
 import os
-from collections.abc import Iterable, Mapping
+from collections.abc import Mapping
 from typing import Any
 
 import numpy as np
@@ -230,10 +230,8 @@ def _prepare_synthetic_weights(
 
 
 def _resolve_tuning_cache(
-    cache: TuningCache | str | os.PathLike[str] | bool | None,
+    cache: str | os.PathLike[str] | bool | None,
 ) -> TuningCache | None:
-    if isinstance(cache, TuningCache):
-        return cache
     if cache is True:
         return TuningCache()
     if cache is None or cache is False:
@@ -503,17 +501,15 @@ def get_tuned_config(
     gemm_type: str | GemmType | None = "dense",
     device: int | torch.device | None = None,
     *,
-    min_m: int = 1,
-    max_m: int | None = None,
-    top_k: int = 1,
-    expert_probability_cv: float = 0.0,
-    anchors: Iterable[int] = (),
-    weight_tensors: Mapping[str, torch.Tensor] | None = None,
-    options: SearchOptions | None = None,
-    samples: int | None = None,
-    cache: TuningCache | str | os.PathLike[str] | bool | None = True,
+    num_candidates: int = 4,
+    refine_level: int = 1,
+    cache: bool | str | os.PathLike[str] = True,
 ) -> dict[str, Any] | list[tuple[int, int, dict[str, Any]]]:
     """Autotune a single shape_m or full M-range, mirroring get_heuristics_config."""
+    options = SearchOptions(
+        candidates_per_strategy=num_candidates,
+        refine_level=refine_level,
+    )
     device_index = get_device_index(device)
     with torch.cuda.device(device_index):
         if isinstance(layer_config, dict):
@@ -530,12 +526,9 @@ def get_tuned_config(
         if use_f16_accum and layer_config.use_block_scaled_mma:
             raise ValueError("block-scaled layers require FP32 accumulation")
 
-        if max_m is None:
-            resolved_max_m = 65536 if layer_config.num_experts else 8192
-        else:
-            resolved_max_m = max_m
+        min_m = 1
+        max_m = 65536 if layer_config.num_experts else 8192
 
-        anchor_list = tuple(anchors)
         profile = get_device_profile(device_index)
         probe_m = shape_m if isinstance(shape_m, int) else min_m
         problem = TuningProblem(
@@ -546,7 +539,6 @@ def get_tuned_config(
             use_f16_accum=use_f16_accum,
             use_batch_invariant=use_batch_invariant,
             use_m_major_input_scale=use_m_major_input_scale,
-            expert_probability_cv=expert_probability_cv,
         )
 
         # Fast path: return cached results without allocating GPU weights or buffers.
@@ -557,9 +549,7 @@ def get_tuned_config(
                 if cached_point is not None:
                     return cached_point["config"]
             else:
-                cached_intervals = tuning_cache.load_range(
-                    problem, min_m, resolved_max_m, anchors=anchor_list
-                )
+                cached_intervals = tuning_cache.load_range(problem, min_m, max_m)
                 if cached_intervals is not None:
                     return _extend_final_interval(cached_intervals)
 
@@ -569,22 +559,18 @@ def get_tuned_config(
             use_batch_invariant=use_batch_invariant,
             use_m_major_input_scale=use_m_major_input_scale,
         )
-        benchmark_max_m = shape_m if isinstance(shape_m, int) else resolved_max_m
+        benchmark_max_m = shape_m if isinstance(shape_m, int) else max_m
         benchmark = create_layer_benchmark(
             layer_config,
             compute_config,
             max_m=benchmark_max_m,
             device=device_index,
-            top_k=top_k,
-            expert_probability_cv=expert_probability_cv,
-            weight_tensors=weight_tensors,
-            samples=samples,
         )
         tuner = Tuner(problem, benchmark, options=options, cache=tuning_cache)
         if isinstance(shape_m, int):
             return tuner.tune(shape_m).config
 
-        intervals = tuner.tune_range(min_m, resolved_max_m, anchors=anchor_list)
+        intervals = tuner.tune_range(min_m, max_m)
         return _extend_final_interval(intervals)
 
 
