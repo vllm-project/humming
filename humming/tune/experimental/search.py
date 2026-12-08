@@ -882,9 +882,13 @@ class Tuner:
         return total_pending
 
     def _coalesce_point_assignments(self, grid_ms: list[int], selected_by_m: dict[int, str]) -> None:
+        is_dense = not self.problem.layer_config.num_experts
         prev_key: str | None = None
         for shape_m in grid_ms:
             cur_key = selected_by_m[shape_m]
+            if is_dense and shape_m <= 64:
+                prev_key = cur_key
+                continue
             if prev_key is not None and prev_key != cur_key:
                 prev_batch = self._timing_batches.get((shape_m, prev_key))
                 cur_batch = self._timing_batches.get((shape_m, cur_key))
@@ -1013,10 +1017,11 @@ class Tuner:
         if len(intervals) <= 1:
             return
 
+        is_dense = not self.problem.layer_config.num_experts
         short_specs: list[tuple[int, str, list[int], list[str]]] = []
         eval_requests: list[tuple[int, list[str]]] = []
-        for idx, (_, _, cur_key, interval_ms) in enumerate(intervals):
-            if len(interval_ms) > max_len:
+        for idx, (_, upper, cur_key, interval_ms) in enumerate(intervals):
+            if len(interval_ms) > max_len or (is_dense and upper <= 64):
                 continue
             neighbors: list[str] = []
             if idx > 0:
@@ -1365,6 +1370,152 @@ class Tuner:
             updated[interval_index] = (lower, upper, best_key, interval_ms)
         return updated
 
+    def _split_padding_intervals(
+        self,
+        intervals: list[tuple[int, int, str, list[int]]],
+    ) -> list[tuple[int, int, str, list[int]]]:
+        """Split dense intervals where an already-measured config avoids a block_m padding cliff.
+
+        When a winner ``bm_w`` steps up to ``k`` M-tiles right after ``lower``, an
+        already-compiled candidate ``alt`` with ``m_cap = ceil((lower+1)/bm_alt)*bm_alt``
+        falling strictly inside ``(lower, upper)`` can save >=10% padded rows on
+        ``(lower, m_cap]`` (either via a larger ``bm`` needing ``k-1`` tiles or a tighter
+        smaller ``bm``). Only already-measured keys are probed so zero new compiles occur.
+        """
+        if self.problem.layer_config.num_experts or not intervals:
+            return intervals
+
+        measured_by_key: dict[str, list[tuple[int, float]]] = {}
+        for (shape_m, key), elapsed in self.timings.items():
+            if math.isfinite(elapsed):
+                measured_by_key.setdefault(key, []).append((shape_m, elapsed))
+        if len(measured_by_key) <= 1:
+            return intervals
+
+        key_m_unit: dict[str, int] = {}
+        for key in measured_by_key:
+            cfg = config_from_key(key)
+            block_shape = cfg.get("block_shape")
+            if not block_shape:
+                continue
+            m_unit = int(block_shape[0]) * int(cfg.get("multi_cast_size_b", 1))
+            if m_unit > 0:
+                key_m_unit[key] = m_unit
+
+        # Each plan item: (interval_index, cliff_lo, cliff_hi, [(m_cap, valid_keys), ...])
+        split_plans: list[tuple[int, list[tuple[int, int, list[tuple[int, list[str]]]]]]] = []
+        rank_requests: list[tuple[int, list[str]]] = []
+        seen_requests: set[tuple[int, tuple[str, ...]]] = set()
+
+        for interval_index, (lower, upper, winner_key, _) in enumerate(intervals):
+            if upper - lower < 16 or winner_key not in key_m_unit:
+                continue
+            winner_unit = key_m_unit[winner_key]
+            # Check both the interval start and every interior k * winner_unit cliff (k <= 7).
+            cliff_starts = [lower]
+            first_k = (lower // winner_unit) + 1
+            for k in range(max(1, first_k), 8):
+                boundary = k * winner_unit
+                if lower < boundary < upper:
+                    cliff_starts.append(boundary)
+
+            nearby_lo = max(1, lower // 2)
+            nearby_hi = upper * 2
+            cliff_plans: list[tuple[int, int, list[tuple[int, list[str]]]]] = []
+            for idx, cliff_lo in enumerate(cliff_starts):
+                cliff_hi = cliff_starts[idx + 1] if idx + 1 < len(cliff_starts) else upper
+                if cliff_hi - cliff_lo < 16:
+                    continue
+                winner_tiles = math.ceil((cliff_lo + 1) / winner_unit)
+                if winner_tiles > 8:
+                    continue
+                winner_padded = winner_tiles * winner_unit
+
+                best_alt_by_cap: dict[int, tuple[float, str]] = {}
+                for alt_key, alt_unit in key_m_unit.items():
+                    if alt_key == winner_key or alt_unit == winner_unit:
+                        continue
+                    alt_tiles = math.ceil((cliff_lo + 1) / alt_unit)
+                    m_cap = alt_tiles * alt_unit
+                    if not (cliff_lo < m_cap < cliff_hi) or m_cap > 0.90 * winner_padded:
+                        continue
+                    nearby_times = [
+                        elapsed
+                        for m_val, elapsed in measured_by_key[alt_key]
+                        if nearby_lo <= m_val <= nearby_hi
+                    ]
+                    if not nearby_times:
+                        continue
+                    ref_time = min(nearby_times)
+                    prev = best_alt_by_cap.get(m_cap)
+                    if prev is None or ref_time < prev[0]:
+                        best_alt_by_cap[m_cap] = (ref_time, alt_key)
+
+                if not best_alt_by_cap:
+                    continue
+                # Prefer up to 2 split points per cliff with the largest padding savings (smallest m_cap).
+                chosen_caps = sorted(best_alt_by_cap.items(), key=lambda item: item[0])[:2]
+                cliff_probes: list[tuple[int, list[str]]] = []
+                for m_cap, (_, alt_key) in chosen_caps:
+                    problem = self._problem_at(m_cap)
+                    valid_keys = [
+                        valid_key
+                        for key in (winner_key, alt_key)
+                        if (valid_key := self._validate_interval_key(problem, key)) is not None
+                    ]
+                    if len(valid_keys) < 2:
+                        continue
+                    cliff_probes.append((m_cap, valid_keys))
+                    dedup_key = (m_cap, tuple(valid_keys))
+                    if dedup_key not in seen_requests:
+                        seen_requests.add(dedup_key)
+                        rank_requests.append((m_cap, valid_keys))
+                if cliff_probes:
+                    cliff_plans.append((cliff_lo, cliff_hi, cliff_probes))
+            if cliff_plans:
+                split_plans.append((interval_index, cliff_plans))
+
+        if not rank_requests:
+            return intervals
+
+        self._rank_many(rank_requests, require_same_batch=True)
+        plan_by_index = dict(split_plans)
+        min_split_gain = max(0.03, self.options.relative_tolerance)
+        split_result: list[tuple[int, int, str, list[int]]] = []
+        for interval_index, interval in enumerate(intervals):
+            cliff_plans = plan_by_index.get(interval_index)
+            if not cliff_plans:
+                split_result.append(interval)
+                continue
+            lower, upper, winner_key, _ = interval
+            cursor = lower
+            for cliff_lo, _, probes in cliff_plans:
+                best_split: tuple[int, str, float] | None = None
+                for m_cap, valid_keys in probes:
+                    winner_time = self.timings.get((m_cap, winner_key), math.inf)
+                    if not math.isfinite(winner_time) or winner_time <= 0.0:
+                        continue
+                    for alt_key in valid_keys:
+                        if alt_key == winner_key:
+                            continue
+                        alt_time = self.timings.get((m_cap, alt_key), math.inf)
+                        if not math.isfinite(alt_time) or alt_time <= 0.0:
+                            continue
+                        gain = winner_time / alt_time - 1.0
+                        if gain > min_split_gain and (best_split is None or gain > best_split[2]):
+                            best_split = (m_cap, alt_key, gain)
+                if best_split is None:
+                    continue
+                m_cap, alt_key, _ = best_split
+                if cliff_lo > cursor:
+                    split_result.append((cursor, cliff_lo, winner_key, [cliff_lo]))
+                self.probe_ms.add(m_cap)
+                split_result.append((cliff_lo, m_cap, alt_key, [m_cap]))
+                cursor = m_cap
+            if cursor < upper:
+                split_result.append((cursor, upper, winner_key, [upper]))
+        return split_result
+
     def tune_range(
         self,
         min_m: int,
@@ -1427,6 +1578,7 @@ class Tuner:
 
         self.probe_ms.update(grid_ms)
         final_intervals = self._intervals_from_points(min_m, grid_ms, selected_by_m)
+        final_intervals = self._split_padding_intervals(final_intervals)
         result = [(lower, upper, config_from_key(key)) for lower, upper, key, _ in final_intervals]
         if self.cache is not None:
             self.cache.save_range(self.problem, min_m, max_m, result, anchors=anchor_list)
