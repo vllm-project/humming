@@ -1565,6 +1565,9 @@ class BaseMmaStrategy(Strategy):
                         add_bm(anchor)
             return sorted(candidates)
 
+        if shape_m <= min_bm:
+            return [min_bm]
+
         # Tight cover and balanced full-M tile (eliminates padding cliffs on non-divisible M).
         full_m_blocks = math.ceil(shape_m / max_bm)
         add_bm(math.ceil(shape_m / full_m_blocks))
