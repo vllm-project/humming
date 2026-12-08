@@ -152,6 +152,43 @@ def _aggregate_sample_times(values: Sequence[float]) -> float:
     return statistics.median(sorted_values)
 
 
+def _aggregate_drift_normalized(
+    config_indices: Sequence[int],
+    values_by_config: dict[int, list[float]],
+    minimum_samples: int,
+) -> dict[int, float]:
+    """Cancel common GPU clock drift across samples by per-sample geomean normalization."""
+    if len(config_indices) < 2:
+        return {
+            cfg_idx: _aggregate_sample_times([v for v in values_by_config[cfg_idx] if v > 0])
+            for cfg_idx in config_indices
+        }
+
+    num_samples = len(values_by_config[config_indices[0]])
+    shared_samples = [
+        sample
+        for sample in range(num_samples)
+        if all(values_by_config[cfg_idx][sample] > 0 for cfg_idx in config_indices)
+    ]
+    if len(shared_samples) < max(2, minimum_samples):
+        return {
+            cfg_idx: _aggregate_sample_times([v for v in values_by_config[cfg_idx] if v > 0])
+            for cfg_idx in config_indices
+        }
+
+    scales: dict[int, float] = {}
+    for sample in shared_samples:
+        log_sum = sum(math.log(values_by_config[cfg_idx][sample]) for cfg_idx in config_indices)
+        scales[sample] = math.exp(log_sum / len(config_indices))
+
+    baseline_scale = statistics.median(scales.values())
+    results: dict[int, float] = {}
+    for cfg_idx in config_indices:
+        normalized = [values_by_config[cfg_idx][sample] / scales[sample] for sample in shared_samples]
+        results[cfg_idx] = _aggregate_sample_times(normalized) * baseline_scale
+    return results
+
+
 class CuptiBenchmark:
     _learned_startup_delay: float = 0.01
 
@@ -393,8 +430,8 @@ class CuptiBenchmark:
                 # Let activity collection settle after the first GPU work, before
                 # issuing the samples that must have complete timestamps.
                 time.sleep(self._startup_delay)
-                for sample in range(num_samples):
-                    for request_index, jobs in chunk:
+                for request_index, jobs in chunk:
+                    for sample in range(num_samples):
                         offset = sample % len(jobs)
                         for config_index, scenarios in jobs[offset:] + jobs[:offset]:
                             for scenario_index, (_, run) in enumerate(scenarios):
@@ -437,6 +474,21 @@ class CuptiBenchmark:
                 )
 
         for request_index, jobs in chunk:
+            config_indices = [config_index for config_index, _ in jobs]
+            num_scenarios = len(jobs[0][1]) if jobs else 0
+            all_same_scenario_count = all(len(scenarios) == num_scenarios for _, scenarios in jobs)
+
+            scenario_medians_by_config: dict[int, list[float]] = {cfg_idx: [] for cfg_idx in config_indices}
+            if all_same_scenario_count and num_scenarios > 0:
+                for scenario_index in range(num_scenarios):
+                    values_by_config = {
+                        cfg_idx: scenario_timings[(request_index, cfg_idx, scenario_index)]
+                        for cfg_idx in config_indices
+                    }
+                    agg = _aggregate_drift_normalized(config_indices, values_by_config, minimum_samples)
+                    for cfg_idx in config_indices:
+                        scenario_medians_by_config[cfg_idx].append(agg[cfg_idx])
+
             for config_index, scenarios in jobs:
                 total_weight = sum(weight for weight, _ in scenarios)
                 weighted_sum = 0.0
@@ -449,7 +501,12 @@ class CuptiBenchmark:
                     complete_indices = [sample for sample, value in enumerate(values) if value > 0]
                     complete_values = [values[sample] for sample in complete_indices]
                     self.missing_sample_count += num_samples - len(complete_values)
-                    scenario_median = _aggregate_sample_times(complete_values)
+                    if all_same_scenario_count and scenario_index < len(
+                        scenario_medians_by_config[config_index]
+                    ):
+                        scenario_median = scenario_medians_by_config[config_index][scenario_index]
+                    else:
+                        scenario_median = _aggregate_sample_times(complete_values)
                     medians.append(scenario_median)
                     weighted_sum += weight * scenario_median
                     if record_last_samples and scenario_index == 0:
