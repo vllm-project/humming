@@ -681,11 +681,7 @@ class Sm12xMmaStrategy(BaseMmaStrategy):
         for delta in (1, -1):
             next_ctas = config["num_ctas_per_sm"] + delta
             if 1 <= next_ctas <= (2 if block_m >= 64 else 4):
-                stage_opts = (
-                    range(config["num_stages"], 1, -1)
-                    if (level >= 2 and delta > 0)
-                    else (config["num_stages"],)
-                )
+                stage_opts = range(config["num_stages"], 1, -1) if delta > 0 else (config["num_stages"],)
                 for next_stages in stage_opts:
                     cta_base = config | {
                         "num_ctas_per_sm": next_ctas,
