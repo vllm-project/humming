@@ -732,9 +732,18 @@ class Sm12xMmaStrategy(BaseMmaStrategy):
             else:
                 alt_reuses = ("last_stage",)
             for alt_reuse in alt_reuses:
-                reuse_cfg = validate(config | {"smem_reuse_mode": alt_reuse})
-                if reuse_cfg is not None:
-                    yield reuse_cfg
+                stage_opts = (
+                    range(config["num_stages"], 1, -1)
+                    if alt_reuse == "none"
+                    else (min(max_stages, config["num_stages"] + 1), config["num_stages"])
+                )
+                for next_stages in dict.fromkeys(stage_opts):
+                    reuse_cfg = validate(
+                        self._with_num_stages(problem, config | {"smem_reuse_mode": alt_reuse}, next_stages)
+                    )
+                    if reuse_cfg is not None:
+                        yield reuse_cfg
+                        break
 
         is_plain_mxfp8 = (
             not is_warp_spec

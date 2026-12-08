@@ -726,13 +726,18 @@ class Sm90WgmmaStrategy(BaseMmaStrategy):
         for delta in cta_deltas:
             next_cta = config["num_ctas_per_sm"] + delta
             if 1 <= next_cta <= max_plain_ctas:
-                resized = validate(
-                    self._apply_schedule(
-                        problem, config | {"num_ctas_per_sm": next_cta}, config["use_stream_k"]
+                stage_opts = range(config["num_stages"], 2, -1) if delta > 0 else (config["num_stages"],)
+                for next_stages in stage_opts:
+                    resized = validate(
+                        self._apply_schedule(
+                            problem,
+                            config | {"num_ctas_per_sm": next_cta, "num_stages": next_stages},
+                            config["use_stream_k"],
+                        )
                     )
-                )
-                if resized is not None:
-                    yield resized
+                    if resized is not None:
+                        yield resized
+                        break
 
         current_tma = bool(config.get("use_tma", False))
         next_tma = not current_tma
@@ -823,13 +828,18 @@ class Sm90WgmmaStrategy(BaseMmaStrategy):
             for delta in (1, -1):
                 next_cta = config["num_ctas_per_sm"] + delta
                 if 1 <= next_cta <= max_ws_ctas:
-                    resized = validate(
-                        self._apply_schedule(
-                            problem, config | {"num_ctas_per_sm": next_cta}, config["use_stream_k"]
+                    stage_opts = range(config["num_stages"], 2, -1) if delta > 0 else (config["num_stages"],)
+                    for next_stages in stage_opts:
+                        resized = validate(
+                            self._apply_schedule(
+                                problem,
+                                config | {"num_ctas_per_sm": next_cta, "num_stages": next_stages},
+                                config["use_stream_k"],
+                            )
                         )
-                    )
-                    if resized is not None:
-                        yield resized
+                        if resized is not None:
+                            yield resized
+                            break
 
         # Only try disabling multicast back to 1x1; enabling/flipping cluster dims in refine is redundant.
         can_disable_multicast = (

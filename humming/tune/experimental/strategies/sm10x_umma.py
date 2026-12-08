@@ -608,10 +608,21 @@ class Sm10xUmmaStrategy(BaseMmaStrategy):
             else:
                 cta_choices = (2 if config["num_ctas_per_sm"] == 1 else 1,)
             for alt_cta in cta_choices:
-                cta_base = config | {"num_ctas_per_sm": alt_cta, "raster_group_m": None}
-                cta_cfg = validate(self._apply_schedule(problem, cta_base, config["use_stream_k"]))
-                if cta_cfg is not None:
-                    yield cta_cfg
+                stage_opts = (
+                    range(config["num_stages"], 1, -1)
+                    if alt_cta > config["num_ctas_per_sm"]
+                    else (config["num_stages"],)
+                )
+                for next_stages in stage_opts:
+                    cta_base = config | {
+                        "num_ctas_per_sm": alt_cta,
+                        "num_stages": next_stages,
+                        "raster_group_m": None,
+                    }
+                    cta_cfg = validate(self._apply_schedule(problem, cta_base, config["use_stream_k"]))
+                    if cta_cfg is not None:
+                        yield cta_cfg
+                        break
         else:
             one_cta_tile = self._make_umma_tile(
                 problem,

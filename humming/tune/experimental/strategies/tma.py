@@ -825,13 +825,18 @@ class TmaMmaStrategy(BaseMmaStrategy):
             for delta in (1, -1):
                 next_ctas = config["num_ctas_per_sm"] + delta
                 if 1 <= next_ctas <= 4:
-                    resized = validate(
-                        self._apply_schedule(
-                            problem, config | {"num_ctas_per_sm": next_ctas}, config["use_stream_k"]
+                    stage_opts = range(config["num_stages"], 1, -1) if delta > 0 else (config["num_stages"],)
+                    for next_stages in stage_opts:
+                        resized = validate(
+                            self._apply_schedule(
+                                problem,
+                                config | {"num_ctas_per_sm": next_ctas, "num_stages": next_stages},
+                                config["use_stream_k"],
+                            )
                         )
-                    )
-                    if resized is not None:
-                        yield resized
+                        if resized is not None:
+                            yield resized
+                            break
 
         current_reuse = config.get("smem_reuse_mode", "all_stages")
         alt_reuse = "last_stage" if current_reuse == "none" else "none"
