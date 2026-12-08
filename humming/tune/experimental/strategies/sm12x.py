@@ -340,8 +340,9 @@ class Sm12xMmaStrategy(BaseMmaStrategy):
         if k_ratio >= 4.0 and (bm >= 32 or has_partial):
             extra_iter_clk += 110.0 * (k_ratio / 4.0)
         scale_group = max(layer.input_scale_group_size, layer.weight_scale_group_size)
-        if has_partial and scale_group > 0 and bk < scale_group:
-            extra_iter_clk += 95.0
+        if scale_group > 0 and bk < scale_group:
+            scale_penalty = 95.0 if has_partial else 55.0
+            extra_iter_clk += scale_penalty * (scale_group / bk - 1.0)
         if is_decode_ws:
             extra_iter_clk += 40.0 if is_native else 95.0
         split_k_epilogue = 0.0

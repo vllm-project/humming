@@ -240,7 +240,7 @@ def _worst_padding_probe_m(
 
 
 def _get_adaptive_m_step(current_m: int, base_small_step: int, wave_m: float, k_scale: float) -> int:
-    if current_m < 64:
+    if current_m < (192 if base_small_step == 8 else 64):
         return base_small_step
     if current_m < 256:
         return 16
@@ -387,10 +387,10 @@ def build_range_grid(
 
     if options.min_step <= 8:
         points.update(m for m in (1, 2, 4, 8) if min_m <= m <= max_m)
-    if device.sm_version == 90:
-        # SM90 WGMMA uses block_m=168 (21*8); its 1- and 2-tile ceilings sit
-        # between 16-aligned grid steps (160/176 and 320/352).
-        points.update(m for m in (168, 336) if min_m <= m <= max_m)
+    if device.sm_version == 90 and min_m <= 336 <= max_m:
+        # SM90 WGMMA uses block_m=168 (21*8); step=8 up to 192 covers 1-tile
+        # ceilings (136/152/168/184) and 336 covers the 2-tile ceiling (320/352).
+        points.add(336)
 
     base_small_step = 8 if device.sm_version == 90 else 16
     current_m = max(base_small_step, options.min_step)

@@ -484,8 +484,10 @@ class Sm75Sm8xMmaStrategy(BaseMmaStrategy):
         scored = [(self._score_config(problem, cfg, eval_ctx=eval_ctx), cfg) for cfg in pool]
 
         def get_regime_key(cfg: dict[str, Any]) -> tuple:
-            ts = eval_ctx.get_tile_static(cfg)
-            return (cfg["block_shape"], bool(cfg["use_stream_k"]), eval_ctx.effective_ctas(cfg, ts))
+            if is_moe:
+                ts = eval_ctx.get_tile_static(cfg)
+                return (cfg["block_shape"], bool(cfg["use_stream_k"]), eval_ctx.effective_ctas(cfg, ts))
+            return (cfg["block_shape"], bool(cfg["use_stream_k"]))
 
         ranked = self._select_diverse_top_k(
             scored,

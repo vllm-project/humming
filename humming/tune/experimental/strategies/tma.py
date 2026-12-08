@@ -784,14 +784,23 @@ class TmaMmaStrategy(BaseMmaStrategy):
             else (lambda cfg: (bool(cfg.get("use_warp_spec", False)), bool(cfg["use_stream_k"])))
         )
 
+        is_moe = eval_ctx.layer.is_moe
+
         def get_regime_key(cfg: dict[str, Any]) -> tuple:
             ts = eval_ctx.get_tile_static(cfg)
+            if is_moe:
+                return (
+                    ts.use_ws,
+                    ts.use_tma,
+                    bool(cfg["use_stream_k"]),
+                    cfg["block_shape"],
+                    eval_ctx.effective_ctas(cfg, ts),
+                )
             return (
                 ts.use_ws,
                 ts.use_tma,
                 bool(cfg["use_stream_k"]),
                 cfg["block_shape"],
-                eval_ctx.effective_ctas(cfg, ts),
             )
 
         ranked = self._select_diverse_top_k(
