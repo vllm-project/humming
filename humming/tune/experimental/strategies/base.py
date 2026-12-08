@@ -1395,13 +1395,14 @@ class BaseMmaStrategy(Strategy):
         # SM75 double buffering and WarpSpec TMA mbarrier overlap 2-stage pipelines cleanly.
         if stages <= 2:
             overlap_loss = 0.0 if sm_version < 80 else (0.12 if is_ws_or_umma else 0.55)
-            if is_moe:
-                if k_iters <= 1:
-                    overlap_loss = 0.0
-                elif active_ctas >= 2:
-                    overlap_loss /= active_ctas
+            if is_moe and k_iters <= 1:
+                overlap_loss = 0.0
+            elif active_ctas >= 2 and (is_moe or sm_version < 90):
+                overlap_loss /= active_ctas
         elif stages == 3:
             overlap_loss = 0.0 if sm_version < 80 else (0.04 if is_ws_or_umma else 0.14)
+            if active_ctas >= 2 and sm_version < 90:
+                overlap_loss /= active_ctas
         else:
             overlap_loss = 0.0
         t_body_clk = max(t_compute_clk, t_mem_clk) + overlap_loss * min(t_compute_clk, t_mem_clk)

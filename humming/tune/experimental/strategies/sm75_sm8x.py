@@ -480,7 +480,7 @@ class Sm75Sm8xMmaStrategy(BaseMmaStrategy):
             axis_fn=lambda cfg: (bool(cfg["use_stream_k"]), cfg["block_shape"][1] >= 128),
             top_k=self.max_candidates,
             diverse_prefix=4,
-            axis_ratio_limit=1.40,
+            axis_ratio_limit=1.55,
             config_key_fn=eval_ctx.config_key,
         )
         yield from self._finalize_proposed_configs(problem, ranked)
