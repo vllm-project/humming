@@ -1565,6 +1565,7 @@ class BaseMmaStrategy(Strategy):
                         add_bm(anchor)
             return sorted(candidates)
 
+        tight_bm = min(max_bm, max(min_bm, align_fn(shape_m)))
         if shape_m <= min_bm:
             return [min_bm]
 
@@ -1600,7 +1601,7 @@ class BaseMmaStrategy(Strategy):
             if min_bm <= anchor <= max_bm and anchor <= max(shape_m, 64):
                 add_bm(anchor)
 
-        return sorted(candidates)
+        return sorted(bm for bm in candidates if bm <= tight_bm)
 
     def _select_diverse_top_k(
         self,
