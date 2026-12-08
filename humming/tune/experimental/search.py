@@ -145,13 +145,8 @@ class SearchOptions:
     max_points: int = 512
     candidates_per_strategy: int = 4
     min_step: int = 1
-    refine: bool = True
     refine_level: int = 1
     adaptive_step: bool = True
-
-    @property
-    def effective_refine_level(self) -> int:
-        return self.refine_level if self.refine else 0
 
     def __post_init__(self):
         if self.finalists not in (1, 2):
@@ -716,7 +711,7 @@ class Tuner:
     def _expand_refinement_keys(
         self, problem: TuningProblem, seed_key: str, *, level: int | None = None
     ) -> list[str]:
-        eff_level = self.options.effective_refine_level if level is None else level
+        eff_level = self.options.refine_level if level is None else level
         if eff_level <= 0:
             return []
         strategy_level = min(eff_level, 2)
@@ -767,14 +762,10 @@ class Tuner:
         self,
         shape_ms: Iterable[int],
         *,
-        refine: bool | None = None,
+        refine_level: int | None = None,
         publish_points: bool = True,
     ) -> dict[int, PointResult]:
-        eff_refine_level = (
-            self.options.effective_refine_level
-            if refine is None
-            else (max(1, self.options.refine_level) if refine else 0)
-        )
+        eff_refine_level = self.options.refine_level if refine_level is None else refine_level
         use_refine = eff_refine_level > 0
         ordered_ms = list(dict.fromkeys(shape_ms))
         pending_ms = [shape_m for shape_m in ordered_ms if shape_m not in self.points]
@@ -1325,7 +1316,7 @@ class Tuner:
                 return cached_intervals
 
         grid_ms = build_range_grid(self.problem, min_m, max_m, self.options, anchors=anchor_list)
-        coarse = self._tune_many(grid_ms, refine=False, publish_points=False)
+        coarse = self._tune_many(grid_ms, refine_level=0, publish_points=False)
         selected_by_m = {shape_m: coarse[shape_m].selected for shape_m in grid_ms}
 
         self._coalesce_point_assignments(grid_ms, selected_by_m)
@@ -1334,11 +1325,11 @@ class Tuner:
         )
         self._absorb_short_intervals(min_m, grid_ms, selected_by_m, max_len=2)
 
-        eff_refine_level = self.options.effective_refine_level
-        if eff_refine_level > 0:
+        refine_level = self.options.refine_level
+        if refine_level > 0:
             intervals = self._intervals_from_points(min_m, grid_ms, selected_by_m)
             refined = self._refine_intervals(intervals)
-            if eff_refine_level >= 3:
+            if refine_level >= 3:
                 changed_indices = [
                     idx
                     for idx, (old_iv, new_iv) in enumerate(zip(intervals, refined, strict=True))
