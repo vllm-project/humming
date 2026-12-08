@@ -345,6 +345,8 @@ class Sm75Sm8xMmaStrategy(BaseMmaStrategy):
                 warps.append((wm_main, 16, bk))
             if can_split_k and bk >= 128 * k_scale:
                 warps.append((bm, 64, min_wk))
+                if bm <= 64:
+                    warps.append((bm, 32, min_wk))
             if bm >= 32 and bm % 32 == 0:
                 warps.append((bm // 2, 32, bk))
             warps.append((wm_main, 32, bk))

@@ -499,14 +499,16 @@ class Sm90WgmmaStrategy(BaseMmaStrategy):
         if is_h20:
             return 128, (32, 64, 96, 128)
         if has_partial_a8:
-            return 192, (64, 96, 128, 192)
+            return 192, (64, 96, 128, 144, 160, 176, 192)
         if a_bits == 16:
             max_bm = 256 if (is_same_width or problem.use_f16_accum) else 192
-            return max_bm, (64, 128, 160, 176, 192)
+            anchors = (64, 128, 144, 160, 176, 192, 256) if max_bm == 256 else (64, 128, 144, 160, 176, 192)
+            return max_bm, anchors
         if is_same_width:
-            return 256, (64, 128, 192, 256)
+            return 256, (64, 128, 144, 160, 176, 192, 256)
         max_bm = 256 if problem.use_f16_accum else 192
-        return max_bm, (64, 128, 176, 192)
+        anchors = (64, 128, 144, 160, 176, 192, 256) if max_bm == 256 else (64, 128, 144, 160, 176, 192)
+        return max_bm, anchors
 
     @classmethod
     def _get_warp_k_options(cls, problem: TuningProblem, bm: int, bk: int) -> tuple[int, ...]:
