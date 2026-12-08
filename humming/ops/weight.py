@@ -211,10 +211,15 @@ def _repack_weight_op(
 
         assert zero_point.shape == zero_point_shape
 
+    out_shape_n = shape_n if padded_shape_n is None else padded_shape_n
+    out_shape_k = shape_k if padded_shape_k is None else padded_shape_k
+    assert out_shape_n >= shape_n and out_shape_n % 64 == 0
+    assert out_shape_k >= shape_k and out_shape_k % (512 // activation_bits) == 0
+
     pack_size_k = 64 if use_packed_k_layout else 256 // activation_bits
     output_shape: tuple[int, ...] = (
-        shape_k // pack_size_k,
-        shape_n * pack_size_k * weight_bits // 32,
+        out_shape_k // pack_size_k,
+        out_shape_n * pack_size_k * weight_bits // 32,
     )
     if inputs.ndim == 3:
         output_shape = (num_experts,) + output_shape

@@ -154,7 +154,7 @@ __global__ void weight_repack_nk(
     uint32_t smem_offset = i * 32 + threadIdx.x;
     uint32_t row = smem_offset / smem_stride + blockIdx.x * 64;
     uint32_t col = smem_offset % smem_stride + blockIdx.y * smem_stride;
-    uint32_t glob_offset = row * gmem_stride + col + blockIdx.z * (gmem_stride * shape_n);
+    size_t glob_offset = static_cast<size_t>(blockIdx.z) * shape_n * gmem_stride + static_cast<size_t>(row) * gmem_stride + col;
 
     if (row < shape_n && col < gmem_stride) {
       smem_arr[smem_offset] = in_ptr[glob_offset];
@@ -174,10 +174,12 @@ __global__ void weight_repack_nk(
           for (uint32_t j = 0; j < zp_smem_stride; j++) {
             uint32_t row = blockIdx.x * zp_smem_num_rows + i * 32 + threadIdx.x;
             uint32_t col = (blockIdx.y * 64 + j * kGroupSizeZP) / kGroupSizeZP;
-            uint32_t glob_offset = row * zp_gmem_stride + col + blockIdx.z * (zp_gmem_stride * (shape_n * kNumBitsB / 32));
+            size_t glob_offset = static_cast<size_t>(blockIdx.z) * zp_gmem_stride * zp_max_row + static_cast<size_t>(row) * zp_gmem_stride + col;
 
             if (row < zp_max_row && col < zp_gmem_stride) {
               zp_smem[i * 32 + threadIdx.x][j] = zp_ptr[glob_offset];
+            } else {
+              zp_smem[i * 32 + threadIdx.x][j] = 0;
             }
           }
         }
@@ -274,8 +276,8 @@ __global__ void weight_repack_nk(
 
   humming_pack_weight<kNumBitsB, kNumBitsA, kUseNativeDequant>(reinterpret_cast<uint32_t *>(tmp), out_arr, interleave_mode);
 
-  uint32_t out_stride = (256 / kNumBitsA) * padded_shape_n * kNumBitsB / 32;
-  uint32_t col_offset = (256 / kNumBitsA) * (64 * blockIdx.x) * kNumBitsB / 32;
+  size_t out_stride = static_cast<size_t>(256 / kNumBitsA) * padded_shape_n * kNumBitsB / 32;
+  size_t col_offset = static_cast<size_t>(256 / kNumBitsA) * (64 * blockIdx.x) * kNumBitsB / 32;
 
   constexpr uint32_t num_output_rows = kNumBitsA / 4;
   constexpr uint32_t num_ints_per_row = 16 * kNumBitsB / kNumBitsA;
@@ -284,9 +286,9 @@ __global__ void weight_repack_nk(
     static_assert(kNumBitsA == 8);
     static_assert(kNumBitsB % 2 == 0, "packed-K layout requires even-bit weight");
     constexpr uint32_t hb = kNumBitsB / 2;
-    uint32_t packed_out_stride = 64 * padded_shape_n * kNumBitsB / 32;
-    uint32_t packed_max_row = gridDim.z * padded_shape_k / 64;
-    uint32_t row = (blockIdx.y * 64 + blockIdx.z * padded_shape_k) / 64;
+    size_t packed_out_stride = static_cast<size_t>(64) * padded_shape_n * kNumBitsB / 32;
+    size_t packed_max_row = static_cast<size_t>(gridDim.z) * padded_shape_k / 64;
+    size_t row = (static_cast<size_t>(blockIdx.y) * 64 + static_cast<size_t>(blockIdx.z) * padded_shape_k) / 64;
     if (row < packed_max_row) {
       PRAGMA_UNROLL
       for (uint32_t i = 0; i < num_output_rows; i++) {
@@ -296,7 +298,7 @@ __global__ void weight_repack_nk(
           for (uint32_t k = 0; k < kNumBitsB; k++) {
             uint32_t region = blockIdx.x * 4 + j * 2 + k / hb;
             uint32_t s = i * hb + k % hb;
-            uint32_t col = region * (32 * kNumBitsB) + threadIdx.x * kNumBitsB + s;
+            size_t col = static_cast<size_t>(region) * (32 * kNumBitsB) + threadIdx.x * kNumBitsB + s;
             out_ptr[row * packed_out_stride + col] = out_arr[i * num_ints_per_row + j * kNumBitsB + k];
           }
         }
@@ -309,13 +311,13 @@ __global__ void weight_repack_nk(
   for (uint32_t i = 0; i < num_output_rows; i++) {
     // A partial last K tile must not write past its own expert into the next one.
     if (blockIdx.y * 64 + i * (256 / kNumBitsA) >= padded_shape_k) continue;
-    uint32_t row = (blockIdx.y * 64 + blockIdx.z * padded_shape_k) / (256 / kNumBitsA) + i;
+    size_t row = (static_cast<size_t>(blockIdx.y) * 64 + static_cast<size_t>(blockIdx.z) * padded_shape_k) / (256 / kNumBitsA) + i;
 
     PRAGMA_UNROLL
     for (uint32_t j = 0; j < num_ints_per_row / kNumBitsB; j++) {
       PRAGMA_UNROLL
       for (uint32_t k = 0; k < kNumBitsB; k++) {
-        uint32_t col = col_offset + j * 32 * kNumBitsB + threadIdx.x * kNumBitsB + k;
+        size_t col = col_offset + j * 32 * kNumBitsB + threadIdx.x * kNumBitsB + k;
         out_ptr[row * out_stride + col] = out_arr[i * num_ints_per_row + j * kNumBitsB + k];
       }
     }

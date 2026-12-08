@@ -242,3 +242,98 @@ def test_repack_weight_inplace_rejects_resize():
     with pytest.raises(AssertionError):
         ops.repack_weight(inputs, 4, 16, True, outputs=torch.empty_like(inputs), inplace=True)
     assert torch.all(inputs == 0)
+
+
+@pytest.mark.skipif(not torch.cuda.is_available(), reason="CUDA is required")
+@pytest.mark.parametrize("shape", [(32, 96), (3, 32, 96)])
+@pytest.mark.parametrize("activation_bits,use_packed_k_layout", [(16, False), (8, True)])
+@pytest.mark.parametrize("use_zero_point", [False, True])
+def test_repack_weight_padded(shape, activation_bits, use_packed_k_layout, use_zero_point):
+    weight_bits = 4
+    padded_shape_n, padded_shape_k = 128, 192
+    inputs = torch.randint(
+        -(1 << 31),
+        (1 << 31) - 1,
+        (*shape[:-1], shape[-1] * weight_bits // 32),
+        dtype=torch.int32,
+        device="cuda",
+    )
+    padded_inputs = torch.nn.functional.pad(
+        inputs,
+        (0, (padded_shape_k - shape[-1]) * weight_bits // 32, 0, padded_shape_n - shape[-2]),
+    )
+    kwargs = dict(
+        weight_bits=weight_bits,
+        activation_bits=activation_bits,
+        is_weight_packed=True,
+        use_packed_k_layout=use_packed_k_layout,
+    )
+    expected_kwargs = dict(kwargs)
+    if use_zero_point:
+        group_size_zp = 64
+        zero_codes = torch.randint(
+            1,
+            1 << weight_bits,
+            (*shape[:-1], math.ceil(shape[-1] / group_size_zp)),
+            dtype=torch.int32,
+            device="cuda",
+        )
+        zero_point = ops.pack_weight(zero_codes.transpose(-1, -2).contiguous(), weight_bits).transpose(-1, -2)
+        padded_zero_point = torch.nn.functional.pad(
+            zero_point.contiguous(),
+            (
+                0,
+                math.ceil(padded_shape_k / group_size_zp) - zero_point.size(-1),
+                0,
+                padded_shape_n * weight_bits // 32 - zero_point.size(-2),
+            ),
+        )
+        zp_common = dict(
+            group_size_zp=group_size_zp,
+            should_preprocess_for_int2fp=True,
+            should_preprocess_with_zp=True,
+        )
+        kwargs.update(zero_point=zero_point, **zp_common)
+        expected_kwargs.update(zero_point=padded_zero_point, **zp_common)
+
+    expected = ops.repack_weight(padded_inputs, **expected_kwargs)
+    actual = ops.repack_weight(inputs, padded_shape_n=padded_shape_n, padded_shape_k=padded_shape_k, **kwargs)
+    torch.testing.assert_close(actual, expected, rtol=0, atol=0)
+
+    out = torch.full_like(expected, 0x5A5A5A5A)
+    returned = ops.repack_weight(
+        inputs, padded_shape_n=padded_shape_n, padded_shape_k=padded_shape_k, outputs=out, **kwargs
+    )
+    assert returned is out
+    torch.testing.assert_close(out, expected, rtol=0, atol=0)
+
+
+@pytest.mark.skipif(not torch.cuda.is_available(), reason="CUDA is required")
+def test_repack_weight_multi_expert_unpacked_zp():
+    num_experts, shape_n, shape_k, group_size_zp, weight_bits = 3, 64, 128, 64, 4
+    inputs = torch.randint(
+        0, 1 << weight_bits, (num_experts, shape_n, shape_k), dtype=torch.int32, device="cuda"
+    )
+    zero_point = torch.randint(
+        0,
+        1 << weight_bits,
+        (num_experts, shape_n, shape_k // group_size_zp),
+        dtype=torch.int32,
+        device="cuda",
+    )
+    for expert in range(num_experts):
+        zero_point[expert] = (zero_point[expert] + expert * 5) % (1 << weight_bits)
+
+    kwargs = dict(
+        weight_bits=weight_bits,
+        activation_bits=8,
+        is_weight_packed=False,
+        should_preprocess_for_int2fp=True,
+        should_preprocess_with_zp=True,
+        group_size_zp=group_size_zp,
+    )
+    actual = ops.repack_weight(inputs, zero_point=zero_point, **kwargs)
+    expected = torch.stack(
+        [ops.repack_weight(inputs[e], zero_point=zero_point[e], **kwargs) for e in range(num_experts)]
+    )
+    torch.testing.assert_close(actual, expected, rtol=0, atol=0)
