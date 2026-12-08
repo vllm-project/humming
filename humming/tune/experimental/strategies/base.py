@@ -211,7 +211,8 @@ class _ProblemEvalContext:
         if cfg["use_stream_k"]:
             return ts.ctas
         tiles = self.get_tile_geometry(ts)[0]
-        return ts.ctas if tiles > self.layer.num_sms else 1
+        max_useful_ctas = max(1, math.ceil(tiles / max(1, ts.single_cta_grid)))
+        return min(ts.ctas, max_useful_ctas)
 
     def config_key(self, cfg: dict[str, Any]) -> tuple:
         ts = self.layer.tile_static_by_id.get(id(cfg))
@@ -863,6 +864,14 @@ class BaseMmaStrategy(Strategy):
         # compiling a distinct CUBIN for every intermediate M tile count.
         return max(1, min(upper_bound, 4096))
 
+    def _max_useful_dp_ctas(self, problem: TuningProblem, config: dict[str, Any]) -> int:
+        eval_ctx = self._make_eval_context(problem)
+        ts = eval_ctx.get_tile_static(config)
+        tiles = eval_ctx.get_tile_geometry(ts)[0]
+        # Keep at least 2 CTAs/SM reachable in refine: __launch_bounds__(threads, 2)
+        # and SM80's 4-stage unroll can still beat 1 CTA/SM even when tiles <= num_sms.
+        return max(2, math.ceil(tiles / max(1, ts.single_cta_grid)))
+
     def _can_flip_stream_k_in_refine(self, problem: TuningProblem, config: dict[str, Any]) -> bool:
         if self._disallows_stream_k(problem, config):
             return False
@@ -893,7 +902,10 @@ class BaseMmaStrategy(Strategy):
         max_sk_waves = 8 if ((lctx.is_a4 and ts.k_iters >= 16) or lctx.effective_k >= 2048) else 5
         rem_groups = tile_groups % cta_groups
         has_underhalf_tail = lctx.effective_k >= 2048 and waves <= 24 and rem_groups * 2 < cta_groups
-        return lctx.effective_k >= min_sk_k and (waves < max_sk_waves or has_underhalf_tail)
+        if not (lctx.effective_k >= min_sk_k and (waves < max_sk_waves or has_underhalf_tail)):
+            return False
+        eff_sk_work, sk_iters, _ = eval_ctx.get_dense_stream_k(ts, tiles)
+        return sk_iters > 0 and eff_sk_work < waves * ts.k_iters
 
     def _iter_refine_rasters(
         self,
@@ -1472,8 +1484,9 @@ class BaseMmaStrategy(Strategy):
             sk_fixup_clk = 0.0
 
         # 7. Redundant DP CTA residency, cold fill, epilogue, and memory-weighted B-reuse tie-breaker.
-        is_redundant_dp = not use_sk and tiles_f <= single_cta_grid and ctas > 1
-        redundant_dp_clk = 0.35 * (ctas - 1) * main_work_clk if is_redundant_dp else 0.0
+        max_useful_dp_ctas = max(1, math.ceil(tiles_f / max(1, single_cta_grid)))
+        is_redundant_dp = not use_sk and ctas > max_useful_dp_ctas
+        redundant_dp_clk = 0.35 * (ctas - max_useful_dp_ctas) * main_work_clk if is_redundant_dp else 0.0
         cold_fill_clk = cold_fill_mult * (t_b_clk + t_a_clk) / active_ctas
         if is_moe:
             # Each wave pays exposed cold-load latency before the first K-iteration computes;
@@ -1527,6 +1540,8 @@ class BaseMmaStrategy(Strategy):
 
         candidates: set[int] = set()
 
+        tight_bm = min(max_bm, max(min_bm, align_fn(shape_m)))
+
         def add_bm(raw_bm: int) -> None:
             clamped = min(max_bm, max(min_bm, align_fn(raw_bm)))
             candidates.add(clamped)
@@ -1563,9 +1578,8 @@ class BaseMmaStrategy(Strategy):
                 for anchor in anchors:
                     if min_bm <= anchor <= max_bm and anchor <= max(p95_rows * 2, 64):
                         add_bm(anchor)
-            return sorted(candidates)
+            return sorted(bm for bm in candidates if bm <= tight_bm)
 
-        tight_bm = min(max_bm, max(min_bm, align_fn(shape_m)))
         if shape_m <= min_bm:
             return [min_bm]
 
@@ -1725,7 +1739,7 @@ class BaseMmaStrategy(Strategy):
                 return (False,)
             exp_dp_waves, exp_sk_work, exp_sk_iters, _, _ = eval_ctx.get_moe_schedule(ts)
             max_sk_waves = 10.0 if shape_k >= 2048 else 6.0
-            if exp_sk_iters <= 0 or exp_dp_waves >= max_sk_waves:
+            if exp_sk_iters <= 0 or exp_dp_waves >= max_sk_waves or exp_sk_work >= exp_dp_waves * k_iters:
                 return (False,)
             can_amortize = exp_sk_work + min(stages, 4) < exp_dp_waves * k_iters
             return (True, False) if can_amortize else (False, True)
@@ -1740,7 +1754,9 @@ class BaseMmaStrategy(Strategy):
             return (False,)
 
         eff_sk_work, sk_iters, _ = eval_ctx.get_dense_stream_k(ts, tiles)
-        can_amortize = sk_iters > 0 and eff_sk_work + min(stages, 4) < waves * k_iters
+        if sk_iters <= 0 or eff_sk_work >= waves * k_iters:
+            return (False,)
+        can_amortize = eff_sk_work + min(stages, 4) < waves * k_iters
         if effective_k >= 4096 or is_a4_k_rich:
             sk_fill_limit = 0.80 if waves == 1 else 0.85
         else:

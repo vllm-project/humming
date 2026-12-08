@@ -723,18 +723,31 @@ class Sm90WgmmaStrategy(BaseMmaStrategy):
         is_moe = self._is_moe(problem)
         is_indexed = problem.gemm_type == GemmType.INDEXED
         max_plain_ctas = 4 if is_moe else 3
+        if not is_moe and not config["use_stream_k"]:
+            max_plain_ctas = min(max_plain_ctas, self._max_useful_dp_ctas(problem, config))
         cta_deltas = (1,) if is_moe else (1, -1)
+        device = problem.device
+        assert device.num_sms is not None
+        shape_n = layer.shape_n - layer.pad_shape_n
+        multi_cast_a, multi_cast_b, cluster_size = self._get_cluster_dims(config)
+        total_groups = math.ceil(problem.shape_m / (bm * multi_cast_b)) * math.ceil(
+            shape_n / (config["block_shape"][1] * multi_cast_a)
+        )
 
         for delta in cta_deltas:
             next_cta = config["num_ctas_per_sm"] + delta
             if 1 <= next_cta <= max_plain_ctas:
+                next_sk = config["use_stream_k"]
+                next_cta_groups = max(1, (device.num_sms // cluster_size) * next_cta)
+                if not is_moe and next_sk and total_groups % next_cta_groups == 0:
+                    next_sk = False
                 stage_opts = range(config["num_stages"], 2, -1) if delta > 0 else (config["num_stages"],)
                 for next_stages in stage_opts:
                     resized = validate(
                         self._apply_schedule(
                             problem,
                             config | {"num_ctas_per_sm": next_cta, "num_stages": next_stages},
-                            config["use_stream_k"],
+                            next_sk,
                         )
                     )
                     if resized is not None:
@@ -882,9 +895,15 @@ class Sm90WgmmaStrategy(BaseMmaStrategy):
             seen.add(key)
             return candidate
 
+        is_moe = self._is_moe(problem)
+        max_dp_ctas = 4 if is_moe else self._max_useful_dp_ctas(problem, config)
         can_flip_sk = self._can_flip_stream_k_in_refine(problem, config)
         if can_flip_sk:
-            flipped = validate(self._apply_schedule(problem, config, not config["use_stream_k"]))
+            next_sk = not config["use_stream_k"]
+            flip_base = config
+            if not is_moe and not next_sk and config["num_ctas_per_sm"] > max_dp_ctas:
+                flip_base = config | {"num_ctas_per_sm": max_dp_ctas}
+            flipped = validate(self._apply_schedule(problem, flip_base, next_sk))
             if flipped is not None:
                 yield flipped
 
@@ -901,7 +920,14 @@ class Sm90WgmmaStrategy(BaseMmaStrategy):
         if split_flipped is not None:
             yield split_flipped
 
-        max_stages = min(8, max(3, k_iters))
+        a_bits = layer.a_dtype.num_bits
+        is_same_width = a_bits == layer.b_dtype.num_bits
+        if a_bits == 16 and not is_same_width and config["num_ctas_per_sm"] >= 2:
+            mode_stage_cap = 4
+        else:
+            mode_stage_cap = 6 if is_warp_spec else 5
+        stage_cap = 8 if level >= 2 else max(mode_stage_cap, config["num_stages"])
+        max_stages = min(stage_cap, max(3, k_iters))
         if level >= 2:
             stage_list = [s for s in range(3, max_stages + 1) if s != config["num_stages"]]
         else:

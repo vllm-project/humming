@@ -192,8 +192,10 @@ class Sm10xUmmaStrategy(BaseMmaStrategy):
         tiles = eval_ctx.get_tile_geometry(ts)[0]
         stream_work, sk_iters, slices_per_tile = eval_ctx.get_dense_stream_k(ts, tiles)
         dp_work = waves * k_iters
+        if sk_iters <= 0 or stream_work >= dp_work:
+            return (False,)
         sk_overhead = min(stages, 4) + (2.0 * slices_per_tile if slices_per_tile > 1.5 else 0.0)
-        can_amortize = sk_iters > 0 and (stream_work + sk_overhead < dp_work)
+        can_amortize = stream_work + sk_overhead < dp_work
         use_sk = not is_dp_sm_saturated and can_amortize
         return (use_sk, not use_sk)
 
@@ -208,12 +210,14 @@ class Sm10xUmmaStrategy(BaseMmaStrategy):
         del config
         is_raw_weight = problem.layer_config.use_raw_weight
         if use_stream_k and (is_raw_weight or num_stages <= 4):
-            return (2, 2)
-        if is_raw_weight:
-            return (4, 4)
-        if self._is_moe(problem) and not use_stream_k and num_stages >= 5:
-            return (2, 2)
-        return (2, 4)
+            prod, cons = 2, 2
+        elif is_raw_weight:
+            prod, cons = 4, 4
+        elif self._is_moe(problem) and not use_stream_k and num_stages >= 5:
+            prod, cons = 2, 2
+        else:
+            prod, cons = 2, 4
+        return (min(num_stages, prod), min(num_stages, cons))
 
     def _make_umma_tile(
         self,
@@ -497,7 +501,10 @@ class Sm10xUmmaStrategy(BaseMmaStrategy):
                 if is_moe and is_raw_weight and cta_group == 1:
                     # On SS MoE, bm=24..48 avoids hot-expert splitting under heavy skew (CV=1.5)
                     # and enables 32-row TMEM double-buffer overlap without adding output waves.
-                    extra_ss_ms = [m for m in (24, 32, 40, 48) if min_bm <= m <= 256 and m not in block_ms]
+                    tight_bm = min(256, max(min_bm, self._align_m(problem, problem.shape_m, cta_group)))
+                    extra_ss_ms = [
+                        m for m in (24, 32, 40, 48) if min_bm <= m <= tight_bm and m not in block_ms
+                    ]
                     if extra_ss_ms:
                         block_ms = sorted(set(block_ms) | set(extra_ss_ms))
                 for bm in block_ms:
@@ -536,10 +543,14 @@ class Sm10xUmmaStrategy(BaseMmaStrategy):
 
         # Fallback to half_k if resource constraints excluded all deeper-K candidates.
         if not pool and layer.shape_k % half_k == 0:
+            tight_fallback_bm = min(128, max(8, self._align_m(problem, problem.shape_m, 1)))
+            fallback_bms = tuple(
+                dict.fromkeys(bm for bm in (tight_fallback_bm, 64, 128) if bm <= tight_fallback_bm)
+            )
             for block_n in (128, 256):
                 if layer.shape_n % block_n != 0:
                     continue
-                for bm in (self._align_m(problem, min(problem.shape_m, 128), 1), 64, 128):
+                for bm in fallback_bms:
                     tile = self._make_umma_tile(
                         problem, bm, block_n, half_k, cta_group=1, ctas=1, tile_cache=tile_cache
                     )
@@ -567,7 +578,8 @@ class Sm10xUmmaStrategy(BaseMmaStrategy):
 
         def get_diversity_axis(cfg: dict[str, Any]) -> Any:
             if use_ts_diversity:
-                return (cfg["block_shape"][1], cfg["num_ctas_per_sm"])
+                ts = eval_ctx.get_tile_static(cfg)
+                return (cfg["block_shape"][1], eval_ctx.effective_ctas(cfg, ts))
             return cfg.get("umma_cta_group_size", 1)
 
         axis_ratio_limit = 1.25 if is_moe else 1.45
@@ -606,8 +618,21 @@ class Sm10xUmmaStrategy(BaseMmaStrategy):
                 next_cta = config["num_ctas_per_sm"] + 1
                 cta_choices: tuple[int, ...] = (next_cta,) if next_cta <= max_ctas else ()
             else:
-                cta_choices = (2 if config["num_ctas_per_sm"] == 1 else 1,)
+                alt = 2 if config["num_ctas_per_sm"] == 1 else 1
+                max_dp_ctas = self._max_useful_dp_ctas(problem, config)
+                if not config["use_stream_k"] and alt > max_dp_ctas:
+                    cta_choices = ()
+                else:
+                    cta_choices = (alt,)
+            device = problem.device
+            assert device.num_sms is not None
+            total_tiles = math.ceil(problem.shape_m / bm) * math.ceil(
+                (problem.layer_config.shape_n - problem.layer_config.pad_shape_n) / bn
+            )
             for alt_cta in cta_choices:
+                next_sk = config["use_stream_k"]
+                if not is_moe and next_sk and total_tiles % max(1, device.num_sms * alt_cta) == 0:
+                    next_sk = False
                 stage_opts = (
                     range(config["num_stages"], 1, -1)
                     if alt_cta > config["num_ctas_per_sm"]
@@ -619,7 +644,7 @@ class Sm10xUmmaStrategy(BaseMmaStrategy):
                         "num_stages": next_stages,
                         "raster_group_m": None,
                     }
-                    cta_cfg = validate(self._apply_schedule(problem, cta_base, config["use_stream_k"]))
+                    cta_cfg = validate(self._apply_schedule(problem, cta_base, next_sk))
                     if cta_cfg is not None:
                         yield cta_cfg
                         break
@@ -679,7 +704,13 @@ class Sm10xUmmaStrategy(BaseMmaStrategy):
             problem, config
         )
         if can_flip_sk:
-            flipped = validate(self._apply_schedule(problem, config, not config["use_stream_k"]))
+            next_sk = not config["use_stream_k"]
+            flip_base = config
+            if not is_moe and not next_sk:
+                max_dp_ctas = self._max_useful_dp_ctas(problem, config)
+                if config["num_ctas_per_sm"] > max_dp_ctas:
+                    flip_base = config | {"num_ctas_per_sm": max_dp_ctas}
+            flipped = validate(self._apply_schedule(problem, flip_base, next_sk))
             if flipped is not None:
                 yield flipped
 

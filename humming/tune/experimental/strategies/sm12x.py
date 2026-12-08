@@ -657,11 +657,16 @@ class Sm12xMmaStrategy(BaseMmaStrategy):
             seen.add(key)
             return candidate
 
+        max_dp_ctas = 4 if is_moe else self._max_useful_dp_ctas(problem, config)
         can_flip_sk = (
             level >= 2 or not (is_moe and not config["use_stream_k"])
         ) and self._can_flip_stream_k_in_refine(problem, config)
         if can_flip_sk:
-            flipped = validate(self._apply_schedule(problem, config, not config["use_stream_k"]))
+            next_sk = not config["use_stream_k"]
+            flip_base = config
+            if not is_moe and not next_sk and config["num_ctas_per_sm"] > max_dp_ctas:
+                flip_base = config | {"num_ctas_per_sm": max_dp_ctas}
+            flipped = validate(self._apply_schedule(problem, flip_base, next_sk))
             if flipped is not None:
                 yield flipped
 
@@ -680,9 +685,16 @@ class Sm12xMmaStrategy(BaseMmaStrategy):
                 yield staged
 
         # Toggle per-SM CTA residency to explore higher or lower occupancy.
+        max_ctas = 2 if block_m >= 64 else 4
+        if not is_moe and not config["use_stream_k"]:
+            max_ctas = min(max_ctas, max_dp_ctas)
+        total_tiles = m_tiles * n_tiles
         for delta in (1, -1):
             next_ctas = config["num_ctas_per_sm"] + delta
-            if 1 <= next_ctas <= (2 if block_m >= 64 else 4):
+            if 1 <= next_ctas <= max_ctas:
+                next_sk = config["use_stream_k"]
+                if not is_moe and next_sk and total_tiles % max(1, device.num_sms * next_ctas) == 0:
+                    next_sk = False
                 stage_opts = range(config["num_stages"], 1, -1) if delta > 0 else (config["num_stages"],)
                 for next_stages in stage_opts:
                     cta_base = config | {
@@ -690,7 +702,7 @@ class Sm12xMmaStrategy(BaseMmaStrategy):
                         "num_stages": next_stages,
                         "raster_group_m": None,
                     }
-                    cta_cfg = validate(self._apply_schedule(problem, cta_base, config["use_stream_k"]))
+                    cta_cfg = validate(self._apply_schedule(problem, cta_base, next_sk))
                     if cta_cfg is not None:
                         yield cta_cfg
                         break
@@ -794,10 +806,10 @@ class Sm12xMmaStrategy(BaseMmaStrategy):
                     if unroll_cfg is not None:
                         yield unroll_cfg
 
-        if not is_moe and block_m >= 32:
+        if not is_moe and block_m > 32:
             current_chunk_rows = config.get("output_chunk_rows", 0)
             for alt_chunk_rows in (0, 32):
-                if alt_chunk_rows == current_chunk_rows or alt_chunk_rows > block_m:
+                if alt_chunk_rows == current_chunk_rows or alt_chunk_rows >= block_m:
                     continue
                 chunk_cfg = validate(config | {"output_chunk_rows": alt_chunk_rows})
                 if chunk_cfg is not None:

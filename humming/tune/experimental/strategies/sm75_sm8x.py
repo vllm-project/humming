@@ -152,6 +152,13 @@ class Sm75Sm8xMmaStrategy(BaseMmaStrategy):
                 return (False,)
         return super()._get_schedules(problem, config, eval_ctx=eval_ctx, tile_static=tile_static)
 
+    def _stage_cap(self, problem: TuningProblem, ctas: int) -> int:
+        if problem.device.sm_version == 80:
+            # SM80 dense multi-CTA tiles only fully unroll <=4 stages; 5 stages drops to
+            # unroll=(1, 1) and consumes more unified L1/SMEM for no latency-hiding gain.
+            return 4 if (not self._is_moe(problem) and ctas >= 2) else 5
+        return 6
+
     def _make_tile(
         self,
         problem: TuningProblem,
@@ -184,12 +191,7 @@ class Sm75Sm8xMmaStrategy(BaseMmaStrategy):
             return None
 
         k_iters = math.ceil((layer.shape_k - layer.pad_shape_k) / bk)
-        if problem.device.sm_version == 80:
-            # SM80 dense multi-CTA tiles only fully unroll <=4 stages; 5 stages drops to
-            # unroll=(1, 1) and consumes more unified L1/SMEM for no latency-hiding gain.
-            stage_cap = 4 if (not self._is_moe(problem) and ctas >= 2) else 5
-        else:
-            stage_cap = 6
+        stage_cap = self._stage_cap(problem, ctas)
         top_stages = max(2, min(stage_cap, max(2, k_iters // 2) if k_iters <= 8 else k_iters))
 
         # Prefer the deepest pipeline that fits SMEM, using output_chunk_rows=32 only when needed.
@@ -522,17 +524,27 @@ class Sm75Sm8xMmaStrategy(BaseMmaStrategy):
             return candidate
 
         is_moe = self._is_moe(problem)
+        max_dp_ctas = 4 if is_moe else self._max_useful_dp_ctas(problem, config)
         can_flip_sk = (
             (not is_moe or config["use_stream_k"] or level >= 2)
             and not problem.use_batch_invariant
             and self._can_flip_stream_k_in_refine(problem, config)
         )
         if can_flip_sk:
-            flipped = validate(self._apply_schedule(problem, config, not config["use_stream_k"]))
+            next_sk = not config["use_stream_k"]
+            flip_base = config
+            if not is_moe and not next_sk and config["num_ctas_per_sm"] > max_dp_ctas:
+                flip_base = config | {"num_ctas_per_sm": max_dp_ctas}
+            flipped = validate(self._apply_schedule(problem, flip_base, next_sk))
             if flipped is not None:
                 yield flipped
 
-        max_stages = min(8, max(2, k_iters))
+        stage_cap = (
+            8
+            if level >= 2
+            else max(self._stage_cap(problem, config["num_ctas_per_sm"]), config["num_stages"])
+        )
+        max_stages = min(stage_cap, max(2, k_iters))
         if level >= 2:
             stage_candidates_list = [s for s in range(2, max_stages + 1) if s != config["num_stages"]]
         else:
@@ -545,9 +557,16 @@ class Sm75Sm8xMmaStrategy(BaseMmaStrategy):
             if staged is not None:
                 yield staged
 
+        max_cta = 2 if block_m > 64 else 4
+        if not is_moe and not config["use_stream_k"]:
+            max_cta = min(max_cta, max_dp_ctas)
+        total_tiles = m_tiles * n_tiles
         for delta in (1, -1):
             next_cta = config["num_ctas_per_sm"] + delta
-            if 1 <= next_cta <= (2 if block_m > 64 else 4):
+            if 1 <= next_cta <= max_cta:
+                next_sk = config["use_stream_k"]
+                if not is_moe and next_sk and total_tiles % max(1, device.num_sms * next_cta) == 0:
+                    next_sk = False
                 stage_candidates = (
                     range(config["num_stages"], 1, -1) if delta > 0 else (config["num_stages"],)
                 )
@@ -556,7 +575,7 @@ class Sm75Sm8xMmaStrategy(BaseMmaStrategy):
                         self._apply_schedule(
                             problem,
                             config | {"num_ctas_per_sm": next_cta, "num_stages": next_stages},
-                            config["use_stream_k"],
+                            next_sk,
                         )
                     )
                     if cta_cfg is not None:

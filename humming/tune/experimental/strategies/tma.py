@@ -894,12 +894,20 @@ class TmaMmaStrategy(BaseMmaStrategy):
             seen.add(key)
             return candidate
 
+        is_moe = self._is_moe(problem)
+        max_dp_ctas = 4 if is_moe else self._max_useful_dp_ctas(problem, config)
         if not problem.use_batch_invariant and self._can_flip_stream_k_in_refine(problem, config):
-            flipped = validate(self._apply_schedule(problem, config, not config["use_stream_k"]))
+            next_sk = not config["use_stream_k"]
+            flip_base = config
+            if not is_moe and not next_sk and config["num_ctas_per_sm"] > max_dp_ctas:
+                flip_base = config | {"num_ctas_per_sm": max_dp_ctas}
+            flipped = validate(self._apply_schedule(problem, flip_base, next_sk))
             if flipped is not None:
                 yield flipped
 
-        max_stages = min(8, max(2, k_iters))
+        mode_stage_cap = self.ws_stage_cap if is_warp_spec else self.plain_stage_cap
+        stage_cap = 8 if level >= 2 else max(mode_stage_cap, config["num_stages"])
+        max_stages = min(stage_cap, max(2, k_iters))
         if level >= 2:
             stage_list = [s for s in range(2, max_stages + 1) if s != config["num_stages"]]
         else:
@@ -912,16 +920,22 @@ class TmaMmaStrategy(BaseMmaStrategy):
                 yield staged
 
         if not is_warp_spec:
+            max_ctas = 4 if (is_moe or config["use_stream_k"]) else min(4, max_dp_ctas)
+            total_groups = m_groups * n_groups
             for delta in (1, -1):
                 next_ctas = config["num_ctas_per_sm"] + delta
-                if 1 <= next_ctas <= 4:
+                if 1 <= next_ctas <= max_ctas:
+                    next_sk = config["use_stream_k"]
+                    next_cta_groups = max(1, (device.num_sms // cluster_size) * next_ctas)
+                    if not is_moe and next_sk and total_groups % next_cta_groups == 0:
+                        next_sk = False
                     stage_opts = range(config["num_stages"], 1, -1) if delta > 0 else (config["num_stages"],)
                     for next_stages in stage_opts:
                         resized = validate(
                             self._apply_schedule(
                                 problem,
                                 config | {"num_ctas_per_sm": next_ctas, "num_stages": next_stages},
-                                config["use_stream_k"],
+                                next_sk,
                             )
                         )
                         if resized is not None:
@@ -936,7 +950,6 @@ class TmaMmaStrategy(BaseMmaStrategy):
                 validate=validate,
             )
 
-        is_moe = self._is_moe(problem)
         if level >= 2:
             cur_stages = config["num_stages"]
             unroll_pairs = (
