@@ -1,40 +1,72 @@
+#define Py_LIMITED_API 0x030A0000
 #define PY_SSIZE_T_CLEAN
 #include <Python.h>
-
-#include <cupti.h>
 
 #include <cstdint>
 #include <cstdlib>
 #include <cstring>
-#include <dlfcn.h>
 #include <limits>
 #include <mutex>
 #include <string>
 #include <unordered_map>
 #include <vector>
 
-namespace {
-
-#if CUPTI_API_VERSION >= 130000
-using KernelRecord = CUpti_ActivityKernel10;
-#elif CUPTI_API_VERSION >= 22
-using KernelRecord = CUpti_ActivityKernel9;
-#elif CUPTI_API_VERSION >= 18
-using KernelRecord = CUpti_ActivityKernel8;
+#ifdef _WIN32
+#include <malloc.h>
+#include <windows.h>
+#define CUPTIAPI __stdcall
 #else
-using KernelRecord = CUpti_ActivityKernel7;
+#include <dlfcn.h>
+#define CUPTIAPI
 #endif
 
-using FnSubscribe = CUptiResult (*)(CUpti_SubscriberHandle *, CUpti_CallbackFunc, void *);
-using FnUnsubscribe = CUptiResult (*)(CUpti_SubscriberHandle);
-using FnRegisterCallbacks = CUptiResult (*)(CUpti_BuffersCallbackRequestFunc, CUpti_BuffersCallbackCompleteFunc);
-using FnActivityEnable = CUptiResult (*)(CUpti_ActivityKind);
-using FnActivityDisable = CUptiResult (*)(CUpti_ActivityKind);
-using FnActivityFlushAll = CUptiResult (*)(uint32_t);
-using FnActivityGetNextRecord = CUptiResult (*)(uint8_t *, size_t, CUpti_Activity **);
-using FnPushExternalCorrelationId = CUptiResult (*)(CUpti_ExternalCorrelationKind, uint64_t);
-using FnPopExternalCorrelationId = CUptiResult (*)(CUpti_ExternalCorrelationKind, uint64_t *);
-using FnGetResultString = CUptiResult (*)(CUptiResult, const char **);
+namespace {
+
+// Stable CUPTI C ABI constants & record offsets (identical across CUDA 11/12/13).
+using CUptiResult = int32_t;
+using CUpti_ActivityKind = uint32_t;
+using CUpti_ExternalCorrelationKind = uint32_t;
+using CUpti_SubscriberHandle = void *;
+using CUcontext = void *;
+
+constexpr CUptiResult kCuptiSuccess = 0;
+constexpr CUptiResult kCuptiErrorMultipleSubscribers = 39;
+
+constexpr CUpti_ActivityKind kActivityKindKernel = 3;
+constexpr CUpti_ActivityKind kActivityKindDriver = 4;
+constexpr CUpti_ActivityKind kActivityKindRuntime = 5;
+constexpr CUpti_ActivityKind kActivityKindConcurrentKernel = 10;
+constexpr CUpti_ActivityKind kActivityKindExternalCorrelation = 39;
+
+constexpr CUpti_ExternalCorrelationKind kExternalCorrCustom0 = 3;
+constexpr uint32_t kFlushForced = 1;
+
+// Verified byte offsets across CUpti_ActivityKernel7/8/9/10 and ExternalCorrelation.
+constexpr size_t kKernelStartOffset = 16;
+constexpr size_t kKernelEndOffset = 24;
+constexpr size_t kKernelCorrelationIdOffset = 92;
+constexpr size_t kExtCorrKindOffset = 4;
+constexpr size_t kExtCorrExternalIdOffset = 8;
+constexpr size_t kExtCorrCorrelationIdOffset = 16;
+
+struct CuptiActivityHeader {
+  CUpti_ActivityKind kind;
+};
+
+using CuptiCallbackFunc = void(CUPTIAPI *)(void *, uint32_t, uint32_t, const void *);
+using CuptiBufferRequestFunc = void(CUPTIAPI *)(uint8_t **, size_t *, size_t *);
+using CuptiBufferCompleteFunc = void(CUPTIAPI *)(CUcontext, uint32_t, uint8_t *, size_t, size_t);
+
+using FnSubscribe = CUptiResult(CUPTIAPI *)(CUpti_SubscriberHandle *, CuptiCallbackFunc, void *);
+using FnUnsubscribe = CUptiResult(CUPTIAPI *)(CUpti_SubscriberHandle);
+using FnRegisterCallbacks = CUptiResult(CUPTIAPI *)(CuptiBufferRequestFunc, CuptiBufferCompleteFunc);
+using FnActivityEnable = CUptiResult(CUPTIAPI *)(CUpti_ActivityKind);
+using FnActivityDisable = CUptiResult(CUPTIAPI *)(CUpti_ActivityKind);
+using FnActivityFlushAll = CUptiResult(CUPTIAPI *)(uint32_t);
+using FnActivityGetNextRecord = CUptiResult(CUPTIAPI *)(uint8_t *, size_t, CuptiActivityHeader **);
+using FnPushExternalCorrelationId = CUptiResult(CUPTIAPI *)(CUpti_ExternalCorrelationKind, uint64_t);
+using FnPopExternalCorrelationId = CUptiResult(CUPTIAPI *)(CUpti_ExternalCorrelationKind, uint64_t *);
+using FnGetResultString = CUptiResult(CUPTIAPI *)(CUptiResult, const char **);
 
 struct CuptiApi {
   void *handle = nullptr;
@@ -68,32 +100,81 @@ std::vector<KernelSpan> g_kernel_spans;
 constexpr size_t kCuptiBufferSize = 2 * 1024 * 1024;
 constexpr size_t kCuptiBufferAlign = 8;
 
+template <typename T>
+T read_unaligned(const void *base, size_t offset) {
+  T value{};
+  std::memcpy(&value, static_cast<const uint8_t *>(base) + offset, sizeof(T));
+  return value;
+}
+
 std::string format_cupti_error(const char *op, CUptiResult rc) {
   const char *err_str = "unknown CUPTI error";
   if (g_api.get_result_string != nullptr) {
     g_api.get_result_string(rc, &err_str);
   }
-  return std::string(op) + " failed: " + (err_str ? err_str : "unknown") + " (code " + std::to_string(static_cast<int>(rc)) + ")";
+  return std::string(op) + " failed: " + (err_str ? err_str : "unknown") + " (code " +
+         std::to_string(static_cast<int>(rc)) + ")";
+}
+
+void *open_dynamic_library(const char *path, std::string &error) {
+#ifdef _WIN32
+  HMODULE handle = LoadLibraryA(path);
+  if (handle == nullptr) {
+    error = std::string("failed to load CUPTI DLL from ") + path + " (win32 error " +
+            std::to_string(static_cast<unsigned long>(GetLastError())) + ")";
+    return nullptr;
+  }
+  return reinterpret_cast<void *>(handle);
+#else
+  void *handle = dlopen(path, RTLD_NOW | RTLD_LOCAL);
+  if (handle == nullptr) {
+    error = std::string("failed to load libcupti from ") + path + ": " +
+            (dlerror() ? dlerror() : "unknown");
+    return nullptr;
+  }
+  return handle;
+#endif
+}
+
+void close_dynamic_library(void *handle) {
+  if (handle == nullptr) {
+    return;
+  }
+#ifdef _WIN32
+  FreeLibrary(reinterpret_cast<HMODULE>(handle));
+#else
+  dlclose(handle);
+#endif
 }
 
 template <typename Fn>
 bool load_symbol(void *handle, const char *name, Fn &out, std::string &error) {
-  void *sym = dlsym(handle, name);
+#ifdef _WIN32
+  FARPROC sym = GetProcAddress(reinterpret_cast<HMODULE>(handle), name);
   if (sym == nullptr) {
-    error = std::string("failed to resolve CUPTI symbol ") + name + ": " + (dlerror() ? dlerror() : "unknown");
+    error = std::string("failed to resolve CUPTI symbol ") + name;
     return false;
   }
   out = reinterpret_cast<Fn>(sym);
   return true;
+#else
+  void *sym = dlsym(handle, name);
+  if (sym == nullptr) {
+    error = std::string("failed to resolve CUPTI symbol ") + name + ": " +
+            (dlerror() ? dlerror() : "unknown");
+    return false;
+  }
+  out = reinterpret_cast<Fn>(sym);
+  return true;
+#endif
 }
 
 bool ensure_cupti_loaded(const char *lib_path, std::string &error) {
   if (g_api.handle != nullptr) {
     return true;
   }
-  void *handle = dlopen(lib_path, RTLD_NOW | RTLD_LOCAL);
+  void *handle = open_dynamic_library(lib_path, error);
   if (handle == nullptr) {
-    error = std::string("failed to load libcupti from ") + lib_path + ": " + (dlerror() ? dlerror() : "unknown");
     return false;
   }
 
@@ -110,7 +191,7 @@ bool ensure_cupti_loaded(const char *lib_path, std::string &error) {
             load_symbol(handle, "cuptiActivityPopExternalCorrelationId", loaded.pop_external_id, error) &&
             load_symbol(handle, "cuptiGetResultString", loaded.get_result_string, error);
   if (!ok) {
-    dlclose(handle);
+    close_dynamic_library(handle);
     return false;
   }
   g_api = loaded;
@@ -119,7 +200,12 @@ bool ensure_cupti_loaded(const char *lib_path, std::string &error) {
 
 void CUPTIAPI buffer_requested(uint8_t **buffer, size_t *size, size_t *max_num_records) {
   void *ptr = nullptr;
+#ifdef _WIN32
+  ptr = _aligned_malloc(kCuptiBufferSize, kCuptiBufferAlign);
+  if (ptr == nullptr) {
+#else
   if (posix_memalign(&ptr, kCuptiBufferAlign, kCuptiBufferSize) != 0) {
+#endif
     *buffer = nullptr;
     *size = 0;
     *max_num_records = 0;
@@ -142,18 +228,21 @@ void CUPTIAPI buffer_completed(
   if (valid_size > 0 && g_api.activity_get_next_record != nullptr) {
     std::vector<std::pair<uint32_t, uint64_t>> local_corr;
     std::vector<KernelSpan> local_kernels;
-    CUpti_Activity *record = nullptr;
-    while (g_api.activity_get_next_record(buffer, valid_size, &record) == CUPTI_SUCCESS) {
-      if (record->kind == CUPTI_ACTIVITY_KIND_EXTERNAL_CORRELATION) {
-        const auto *ext = reinterpret_cast<const CUpti_ActivityExternalCorrelation *>(record);
-        if (ext->externalKind == CUPTI_EXTERNAL_CORRELATION_KIND_CUSTOM0) {
-          local_corr.emplace_back(ext->correlationId, ext->externalId);
+    CuptiActivityHeader *record = nullptr;
+    while (g_api.activity_get_next_record(buffer, valid_size, &record) == kCuptiSuccess) {
+      if (record->kind == kActivityKindExternalCorrelation) {
+        auto ext_kind = read_unaligned<uint32_t>(record, kExtCorrKindOffset);
+        if (ext_kind == kExternalCorrCustom0) {
+          auto ext_id = read_unaligned<uint64_t>(record, kExtCorrExternalIdOffset);
+          auto corr_id = read_unaligned<uint32_t>(record, kExtCorrCorrelationIdOffset);
+          local_corr.emplace_back(corr_id, ext_id);
         }
-      } else if (record->kind == CUPTI_ACTIVITY_KIND_CONCURRENT_KERNEL ||
-                 record->kind == CUPTI_ACTIVITY_KIND_KERNEL) {
-        const auto *kernel = reinterpret_cast<const KernelRecord *>(record);
-        if (kernel->end > kernel->start) {
-          local_kernels.push_back(KernelSpan{kernel->correlationId, kernel->start, kernel->end});
+      } else if (record->kind == kActivityKindConcurrentKernel || record->kind == kActivityKindKernel) {
+        auto start_ns = read_unaligned<uint64_t>(record, kKernelStartOffset);
+        auto end_ns = read_unaligned<uint64_t>(record, kKernelEndOffset);
+        auto corr_id = read_unaligned<uint32_t>(record, kKernelCorrelationIdOffset);
+        if (end_ns > start_ns) {
+          local_kernels.push_back(KernelSpan{corr_id, start_ns, end_ns});
         }
       }
     }
@@ -165,7 +254,11 @@ void CUPTIAPI buffer_completed(
       g_kernel_spans.insert(g_kernel_spans.end(), local_kernels.begin(), local_kernels.end());
     }
   }
+#ifdef _WIN32
+  _aligned_free(buffer);
+#else
   std::free(buffer);
+#endif
 }
 
 void cleanup_session_locked() {
@@ -174,11 +267,11 @@ void cleanup_session_locked() {
     return;
   }
   if (g_active) {
-    g_api.activity_disable(CUPTI_ACTIVITY_KIND_EXTERNAL_CORRELATION);
-    g_api.activity_disable(CUPTI_ACTIVITY_KIND_RUNTIME);
-    g_api.activity_disable(CUPTI_ACTIVITY_KIND_DRIVER);
-    g_api.activity_disable(CUPTI_ACTIVITY_KIND_CONCURRENT_KERNEL);
-    g_api.activity_flush_all(CUPTI_ACTIVITY_FLAG_FLUSH_FORCED);
+    g_api.activity_disable(kActivityKindExternalCorrelation);
+    g_api.activity_disable(kActivityKindRuntime);
+    g_api.activity_disable(kActivityKindDriver);
+    g_api.activity_disable(kActivityKindConcurrentKernel);
+    g_api.activity_flush_all(kFlushForced);
     g_active = false;
   }
   if (g_subscriber != nullptr) {
@@ -207,23 +300,24 @@ PyObject *py_start(PyObject * /*self*/, PyObject *args) {
   }
 
   CUptiResult rc = g_api.subscribe(&g_subscriber, nullptr, nullptr);
-  if (rc == CUPTI_ERROR_MULTIPLE_SUBSCRIBERS_NOT_SUPPORTED) {
+  if (rc == kCuptiErrorMultipleSubscribers) {
     PyErr_SetString(
         PyExc_RuntimeError,
         "autotuning must run outside an active CUDA/torch profiler (CUPTI subscriber already active)");
     return nullptr;
   }
-  if (rc != CUPTI_SUCCESS) {
+  if (rc != kCuptiSuccess) {
     PyErr_SetString(PyExc_RuntimeError, format_cupti_error("cuptiSubscribe", rc).c_str());
     return nullptr;
   }
 
   if (!g_callbacks_registered) {
     rc = g_api.register_callbacks(buffer_requested, buffer_completed);
-    if (rc != CUPTI_SUCCESS) {
+    if (rc != kCuptiSuccess) {
       g_api.unsubscribe(g_subscriber);
       g_subscriber = nullptr;
-      PyErr_SetString(PyExc_RuntimeError, format_cupti_error("cuptiActivityRegisterCallbacks", rc).c_str());
+      PyErr_SetString(
+          PyExc_RuntimeError, format_cupti_error("cuptiActivityRegisterCallbacks", rc).c_str());
       return nullptr;
     }
     g_callbacks_registered = true;
@@ -236,15 +330,15 @@ PyObject *py_start(PyObject * /*self*/, PyObject *args) {
   }
 
   const CUpti_ActivityKind kinds[] = {
-      CUPTI_ACTIVITY_KIND_CONCURRENT_KERNEL,
-      CUPTI_ACTIVITY_KIND_DRIVER,
-      CUPTI_ACTIVITY_KIND_RUNTIME,
-      CUPTI_ACTIVITY_KIND_EXTERNAL_CORRELATION,
+      kActivityKindConcurrentKernel,
+      kActivityKindDriver,
+      kActivityKindRuntime,
+      kActivityKindExternalCorrelation,
   };
   size_t enabled_count = 0;
   for (CUpti_ActivityKind kind : kinds) {
     rc = g_api.activity_enable(kind);
-    if (rc != CUPTI_SUCCESS) {
+    if (rc != kCuptiSuccess) {
       for (size_t i = 0; i < enabled_count; ++i) {
         g_api.activity_disable(kinds[i]);
       }
@@ -274,9 +368,11 @@ PyObject *py_push_tag(PyObject * /*self*/, PyObject *args) {
     PyErr_SetString(PyExc_RuntimeError, "CUPTI profiler session is not active");
     return nullptr;
   }
-  CUptiResult rc = g_api.push_external_id(CUPTI_EXTERNAL_CORRELATION_KIND_CUSTOM0, static_cast<uint64_t>(tag_id));
-  if (rc != CUPTI_SUCCESS) {
-    PyErr_SetString(PyExc_RuntimeError, format_cupti_error("cuptiActivityPushExternalCorrelationId", rc).c_str());
+  CUptiResult rc = g_api.push_external_id(kExternalCorrCustom0, static_cast<uint64_t>(tag_id));
+  if (rc != kCuptiSuccess) {
+    PyErr_SetString(
+        PyExc_RuntimeError,
+        format_cupti_error("cuptiActivityPushExternalCorrelationId", rc).c_str());
     return nullptr;
   }
   Py_RETURN_NONE;
@@ -288,9 +384,11 @@ PyObject *py_pop_tag(PyObject * /*self*/, PyObject * /*args*/) {
     return nullptr;
   }
   uint64_t popped = 0;
-  CUptiResult rc = g_api.pop_external_id(CUPTI_EXTERNAL_CORRELATION_KIND_CUSTOM0, &popped);
-  if (rc != CUPTI_SUCCESS) {
-    PyErr_SetString(PyExc_RuntimeError, format_cupti_error("cuptiActivityPopExternalCorrelationId", rc).c_str());
+  CUptiResult rc = g_api.pop_external_id(kExternalCorrCustom0, &popped);
+  if (rc != kCuptiSuccess) {
+    PyErr_SetString(
+        PyExc_RuntimeError,
+        format_cupti_error("cuptiActivityPopExternalCorrelationId", rc).c_str());
     return nullptr;
   }
   Py_RETURN_NONE;
@@ -302,10 +400,10 @@ PyObject *py_flush(PyObject * /*self*/, PyObject * /*args*/) {
     return nullptr;
   }
 
-  CUptiResult rc = CUPTI_SUCCESS;
+  CUptiResult rc = kCuptiSuccess;
   Py_BEGIN_ALLOW_THREADS
-      rc = g_api.activity_flush_all(CUPTI_ACTIVITY_FLAG_FLUSH_FORCED);
-  Py_END_ALLOW_THREADS if (rc != CUPTI_SUCCESS) {
+      rc = g_api.activity_flush_all(kFlushForced);
+  Py_END_ALLOW_THREADS if (rc != kCuptiSuccess) {
     PyErr_SetString(PyExc_RuntimeError, format_cupti_error("cuptiActivityFlushAll", rc).c_str());
     return nullptr;
   }
@@ -371,7 +469,7 @@ PyMethodDef kMethods[] = {
 
 PyModuleDef kModule = {
     PyModuleDef_HEAD_INIT,
-    "humming._cupti_profiler",
+    "_cupti_profiler",
     "Lightweight synchronous C++ CUPTI kernel timing profiler.",
     -1,
     kMethods,

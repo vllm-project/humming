@@ -136,13 +136,31 @@ def test_precompiled_manifest_survives_package_relocation(tmp_path, monkeypatch,
 @pytest.mark.parametrize(
     "is_windows, expected",
     [
-        (False, ("libhumming_launcher.so", "libcubinpatch.so", "_device_info.abi3.so", "nvrtc_compile")),
-        (True, ("humming_launcher.dll", "cubinpatch.dll", "_device_info.pyd", "nvrtc_compile.exe")),
+        (
+            False,
+            (
+                "libhumming_launcher.so",
+                "libcubinpatch.so",
+                "_device_info.abi3.so",
+                "_cupti_profiler.abi3.so",
+                "nvrtc_compile",
+            ),
+        ),
+        (
+            True,
+            (
+                "humming_launcher.dll",
+                "cubinpatch.dll",
+                "_device_info.pyd",
+                "_cupti_profiler.pyd",
+                "nvrtc_compile.exe",
+            ),
+        ),
     ],
 )
 def test_native_artifact_names(monkeypatch, is_windows, expected):
     monkeypatch.setattr(jit_utils, "IS_WINDOWS", is_windows)
-    components = ("launcher", "cubin_patcher", "device_info", "nvrtc_compile")
+    components = ("launcher", "cubin_patcher", "device_info", "cupti_profiler", "nvrtc_compile")
     assert tuple(jit_utils.get_native_artifact_name(name) for name in components) == expected
 
 
@@ -391,6 +409,7 @@ def test_precompiled_native_helpers(tmp_path):
     sources = {
         "launcher": "launcher",
         "device_info": "device_info.cpp",
+        "cupti_profiler": "cupti_profiler.cpp",
         "cubin_patcher": "patch_cubin.cpp",
         "nvrtc_compile": "nvrtc_compile.cpp",
     }

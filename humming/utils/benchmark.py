@@ -4,7 +4,6 @@ from __future__ import annotations
 
 import glob
 import importlib.util
-import json
 import os
 import subprocess
 import sys
@@ -16,15 +15,18 @@ import torch
 from filelock import FileLock
 
 import humming.utils.jit as jit_utils
-from humming.utils.cuda import find_all_cuda_paths
+from humming.utils.cuda import find_all_cuda_paths, get_cuda_arch_directory_names
 
 _extension: ModuleType | None = None
-_cached_cupti_env: tuple[list[str], str] | None = None
+_cached_cupti_lib_path: str | None = None
 
 
 def _select_cupti_library(lib_dir: str, target_major: int | None) -> str | None:
     if not os.path.isdir(lib_dir):
         return None
+    if jit_utils.IS_WINDOWS:
+        dlls = sorted(glob.glob(os.path.join(lib_dir, "cupti64_*.dll")))
+        return dlls[-1] if dlls else None
     if target_major is not None:
         major_path = os.path.join(lib_dir, f"libcupti.so.{target_major}")
         if os.path.isfile(major_path):
@@ -36,47 +38,11 @@ def _select_cupti_library(lib_dir: str, target_major: int | None) -> str | None:
     return versioned[-1] if versioned else None
 
 
-def _find_cupti_in_root(
-    root: str, extra_includes: list[str], target_major: int | None
-) -> tuple[list[str], str] | None:
-    include_candidates = [
-        os.path.join(root, "extras", "CUPTI", "include"),
-        *extra_includes,
-        os.path.join(root, "include"),
-    ]
-    cupti_include_dir = next(
-        (path for path in include_candidates if os.path.isfile(os.path.join(path, "cupti.h"))),
-        None,
-    )
-    if cupti_include_dir is None:
-        return None
-
-    lib_candidates = [
-        os.path.join(root, "extras", "CUPTI", "lib64"),
-        os.path.join(root, "lib64"),
-        os.path.join(root, "lib"),
-        *sorted(glob.glob(os.path.join(root, "*", "lib64"))),
-        *sorted(glob.glob(os.path.join(root, "*", "lib"))),
-    ]
-    lib_path = next(
-        (found for directory in lib_candidates if (found := _select_cupti_library(directory, target_major))),
-        None,
-    )
-    if lib_path is None:
-        return None
-
-    include_paths = [cupti_include_dir]
-    for path in extra_includes:
-        if path not in include_paths:
-            include_paths.append(path)
-    return include_paths, lib_path
-
-
-def find_cupti_paths() -> tuple[list[str], str]:
-    """Locate matching (include_paths, libcupti_path) for the active CUDA major version."""
-    global _cached_cupti_env
-    if _cached_cupti_env is not None:
-        return _cached_cupti_env
+def find_cupti_library_path() -> str:
+    """Locate libcupti.so / cupti64_*.dll matching the active CUDA major version."""
+    global _cached_cupti_lib_path
+    if _cached_cupti_lib_path is not None:
+        return _cached_cupti_lib_path
 
     target_major: int | None = None
     if torch.version.cuda is not None:
@@ -89,19 +55,37 @@ def find_cupti_paths() -> tuple[list[str], str]:
     matching_major.sort(key=lambda env: (env["minor"] is None, -(env["minor"] or 0)))
 
     for env in matching_major:
-        found = _find_cupti_in_root(env["path"], list(env["include_paths"]), target_major)
-        if found is not None:
-            include_paths, lib_path = found
-            for other_env in matching_major:
-                for extra_inc in other_env["include_paths"]:
-                    if extra_inc not in include_paths:
-                        include_paths.append(extra_inc)
-            _cached_cupti_env = (include_paths, lib_path)
-            return _cached_cupti_env
+        root = env["path"]
+        if jit_utils.IS_WINDOWS:
+            arch_names = get_cuda_arch_directory_names()
+            lib_candidates = [
+                os.path.join(root, "extras", "CUPTI", "lib64"),
+                *[os.path.join(root, "bin", arch) for arch in arch_names],
+                os.path.join(root, "bin"),
+                *[
+                    directory
+                    for arch in arch_names
+                    for directory in sorted(glob.glob(os.path.join(root, "*", "bin", arch)))
+                ],
+                *sorted(glob.glob(os.path.join(root, "*", "bin"))),
+            ]
+        else:
+            lib_candidates = [
+                os.path.join(root, "extras", "CUPTI", "lib64"),
+                os.path.join(root, "lib64"),
+                os.path.join(root, "lib"),
+                *sorted(glob.glob(os.path.join(root, "*", "lib64"))),
+                *sorted(glob.glob(os.path.join(root, "*", "lib"))),
+            ]
+        for directory in lib_candidates:
+            lib_path = _select_cupti_library(directory, target_major)
+            if lib_path is not None:
+                _cached_cupti_lib_path = lib_path
+                return lib_path
 
     raise RuntimeError(
-        "Could not locate matching cupti.h and libcupti.so for CUDA "
-        f"{torch.version.cuda or 'unknown'}; install CUDA CUPTI headers and libraries"
+        "Could not locate CUPTI runtime library for CUDA "
+        f"{torch.version.cuda or 'unknown'}; install CUDA CUPTI libraries"
     )
 
 
@@ -109,14 +93,19 @@ def build_cupti_profiler_extension(
     output_path: str | Path,
     compiler: str | None = None,
 ) -> str:
-    if jit_utils.IS_WINDOWS:
-        raise RuntimeError("C++ CUPTI profiler is currently supported on Linux only")
-
-    include_paths, _ = find_cupti_paths()
     source_path = Path(__file__).parents[1] / "csrc" / "cupti_profiler.cpp"
     output_path = Path(output_path).resolve()
     output_path.parent.mkdir(parents=True, exist_ok=True)
     compiler = compiler or jit_utils.get_cpp_compiler()
+
+    if jit_utils.IS_WINDOWS:
+        return jit_utils.build_msvc_native(
+            source_path,
+            output_path,
+            compiler,
+            include_paths=[sysconfig.get_paths()["include"]],
+            link_args=[str(Path(sys.base_prefix) / "libs" / "python3.lib")],
+        )
 
     temporary_path = output_path.with_suffix(".tmp")
     command = [
@@ -127,7 +116,6 @@ def build_cupti_profiler_extension(
         "-shared",
         str(source_path),
         f"-I{sysconfig.get_paths()['include']}",
-        *[f"-I{path}" for path in include_paths],
         "-ldl",
         "-o",
         str(temporary_path),
@@ -171,13 +159,7 @@ def get_cupti_profiler_extension() -> ModuleType:
         _extension = _load_cupti_profiler_extension(precompiled_path)
         return _extension
 
-    include_paths, lib_path = find_cupti_paths()
-    env_signature = json.dumps(
-        {"include_paths": include_paths, "lib_path": lib_path},
-        sort_keys=True,
-        ensure_ascii=False,
-    )
-    signature = jit_utils.get_native_platform_signature() + "$$" + env_signature
+    signature = jit_utils.get_native_platform_signature()
     source_hash = jit_utils.hash_path_content(str(source_path), releative=True)
     build_hash = jit_utils.hash_to_hex(source_hash + signature)
     build_dir = Path(jit_utils.get_humming_cache_dir()) / "cupti_profiler" / build_hash
@@ -208,7 +190,7 @@ class CuptiSession:
         if torch.autograd._profiler_enabled():
             raise RuntimeError("autotuning must run outside an active CUDA/torch profiler")
 
-        _, lib_path = find_cupti_paths()
+        lib_path = find_cupti_library_path()
         ext = get_cupti_profiler_extension()
         ext.start(lib_path)
         self._ext = ext

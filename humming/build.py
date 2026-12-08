@@ -10,6 +10,7 @@ import torch
 from torch.utils.cpp_extension import include_paths
 
 import humming.utils.jit as jit_utils
+from humming.utils.benchmark import build_cupti_profiler_extension
 from humming.utils.cubin import build_cubin_patcher
 from humming.utils.cuda import get_cuda_library_path
 from humming.utils.device import build_device_info_extension
@@ -118,6 +119,7 @@ def build_native(output_dir: str | Path | None = None) -> Path:
     native_dir.mkdir(parents=True, exist_ok=True)
     launcher_name = jit_utils.get_native_artifact_name("launcher")
     device_info_name = jit_utils.get_native_artifact_name("device_info")
+    cupti_profiler_name = jit_utils.get_native_artifact_name("cupti_profiler")
     cubin_patcher_name = jit_utils.get_native_artifact_name("cubin_patcher")
     nvrtc_compile_name = jit_utils.get_native_artifact_name("nvrtc_compile")
     with tempfile.TemporaryDirectory(prefix="humming-link-") as temporary_dir:
@@ -128,6 +130,7 @@ def build_native(output_dir: str | Path | None = None) -> Path:
             _build_cuda_stub(cuda_library_dir)
         build_launcher(native_dir / launcher_name, compiler, cuda_library_dir)
         build_device_info_extension(native_dir / device_info_name, compiler, cuda_library_dir)
+    build_cupti_profiler_extension(native_dir / cupti_profiler_name, compiler=compiler)
     build_cubin_patcher(native_dir / cubin_patcher_name, compiler=compiler)
     build_nvrtc_compile_binary(native_dir / nvrtc_compile_name, compiler=compiler)
     jit_utils.write_precompiled_artifact_manifest(
@@ -137,6 +140,7 @@ def build_native(output_dir: str | Path | None = None) -> Path:
             cubin_patcher_name: ROOT / "humming/csrc/patch_cubin.cpp",
             nvrtc_compile_name: ROOT / "humming/csrc/nvrtc_compile.cpp",
             device_info_name: ROOT / "humming/csrc/device_info.cpp",
+            cupti_profiler_name: ROOT / "humming/csrc/cupti_profiler.cpp",
         },
     )
     return native_dir
