@@ -526,6 +526,8 @@ class TmaMmaStrategy(BaseMmaStrategy):
                     warps.append((wm_plain, 16, half_k))
                 if is_moe and is_int4 and bk >= 4 * base_k and bm <= 32:
                     warps.append((wm_plain, 16, base_k))
+                if bk >= 4 * base_k and bm <= 32:
+                    warps.append((wm_plain, 32, bk // 4))
                 warps.extend([(wm_plain, 64, base_k), (wm_plain, 32, half_k), (wm_plain, 64, half_k)])
                 if is_moe and bm == 128:
                     warps.append((128, 32, half_k))
