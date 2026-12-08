@@ -139,7 +139,7 @@ class SearchBudgetExceeded(RuntimeError):
 
 @dataclass(frozen=True)
 class SearchOptions:
-    finalists: int = 2
+    finalists: int | None = None
     relative_tolerance: float = 0.015
     max_measurements: int = 4096
     max_points: int = 512
@@ -149,8 +149,8 @@ class SearchOptions:
     adaptive_step: bool = True
 
     def __post_init__(self):
-        if self.finalists not in (1, 2):
-            raise ValueError("finalists must be 1 or 2")
+        if self.finalists is not None and self.finalists < 1:
+            raise ValueError("finalists must be positive")
         for name in ("max_measurements", "max_points", "min_step", "candidates_per_strategy"):
             if getattr(self, name) < 1:
                 raise ValueError(f"{name} must be positive")
@@ -158,6 +158,12 @@ class SearchOptions:
             raise ValueError("refine_level must be 0, 1, 2, or 3")
         if not math.isfinite(self.relative_tolerance) or self.relative_tolerance < 0:
             raise ValueError("relative_tolerance must be finite and nonnegative")
+
+    @property
+    def effective_finalists(self) -> int:
+        if self.finalists is not None:
+            return self.finalists
+        return max(2, int(math.log2(max(1, self.candidates_per_strategy)) + 0.5))
 
 
 def _dense_integer_wave_boundary(problem: TuningProblem, config: dict, shape_m: int) -> int | None:
@@ -745,7 +751,7 @@ class Tuner:
         first_candidates: list[str],
     ) -> list[str]:
         problem = self._problem_at(shape_m)
-        seeds = ranked[: self.options.finalists]
+        seeds = ranked[: self.options.effective_finalists]
         best_time = self.timings[shape_m, ranked[0]]
         # Skip refining runner-up seeds that trail the winner by a wide margin
         # when using geometry-preserving strategy refinement.
@@ -797,7 +803,7 @@ class Tuner:
             refine_requests: list[tuple[int, list[str]]] = []
             for shape_m in pending_ms:
                 ranked = ranked_by_m[shape_m]
-                seeds = ranked[: self.options.finalists]
+                seeds = ranked[: self.options.effective_finalists]
                 refine_keys = self._collect_refinement_keys(shape_m, ranked, firsts_by_m[shape_m])
                 if set(refine_keys) - set(seeds):
                     refine_requests.append((shape_m, refine_keys))
@@ -829,7 +835,7 @@ class Tuner:
         }
         for shape_m in pending_ms:
             ranked = ranked_by_m[shape_m]
-            finalists = tuple(ranked[: self.options.finalists])
+            finalists = tuple(ranked[: self.options.effective_finalists])
             point = PointResult(shape_m, ranked[0], finalists)
             results[shape_m] = point
             if publish_points:
@@ -1217,23 +1223,54 @@ class Tuner:
         rank_requests: list[tuple[int, list[str]]] = []
         seen_requests: set[tuple[int, tuple[str, ...]]] = set()
 
-        # Deduplicate refinement expansion for identical winners in the same M regime
-        # (small vs mid/large) by expanding once at the widest interval owning that winner.
-        representative_m_by_winner: dict[tuple[str, bool], tuple[int, int]] = {}
+        # Deduplicate refinement expansion for identical seeds in the same M regime
+        # (small vs mid/large) by expanding once at the widest interval owning that seed.
+        num_finalists = self.options.effective_finalists
+        seed_cutoff_ratio = 1.0 + max(0.04, 2.0 * self.options.relative_tolerance)
+        interval_seeds: list[list[str]] = []
+        representative_m_by_seed: dict[tuple[str, bool], tuple[int, int]] = {}
         for lower, upper, winner_key, interval_ms in intervals:
-            regime_key = (winner_key, upper <= 256)
+            rep_m = interval_ms[len(interval_ms) // 2]
             span = upper - lower
-            prev = representative_m_by_winner.get(regime_key)
-            if prev is None or span > prev[0]:
-                representative_m_by_winner[regime_key] = (span, interval_ms[len(interval_ms) // 2])
+            seeds = [winner_key]
+            if num_finalists > 1 and self.refine is None:
+                measured_at_rep = sorted(
+                    (
+                        (elapsed, key)
+                        for (m_val, key), elapsed in self.timings.items()
+                        if m_val == rep_m and math.isfinite(elapsed)
+                    ),
+                    key=lambda item: item[0],
+                )
+                winner_time = self.timings.get((rep_m, winner_key), math.inf)
+                if measured_at_rep:
+                    ref_time = min(winner_time, measured_at_rep[0][0])
+                    cutoff = ref_time * seed_cutoff_ratio
+                    winner_cfg = config_from_key(winner_key)
+                    seen_macro = {(tuple(winner_cfg["block_shape"]), bool(winner_cfg["use_stream_k"]))}
+                    for elapsed, key in measured_at_rep:
+                        if len(seeds) >= num_finalists or elapsed > cutoff:
+                            break
+                        if key == winner_key:
+                            continue
+                        cfg = config_from_key(key)
+                        macro = (tuple(cfg["block_shape"]), bool(cfg["use_stream_k"]))
+                        if macro in seen_macro:
+                            continue
+                        seen_macro.add(macro)
+                        seeds.append(key)
+            interval_seeds.append(seeds)
+            for seed_key in seeds:
+                regime_key = (seed_key, upper <= 256)
+                prev = representative_m_by_seed.get(regime_key)
+                if prev is None or span > prev[0]:
+                    representative_m_by_seed[regime_key] = (span, rep_m)
 
         expanded_cache: dict[tuple[str, bool], list[str]] = {}
-        for regime_key, (_, rep_m) in representative_m_by_winner.items():
-            winner_key, _ = regime_key
+        for regime_key, (_, rep_m) in representative_m_by_seed.items():
+            seed_key, _ = regime_key
             expanded_cache[regime_key] = list(
-                dict.fromkeys(
-                    [winner_key, *self._expand_refinement_keys(self._problem_at(rep_m), winner_key)]
-                )
+                dict.fromkeys([seed_key, *self._expand_refinement_keys(self._problem_at(rep_m), seed_key)])
             )
 
         for interval_index, (lower, upper, winner_key, interval_ms) in enumerate(intervals):
@@ -1247,7 +1284,10 @@ class Tuner:
             else:
                 rep_ms = [interval_ms[0], interval_ms[-1]]
 
-            candidate_keys = expanded_cache[(winner_key, upper <= 256)]
+            candidate_keys: list[str] = []
+            for seed_key in interval_seeds[interval_index]:
+                candidate_keys.extend(expanded_cache[(seed_key, upper <= 256)])
+            candidate_keys = list(dict.fromkeys(candidate_keys))
             if len(interval_ms) >= 2 and span_ratio >= 1.5:
                 pad_m = _worst_padding_probe_m(self.problem, config_from_key(winner_key), lower, upper)
                 if pad_m is not None:

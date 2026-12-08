@@ -216,10 +216,8 @@ class Sm12xMmaStrategy(BaseMmaStrategy):
         default_chunk_rows = 32 if (use_warp_spec and not is_a16 and bm >= 64 and bn >= 128) else 0
         if not use_warp_spec:
             reuse_order: tuple[str, ...] = ("all_stages",)
-        elif layer.is_group_input_scale or layer.mxmma_supported:
-            reuse_order = ("last_stage", "all_stages", "none")
         else:
-            reuse_order = ("all_stages", "last_stage", "none")
+            reuse_order = ("none", "last_stage", "all_stages")
 
         extra_fields: dict[str, Any] = {}
         if use_warp_spec:
@@ -229,8 +227,8 @@ class Sm12xMmaStrategy(BaseMmaStrategy):
         if use_tma and layer.is_group_input_scale:
             extra_fields["use_tma_as"] = self._can_use_tma_as(problem, bm)
 
-        for reuse in reuse_order:
-            for num_stages in range(top_stages, 1, -1):
+        for num_stages in range(top_stages, 1, -1):
+            for reuse in reuse_order:
                 candidate = {
                     "mma_type": mma_type,
                     "block_shape": (bm, bn, bk),
@@ -829,6 +827,32 @@ class Sm12xMmaStrategy(BaseMmaStrategy):
             tma_a_cfg = validate(config | {"use_tma_a": not config.get("use_tma_a", True)})
             if tma_a_cfg is not None:
                 yield tma_a_cfg
+
+        cur_warp = tuple(config["warp_shape"])
+        min_wk = 32 * self._k_scale(problem)
+        raw_alt_warps = (
+            self._iter_ws_warps(problem, block_m, block_n, block_k)
+            if is_warp_spec
+            else self._iter_plain_warps(problem, block_m, block_n, block_k, min_wk)
+        )
+        alt_warps = [ws for ws in raw_alt_warps if ws != cur_warp]
+        if alt_warps:
+            eval_ctx = self._make_eval_context(problem)
+            seed_score = self._score_sm12x_config(problem, config, eval_ctx=eval_ctx)
+            warp_score_limit = seed_score * 1.12
+            scored_warps: list[tuple[float, dict[str, Any]]] = []
+            for ws in alt_warps:
+                warp_cfg = self._apply_schedule(problem, config | {"warp_shape": ws}, config["use_stream_k"])
+                if self._fits_config(problem, warp_cfg):
+                    warp_score = self._score_sm12x_config(problem, warp_cfg, eval_ctx=eval_ctx)
+                    if level >= 2 or warp_score <= warp_score_limit:
+                        scored_warps.append((warp_score, warp_cfg))
+            scored_warps.sort(key=lambda item: item[0])
+            max_alt_warps = len(scored_warps) if level >= 2 else 1
+            for _, warp_cfg in scored_warps[:max_alt_warps]:
+                valid_warp = validate(warp_cfg)
+                if valid_warp is not None:
+                    yield valid_warp
 
         if level >= 2:
             if not is_moe and self._can_flip_evict_weights(

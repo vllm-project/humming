@@ -356,7 +356,7 @@ class Sm75Sm8xMmaStrategy(BaseMmaStrategy):
                 warps.append((wm_main, 16, bk))
             if can_split_k and bk >= 128 * k_scale:
                 warps.append((bm, 64, min_wk))
-                if bk == 128 * k_scale and 16 <= bm <= 64:
+                if bk == 128 * k_scale and ((is_moe and 16 <= bm <= 64) or 48 <= bm <= 64):
                     warps.append((bm, 32, min_wk))
             if bm >= 32 and bm % 32 == 0:
                 warps.append((bm // 2, 32, bk))
@@ -583,6 +583,38 @@ class Sm75Sm8xMmaStrategy(BaseMmaStrategy):
                     if cta_cfg is not None:
                         yield cta_cfg
                         break
+
+        cur_warp = tuple(config["warp_shape"])
+        alt_warps = [
+            ws
+            for ws in self._iter_candidate_warps(
+                bm=block_m,
+                bn=block_n,
+                bk=block_k,
+                a_bits=layer.a_dtype.num_bits,
+                k_scale=self._k_scale(problem),
+                batch_invariant=problem.use_batch_invariant,
+                is_moe=is_moe,
+            )
+            if ws != cur_warp
+        ]
+        if alt_warps:
+            eval_ctx = self._make_eval_context(problem)
+            seed_score = self._score_config(problem, config, eval_ctx=eval_ctx)
+            warp_score_limit = seed_score * 1.12
+            scored_warps: list[tuple[float, dict[str, Any]]] = []
+            for ws in alt_warps:
+                warp_cfg = self._apply_schedule(problem, config | {"warp_shape": ws}, config["use_stream_k"])
+                if self._fits_tuning_resources(problem, warp_cfg):
+                    warp_score = self._score_config(problem, warp_cfg, eval_ctx=eval_ctx)
+                    if level >= 2 or warp_score <= warp_score_limit:
+                        scored_warps.append((warp_score, warp_cfg))
+            scored_warps.sort(key=lambda item: item[0])
+            max_alt_warps = len(scored_warps) if level >= 2 else 1
+            for _, warp_cfg in scored_warps[:max_alt_warps]:
+                valid_warp = validate(warp_cfg)
+                if valid_warp is not None:
+                    yield valid_warp
 
         if level >= 2:
             cur_stages = config["num_stages"]

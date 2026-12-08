@@ -952,6 +952,50 @@ class TmaMmaStrategy(BaseMmaStrategy):
                 validate=validate,
             )
 
+        cur_warp = tuple(config["warp_shape"])
+        base_k = 32 * self._k_scale(problem)
+        raw_alt_warps = (
+            self._iter_warp_spec_warps(
+                problem,
+                bm=block_m,
+                bn=block_n,
+                bk=block_k,
+                base_k=base_k,
+                batch_invariant=problem.use_batch_invariant,
+            )
+            if is_warp_spec
+            else self._iter_plain_warps(
+                problem,
+                bm=block_m,
+                bn=block_n,
+                bk=block_k,
+                base_k=base_k,
+                batch_invariant=problem.use_batch_invariant,
+            )
+        )
+        alt_warps = [
+            ws
+            for ws in raw_alt_warps
+            if ws != cur_warp and (not config.get("use_tma", False) or ws[2] == block_k or is_moe)
+        ]
+        if alt_warps:
+            eval_ctx = self._make_eval_context(problem)
+            seed_score = self._score_config(problem, config, eval_ctx=eval_ctx)
+            warp_score_limit = seed_score * 1.12
+            scored_warps: list[tuple[float, dict[str, Any]]] = []
+            for ws in alt_warps:
+                warp_cfg = self._apply_schedule(problem, config | {"warp_shape": ws}, config["use_stream_k"])
+                if self._fits_config(problem, warp_cfg):
+                    warp_score = self._score_config(problem, warp_cfg, eval_ctx=eval_ctx)
+                    if level >= 2 or warp_score <= warp_score_limit:
+                        scored_warps.append((warp_score, warp_cfg))
+            scored_warps.sort(key=lambda item: item[0])
+            max_alt_warps = len(scored_warps) if level >= 2 else 1
+            for _, warp_cfg in scored_warps[:max_alt_warps]:
+                valid_warp = validate(warp_cfg)
+                if valid_warp is not None:
+                    yield valid_warp
+
         if level >= 2:
             cur_stages = config["num_stages"]
             unroll_pairs = (
