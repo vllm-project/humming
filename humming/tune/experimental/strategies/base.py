@@ -790,7 +790,9 @@ class BaseMmaStrategy(Strategy):
             else:
                 non_accum = (36 if is_native else 68) + (16 if has_partial else 0)
         elif layer.use_block_scaled_mma:
-            non_accum = operand_regs + 64
+            # Block-scaled MXMMA streams operands at (warp_m + warp_n) // 4 (matching mma.py)
+            # plus ~48 regs for block scales and loop state.
+            non_accum = (warp_m + warp_n) // 4 + 48
         else:
             non_accum = (
                 operand_regs
@@ -1450,10 +1452,17 @@ class BaseMmaStrategy(Strategy):
             eff_stages = min(float(stages), max(4.0, sk_iters))
             base_iter_clk = iter_clk / active_ctas
             sk_drain_clk = sk_drain_mult * eff_stages * base_iter_clk
-            partial_bytes = 2.0 * bm * bn * 4.0
-            sk_fixup_clk = max(0.0, eff_slices - 1.0) * (
-                sk_barrier_clk + 0.5 * mem_lat_clk + partial_bytes / 64.0
-            )
+            extra_slices = max(0.0, eff_slices - 1.0)
+            if extra_slices > 0.0:
+                sync_clk = extra_slices * (sk_barrier_clk + 0.5 * mem_lat_clk)
+                if ts.use_tma_c:
+                    # TMA-C issues parallel hardware L2 reduce-add in c_dtype across slices.
+                    fixup_data_clk = (1.0 + 0.25 * extra_slices) * (c_tile_bytes / l2_bw)
+                else:
+                    fixup_data_clk = extra_slices * (2.0 * c_tile_bytes / l2_bw)
+                sk_fixup_clk = sync_clk + fixup_data_clk
+            else:
+                sk_fixup_clk = 0.0
             if is_moe and (shape_k <= 256 or k_iters < 4):
                 sk_drain_clk += 2.0 * mem_lat_clk
         else:

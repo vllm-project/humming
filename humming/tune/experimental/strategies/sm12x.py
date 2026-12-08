@@ -486,7 +486,7 @@ class Sm12xMmaStrategy(BaseMmaStrategy):
         is_bw_starved = (
             device.memory_bandwidth_gbps > 0.0 and (device.memory_bandwidth_gbps / device.num_sms) < 7.0
         )
-        allow_large_m_mxmma = is_moe and is_bw_starved and layer.mxmma_supported and eff_m >= 96
+        allow_large_m_mxmma = is_bw_starved and layer.mxmma_supported and eff_m >= 96
         if allow_large_m_mxmma:
             max_bm = 256
             anchors: tuple[int, ...] = (64, 96, 128, 160, 192, 256)

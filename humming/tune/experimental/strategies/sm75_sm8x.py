@@ -327,6 +327,8 @@ class Sm75Sm8xMmaStrategy(BaseMmaStrategy):
 
         if bn == 256:
             warps.append((wm_main, 64, bk))
+            if is_moe and bm >= 32 and bm % 32 == 0 and bm < 128:
+                warps.append((bm // 2, 64, bk))
             if (a_bits < 16 and bm <= 96) or (is_moe and bm <= 128):
                 warps.append((bm, 32, bk))
         elif bn == 128:
