@@ -848,7 +848,7 @@ class BaseMmaStrategy(Strategy):
 
         bytes_a = layer.a_dtype.num_bits / 8.0
         bytes_b = layer.b_dtype.num_bits / 8.0
-        if shape_n * shape_k * bytes_b <= 0.50 * l2_bytes:
+        if shape_n * shape_k * bytes_b <= 0.70 * l2_bytes:
             return 1
 
         reserve = min(0.5, 0.12 + 0.28 * bytes_b / bytes_a)
