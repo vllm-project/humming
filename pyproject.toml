@@ -55,6 +55,14 @@ cu13 = [
     "nvidia-cuda-nvrtc; sys_platform == 'win32'",
 ]
 
+[tool.uv]
+conflicts = [
+    [
+        { extra = "cu12" },
+        { extra = "cu13" },
+    ],
+]
+
 [tool.setuptools_scm]
 fallback_version = "0.0.0"
 version_scheme = "post-release"
