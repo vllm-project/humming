@@ -1213,7 +1213,14 @@ class Tuner:
         self._cross_evaluate_boundaries(min_m, grid_ms, selected_by_m, max_passes=max_passes)
         if not refine_wide_gaps:
             return grid_ms
-        return self._probe_wide_boundary_gaps(min_m, grid_ms, selected_by_m)
+        # Run up to two midpoint bisection rounds so DP<->SK wave cliffs (e.g. gap 64 -> 32 -> 16)
+        # are localized without extra kernel compiles.
+        for _ in range(2):
+            next_grid_ms = self._probe_wide_boundary_gaps(min_m, grid_ms, selected_by_m)
+            if len(next_grid_ms) == len(grid_ms):
+                break
+            grid_ms = next_grid_ms
+        return grid_ms
 
     def _refine_intervals(
         self,
