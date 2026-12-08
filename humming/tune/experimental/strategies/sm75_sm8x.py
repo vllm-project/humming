@@ -152,9 +152,11 @@ class Sm75Sm8xMmaStrategy(BaseMmaStrategy):
                 return (False,)
         return super()._get_schedules(problem, config, eval_ctx=eval_ctx, tile_static=tile_static)
 
-    def _stage_cap(self, problem: TuningProblem, ctas: int) -> int:
+    def _stage_cap(self, problem: TuningProblem, ctas: int, bn: int = 128) -> int:
         if problem.device.sm_version == 80:
-            # SM80 dense multi-CTA tiles only fully unroll <=4 stages; 5 stages drops to
+            if not self._is_moe(problem) and bn == 64:
+                return 6
+            # SM80 dense multi-CTA wide tiles only fully unroll <=4 stages; 5 stages drops to
             # unroll=(1, 1) and consumes more unified L1/SMEM for no latency-hiding gain.
             return 4 if (not self._is_moe(problem) and ctas >= 2) else 5
         return 6
@@ -191,7 +193,7 @@ class Sm75Sm8xMmaStrategy(BaseMmaStrategy):
             return None
 
         k_iters = math.ceil((layer.shape_k - layer.pad_shape_k) / bk)
-        stage_cap = self._stage_cap(problem, ctas)
+        stage_cap = self._stage_cap(problem, ctas, bn)
         top_stages = max(2, min(stage_cap, max(2, k_iters // 2) if k_iters <= 8 else k_iters))
 
         # Prefer the deepest pipeline that fits SMEM, using output_chunk_rows=32 only when needed.
@@ -524,7 +526,7 @@ class Sm75Sm8xMmaStrategy(BaseMmaStrategy):
             return candidate
 
         is_moe = self._is_moe(problem)
-        max_dp_ctas = 4 if is_moe else self._max_useful_dp_ctas(problem, config)
+        max_dp_ctas = 4 if is_moe else max(2, self._max_useful_dp_ctas(problem, config))
         can_flip_sk = (
             (not is_moe or config["use_stream_k"] or level >= 2)
             and not problem.use_batch_invariant
@@ -542,7 +544,7 @@ class Sm75Sm8xMmaStrategy(BaseMmaStrategy):
         stage_cap = (
             8
             if level >= 2
-            else max(self._stage_cap(problem, config["num_ctas_per_sm"]), config["num_stages"])
+            else max(self._stage_cap(problem, config["num_ctas_per_sm"], block_n), config["num_stages"])
         )
         max_stages = min(stage_cap, max(2, k_iters))
         if level >= 2:

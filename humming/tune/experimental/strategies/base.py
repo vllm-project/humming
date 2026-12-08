@@ -1486,7 +1486,15 @@ class BaseMmaStrategy(Strategy):
         # 7. Redundant DP CTA residency, cold fill, epilogue, and memory-weighted B-reuse tie-breaker.
         max_useful_dp_ctas = max(1, math.ceil(tiles_f / max(1, single_cta_grid)))
         is_redundant_dp = not use_sk and ctas > max_useful_dp_ctas
-        redundant_dp_clk = 0.35 * (ctas - max_useful_dp_ctas) * main_work_clk if is_redundant_dp else 0.0
+        if is_redundant_dp:
+            # 2-CTA DP at tiles <= single_cta_grid can still win via __launch_bounds__ / unroll;
+            # keep it as a mild tie-breaker while strongly penalizing 3+ redundant CTAs.
+            redundant_mult = (
+                0.03 if (ctas == 2 and max_useful_dp_ctas == 1) else 0.35 * (ctas - max_useful_dp_ctas)
+            )
+            redundant_dp_clk = redundant_mult * main_work_clk
+        else:
+            redundant_dp_clk = 0.0
         cold_fill_clk = cold_fill_mult * (t_b_clk + t_a_clk) / active_ctas
         if is_moe:
             # Each wave pays exposed cold-load latency before the first K-iteration computes;

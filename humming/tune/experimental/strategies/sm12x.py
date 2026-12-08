@@ -411,6 +411,8 @@ class Sm12xMmaStrategy(BaseMmaStrategy):
             if can_split_k and bm <= 32:
                 warps.append((bm, 64, half_k))
                 warps.append((bm, 32, half_k))
+                if bk >= 4 * min_wk:
+                    warps.append((bm, 64, bk // 4))
         else:  # bn == 64
             if bm >= 128 and bm % (2 * min_bm) == 0:
                 warps.extend([(bm // 2, 32, bk), (bm // 2, 16, bk)])
@@ -422,6 +424,8 @@ class Sm12xMmaStrategy(BaseMmaStrategy):
                 if can_split_k:
                     warps.append((bm, 32, half_k))
                     if bm <= 32:
+                        if bk >= 4 * min_wk:
+                            warps.append((bm, 32, bk // 4))
                         warps.append((bm, 16, half_k))
                         is_moe_i4_wide_k = (
                             self._is_moe(problem)
@@ -619,7 +623,7 @@ class Sm12xMmaStrategy(BaseMmaStrategy):
         axis_fn = (
             (lambda cfg: (bool(cfg.get("use_warp_spec", False)), bool(cfg.get("use_tma", False))))
             if is_moe
-            else (lambda cfg: bool(cfg.get("use_warp_spec", False)))
+            else (lambda cfg: (bool(cfg.get("use_warp_spec", False)), bool(cfg["use_stream_k"])))
         )
         selected = self._select_diverse_top_k(
             scored,

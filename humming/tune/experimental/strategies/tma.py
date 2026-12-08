@@ -515,8 +515,10 @@ class TmaMmaStrategy(BaseMmaStrategy):
                 warps.append((wm_plain, 16, bk))
             if can_split_k and bm <= 32:
                 warps.extend([(wm_plain, 64, half_k), (wm_plain, 32, half_k)])
-                if is_int4 and bk >= 4 * base_k:
-                    warps.append((wm_plain, 32, base_k))
+                if bk >= 4 * base_k:
+                    warps.append((wm_plain, 64, bk // 4))
+                    if is_int4:
+                        warps.append((wm_plain, 32, base_k))
         else:  # bn == 64
             warps.append((wm_plain, 32, bk))
             if a_bits < 16:
