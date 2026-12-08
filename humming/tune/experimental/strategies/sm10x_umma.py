@@ -489,7 +489,7 @@ class Sm10xUmmaStrategy(BaseMmaStrategy):
                     "align_fn": lambda rows, _cg=cta_group: self._align_m(problem, rows, _cg),
                     "ctas_options": ctas_opts,
                     "cta_group": cta_group,
-                    "anchors": (64, 96, 128, 144, 160, 176, 192, 256),
+                    "anchors": (64, 128, 256),
                 }
                 if is_moe:
                     block_m_kwargs["clean_steps"] = _UMMA_MOE_CLEAN_M_STEPS
