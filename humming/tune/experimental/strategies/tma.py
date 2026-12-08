@@ -350,7 +350,7 @@ class TmaMmaStrategy(BaseMmaStrategy):
         total_math_warps = math_warps * active_ctas
 
         per_cta_eff = 1.85 if math_warps < 4 else 1.0
-        if is_moe and bm <= 16 and total_math_warps >= 12:
+        if bm <= 16 and total_math_warps >= 12:
             sched_eff = per_cta_eff * 0.92
         else:
             sched_eff = per_cta_eff * (

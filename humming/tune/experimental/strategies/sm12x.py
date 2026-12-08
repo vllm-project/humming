@@ -446,6 +446,8 @@ class Sm12xMmaStrategy(BaseMmaStrategy):
                 if bm == 128:
                     warps.extend([(128, 16, bk), (128, 32, bk)])
             else:
+                if bm >= 64 and bm % (2 * min_bm) == 0:
+                    warps.append((bm // 2, 32, bk))
                 warps.extend([(bm, 32, bk), (bm, 16, bk)])
         else:  # bn == 64
             if bm >= 128 and bm % (2 * min_bm) == 0:
