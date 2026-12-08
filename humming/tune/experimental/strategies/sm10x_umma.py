@@ -351,14 +351,13 @@ class Sm10xUmmaStrategy(BaseMmaStrategy):
         else:
             tmem_epilogue_stall = 0.0
 
+        tiles = eval_ctx.get_tile_geometry(ts)[0]
+        dp_active_ctas = min(ctas, max(1, (tiles + device.num_sms - 1) // device.num_sms))
+        active_ctas = ctas if config["use_stream_k"] else dp_active_ctas
         if is_moe:
-            tiles = eval_ctx.get_tile_geometry(ts)[0]
-            dp_active_ctas = min(ctas, max(1, (tiles + device.num_sms - 1) // device.num_sms))
-            active_ctas = ctas if config["use_stream_k"] else dp_active_ctas
             alu_warp_eff = 1.0 if active_ctas * num_dequant_wgs >= 2 else 0.52
         else:
-            active_ctas = ctas
-            alu_warp_eff = 1.0 if num_dequant_wgs >= 2 else 0.55
+            alu_warp_eff = 1.0 if active_ctas * num_dequant_wgs >= 2 else 0.55
 
         if cta_group == 2:
             if is_moe and not is_raw_weight:
@@ -377,7 +376,7 @@ class Sm10xUmmaStrategy(BaseMmaStrategy):
         tc_warp_eff = 1.0
         iter_mult = 1.0
         extra_iter_clk = 0.0
-        loop_overhead_clk = 120.0
+        loop_overhead_clk = 120.0 / active_ctas
         if is_moe:
             # SM103/SM107 FP4 UMMA enables kUseK96 (1.33x TC throughput) when bk >= 256.
             if device.sm_version in (103, 107) and a_bits == 4 and bk >= 256:
@@ -571,7 +570,12 @@ class Sm10xUmmaStrategy(BaseMmaStrategy):
         def get_regime_key(cfg: dict[str, Any]) -> tuple:
             ts = eval_ctx.get_tile_static(cfg)
             if not is_moe:
-                return (cfg["block_shape"], bool(cfg["use_stream_k"]), ts.mc_a)
+                return (
+                    cfg["block_shape"],
+                    bool(cfg["use_stream_k"]),
+                    ts.mc_a,
+                    cfg["num_ctas_per_sm"] >= 2,
+                )
             return (cfg["block_shape"], bool(cfg["use_stream_k"]), ts.mc_a, eval_ctx.effective_ctas(cfg, ts))
 
         use_ts_diversity = is_moe and not problem.layer_config.use_raw_weight
@@ -580,7 +584,7 @@ class Sm10xUmmaStrategy(BaseMmaStrategy):
             if use_ts_diversity:
                 ts = eval_ctx.get_tile_static(cfg)
                 return (cfg["block_shape"][1], eval_ctx.effective_ctas(cfg, ts))
-            return cfg.get("umma_cta_group_size", 1)
+            return (cfg.get("umma_cta_group_size", 1), cfg["num_ctas_per_sm"] >= 2)
 
         axis_ratio_limit = 1.25 if is_moe else 1.45
         selected = self._select_diverse_top_k(

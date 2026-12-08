@@ -614,15 +614,21 @@ class Sm12xMmaStrategy(BaseMmaStrategy):
 
         def get_regime_key(cfg: dict[str, Any]) -> tuple:
             ts = eval_ctx.get_tile_static(cfg)
-            eff_cta = eval_ctx.effective_ctas(cfg, ts)
             if is_moe:
+                eff_cta = eval_ctx.effective_ctas(cfg, ts)
                 return (cfg["block_shape"], bool(cfg["use_stream_k"]), ts.use_ws, ts.use_tma, eff_cta)
-            return (cfg["block_shape"], bool(cfg["use_stream_k"]), ts.use_ws, eff_cta)
+            return (cfg["block_shape"], bool(cfg["use_stream_k"]), ts.use_ws)
 
         axis_fn = (
             (lambda cfg: (bool(cfg.get("use_warp_spec", False)), bool(cfg.get("use_tma", False))))
             if is_moe
-            else (lambda cfg: (bool(cfg.get("use_warp_spec", False)), bool(cfg["use_stream_k"])))
+            else (
+                lambda cfg: (
+                    bool(cfg.get("use_warp_spec", False)),
+                    bool(cfg["use_stream_k"]),
+                    cfg["block_shape"][0] >= 32,
+                )
+            )
         )
         selected = self._select_diverse_top_k(
             scored,
@@ -630,7 +636,7 @@ class Sm12xMmaStrategy(BaseMmaStrategy):
             axis_fn=axis_fn,
             top_k=self.max_candidates,
             diverse_prefix=4,
-            axis_ratio_limit=1.55,
+            axis_ratio_limit=1.75 if not is_moe else 1.55,
             config_key_fn=eval_ctx.config_key,
         )
         yield from self._finalize_proposed_configs(problem, selected)
