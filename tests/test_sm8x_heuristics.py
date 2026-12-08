@@ -234,3 +234,54 @@ def test_sm8x_dense_evicts_weights_when_one_m_block(
 
     assert config["evict_weights_first"] == should_evict
     assert (shape_m <= config["block_shape"][0]) == should_evict
+
+
+@pytest.mark.usefixtures("_mock_a100_device")
+@pytest.mark.parametrize(
+    "num_experts,shape_n,shape_k,shape_m,gemm_type",
+    [
+        (128, 1536, 2048, 3072, GemmType.INDEXED),  # Qwen3-30B-A3B gate_up at 384 tokens
+        (128, 2048, 768, 3072, GemmType.INDEXED),  # Qwen3-30B-A3B down at 384 tokens
+        (128, 3072, 4096, 3072, GemmType.INDEXED),  # Qwen3-235B gate_up at 384 tokens
+        (128, 4096, 1536, 3072, GemmType.INDEXED),  # Qwen3-235B down at 384 tokens
+        (128, 1536, 2048, 3072, GemmType.GROUPED_CONTIGUOUS),
+    ],
+)
+def test_sm80_moe_mid_m_prefers_n_warps_over_m_split(num_experts, shape_n, shape_k, shape_m, gemm_type):
+    layer_config = LayerConfig(
+        sm_version=80,
+        shape_n=shape_n,
+        shape_k=shape_k,
+        num_experts=num_experts,
+        a_dtype=dtypes.bfloat16,
+        b_dtype=dtypes.uint4,
+        c_dtype=dtypes.bfloat16,
+        bs_dtype=dtypes.bfloat16,
+        weight_scale_group_size=128,
+    )
+
+    config = Sm80Heuristics.get_config(layer_config, shape_m=shape_m, gemm_type=gemm_type)
+
+    block_m, block_n, block_k = config["block_shape"]
+    warp_m, warp_n, warp_k = config["warp_shape"]
+    assert block_m == 32
+    assert warp_m == 32
+    assert warp_n == 32
+    device = DeviceProfile(
+        name="A100", sm_version=80, num_sms=108, max_smem_size=Sm80Heuristics.max_smem_size
+    )
+    problem = TuningProblem(
+        layer_config=layer_config, shape_m=shape_m, gemm_type=gemm_type, device=device
+    )
+    schedule_fields = ("block_shape", "warp_shape", "use_stream_k", "num_stages", "num_ctas_per_sm")
+    candidate = ScheduleCandidate.from_config("moe_mid_m", {name: config[name] for name in schedule_fields})
+    analysis = analyze_candidate(problem, candidate)
+    assert analysis.legal, analysis.rejection_reasons
+    smem_size = estimate_smem_size_layer(
+        layer_config,
+        config["block_shape"],
+        gemm_type,
+        config["num_stages"],
+        warp_shape=config["warp_shape"],
+    )
+    assert smem_size * config["num_ctas_per_sm"] <= Sm80Heuristics.max_smem_size
