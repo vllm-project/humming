@@ -114,7 +114,7 @@ public:
   CUDA_INLINE
   void load_legacy(uint32_t smem_addr) {
     if constexpr (kIsBlock) {
-      constexpr uint32_t kLoadStride = ProblemShape::N / kGroupSizeN;
+      constexpr uint32_t kLoadStride = CEIL_DIV(ProblemShape::N, kGroupSizeN);
       constexpr uint32_t kNW = CEIL_DIV(BlockShape::N, kGroupSizeN);
       constexpr uint32_t kNumScales = CEIL_DIV(BlockShape::K, kGroupSize) * kNW;
       static_assert(kNumScales <= kNumLoadThreads);
