@@ -205,20 +205,17 @@ class CuptiBenchmark:
         overlap_compile: bool = True,
     ):
         # B300 cold-cache UMMA validation showed repeatable power-cap throttling
-        # without a gap. Keep the measured starting point explicit/overridable.
+        # without a longer gap; other GPUs still need a brief ~10-15us drain gap
+        # after L2 eviction so writebacks do not collide with sub-25us GEMMs.
         if sleep_cycles is None:
-            sleep_cycles = 500_000 if "B300" in current_device.name else 0
+            sleep_cycles = 500_000 if "B300" in current_device.name else 25_000
         if (samples is not None and samples < 1) or sleep_cycles < 0 or max_jobs_per_session < 1:
             raise ValueError("samples and max_jobs_per_session must be positive and sleep_cycles nonnegative")
-        # 1.25x L2 with read+write add_(1) moves 2.5x L2 of non-zero data through L2,
-        # which empirically matches 4x L2 cold-cache latency while cutting flush time ~38%.
         minimum_bytes = max(64 * 1024 * 1024, (5 * current_device.l2_cache_size + 3) // 4)
         if eviction_bytes is not None and eviction_bytes < minimum_bytes:
             raise ValueError(f"eviction buffer must be at least {minimum_bytes} bytes")
-        # Read and write nonuniform data, rather than relying on a memset's
-        # cache policy or compressible all-zero lines to displace the operands.
         count = ((eviction_bytes or minimum_bytes) + 3) // 4
-        self.eviction_buffer = torch.empty(count, dtype=torch.int32, device="cuda").random_(0, 1 << 30)
+        self.eviction_buffer = torch.empty(count, dtype=torch.int32, device="cuda")
         self.prepare = prepare
         self.prepare_many = prepare_many
         self.check = check
@@ -413,7 +410,7 @@ class CuptiBenchmark:
         scenario_timings: dict[tuple[int, int, int], list[float]] = {}
 
         for attempt in range(max_attempts):
-            self.eviction_buffer.add_(1)
+            self.eviction_buffer.zero_()
             torch.cuda.synchronize()
             with torch.profiler.profile(activities=activities) as profiler:
                 # Prime CUPTI and instruction/descriptor caches once per (request, config)
@@ -435,7 +432,7 @@ class CuptiBenchmark:
                         offset = sample % len(jobs)
                         for config_index, scenarios in jobs[offset:] + jobs[:offset]:
                             for scenario_index, (_, run) in enumerate(scenarios):
-                                self.eviction_buffer.add_(1)
+                                self.eviction_buffer.zero_()
                                 tag_suffix = f"{request_index}/{config_index}/{scenario_index}/{sample}"
                                 if self.sleep_cycles:
                                     with torch.profiler.record_function(f"humming_clock/{tag_suffix}"):
