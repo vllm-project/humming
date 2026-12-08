@@ -1,7 +1,7 @@
 import pytest
 
 from humming import dtypes
-from humming.config import ComputeConfig, GemmType, LayerConfig, MmaType
+from humming.config import ComputeConfig, GemmType, LayerConfig, MmaType, WeightScaleType
 from humming.config.mma import get_default_mma_type
 from humming.device import current_device
 from humming.testing import (
@@ -34,9 +34,6 @@ def _case(
 ) -> KernelTestCase:
     input_group_size = group_size if input_group_size is None else input_group_size
     weight_group_size = group_size if weight_group_size is None else weight_group_size
-    if input_group_size and not weight_group_size:
-        scale_dtype = dtypes.float8e4m3 if input_group_size == 16 else dtypes.float8e8m0
-        layer_values.setdefault("as_dtype", scale_dtype)
     is_dense = gemm_type == GemmType.DENSE
     sm_version = current_device.sm_version
     if sm_version // 10 not in (10, 11, 12):
@@ -137,6 +134,15 @@ FORMAT_CASES = (
         bs_dtype=dtypes.bfloat16,
         group_size=32,
         weight_group_size=0,
+    ),
+    _case(
+        "e2m1-e2m1-channel-weight-g16-dgt",
+        a_dtype=dtypes.float4e2m1,
+        b_dtype=dtypes.float4e2m1,
+        bs_dtype=dtypes.bfloat16,
+        group_size=16,
+        weight_group_size=0,
+        input_quant_mode="dynamic_group_token",
     ),
     _case(
         "e2m1-e2m1-channel-input-channel-weight",
@@ -361,3 +367,102 @@ def test_block_scaled_case_coverage():
         dtypes.float8e4m3,
         dtypes.float8e5m2,
     }
+
+
+@pytest.mark.parametrize("sm_version", [100, 103, 110, 120])
+@pytest.mark.parametrize("weight_scale_type", [WeightScaleType.CHANNEL, WeightScaleType.TENSOR])
+@pytest.mark.parametrize(
+    ("a_dtype", "b_dtype", "input_scale_group_size", "input_quant_mode", "expected_as_dtype"),
+    [
+        (dtypes.float4e2m1, dtypes.float4e2m1, 16, "dynamic_group", dtypes.float8e4m3),
+        (dtypes.float4e2m1, dtypes.float4e2m1, 16, "dynamic_group_token", dtypes.float8e4m3),
+        (dtypes.float4e2m1, dtypes.float4e2m1, 16, "static_tensor_dynamic_group", dtypes.float8e4m3),
+        (dtypes.float4e2m1, dtypes.float4e2m1, 32, "dynamic_group", dtypes.float8e8m0),
+        (dtypes.float4e2m1, dtypes.float4e2m1, 32, "static_tensor_dynamic_group", dtypes.float8e8m0),
+        (dtypes.float4e0m3, dtypes.float4e0m3, 16, "dynamic_group_token", dtypes.float8e4m3),
+        (dtypes.float4e2m1, dtypes.uint2, 16, "dynamic_group_token", dtypes.float8e4m3),
+    ],
+)
+def test_fp4_default_as_dtype_non_group_weight_scale(
+    sm_version,
+    weight_scale_type,
+    a_dtype,
+    b_dtype,
+    input_scale_group_size,
+    input_quant_mode,
+    expected_as_dtype,
+):
+    config = LayerConfig(
+        sm_version=sm_version,
+        shape_n=SHAPE_N,
+        shape_k=SHAPE_K,
+        a_dtype=a_dtype,
+        b_dtype=b_dtype,
+        c_dtype=dtypes.bfloat16,
+        bs_dtype=dtypes.bfloat16,
+        input_scale_group_size=input_scale_group_size,
+        weight_scale_group_size=0,
+        weight_scale_type=weight_scale_type,
+        input_quant_mode=input_quant_mode,
+    )
+    expected_mma = MmaType.MXMMA if sm_version == 120 else MmaType.UMMA
+    assert config.use_block_scaled_mma
+    assert config.as_dtype == expected_as_dtype
+    assert get_default_mma_type(config) == expected_mma
+
+
+def test_fp4_default_as_dtype_umma_rejects_invalid_scales():
+    bad_group_size = LayerConfig(
+        sm_version=100,
+        shape_n=SHAPE_N,
+        shape_k=SHAPE_K,
+        a_dtype=dtypes.float4e2m1,
+        b_dtype=dtypes.float4e2m1,
+        c_dtype=dtypes.bfloat16,
+        bs_dtype=dtypes.bfloat16,
+        input_scale_group_size=64,
+        weight_scale_group_size=0,
+    )
+    assert not bad_group_size.is_umma_supported
+    assert bad_group_size.as_dtype == dtypes.float32
+
+    bad_group_weight_scale = LayerConfig(
+        sm_version=100,
+        shape_n=SHAPE_N,
+        shape_k=SHAPE_K,
+        a_dtype=dtypes.float4e2m1,
+        b_dtype=dtypes.float4e2m1,
+        c_dtype=dtypes.bfloat16,
+        bs_dtype=dtypes.bfloat16,
+        input_scale_group_size=16,
+        weight_scale_group_size=16,
+    )
+    assert not bad_group_weight_scale.is_umma_supported
+    assert bad_group_weight_scale.as_dtype == dtypes.float32
+
+    explicit_fp32_as = LayerConfig(
+        sm_version=100,
+        shape_n=SHAPE_N,
+        shape_k=SHAPE_K,
+        a_dtype=dtypes.float4e2m1,
+        b_dtype=dtypes.float4e2m1,
+        c_dtype=dtypes.bfloat16,
+        bs_dtype=dtypes.bfloat16,
+        as_dtype=dtypes.float32,
+        input_scale_group_size=16,
+        weight_scale_group_size=0,
+    )
+    assert not explicit_fp32_as.is_umma_supported
+
+    with pytest.raises(AssertionError, match="E0M3 UMMA requires scale group size 16"):
+        LayerConfig(
+            sm_version=100,
+            shape_n=SHAPE_N,
+            shape_k=SHAPE_K,
+            a_dtype=dtypes.float4e0m3,
+            b_dtype=dtypes.float4e0m3,
+            c_dtype=dtypes.bfloat16,
+            bs_dtype=dtypes.bfloat16,
+            input_scale_group_size=32,
+            weight_scale_group_size=0,
+        )

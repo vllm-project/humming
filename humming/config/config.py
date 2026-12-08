@@ -132,7 +132,12 @@ class LayerConfig(BaseHummingConfig):
         has_fp4_weights = self.b_dtype in fp4_dtypes or self.b_dtype.is_integer_type
         has_fp4_operands = self.a_dtype in fp4_dtypes and has_fp4_weights
         fp4_group_size = self.input_scale_group_size or self.weight_scale_group_size
-        fp4_scale_dtype = (self.as_dtype or self.bs_dtype) if self.is_group_input_scale else self.bs_dtype
+        if self.is_group_input_scale:
+            default_fp4_as_dtype = dtypes.float8e4m3 if fp4_group_size == 16 else dtypes.float8e8m0
+            fallback_as_dtype = self.bs_dtype if self.is_group_weight_scale else default_fp4_as_dtype
+            fp4_scale_dtype = self.as_dtype or fallback_as_dtype
+        else:
+            fp4_scale_dtype = self.bs_dtype
         has_fp4_scale_format = fp4_group_size == 0 or (fp4_group_size, fp4_scale_dtype) in (
             (32, dtypes.float8e8m0),
             (16, dtypes.float8e8m0),
