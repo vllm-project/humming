@@ -38,8 +38,8 @@ class TmaMmaStrategy(BaseMmaStrategy):
             return False
 
         is_int4 = layer.a_dtype == dtypes.int4
-        is_moe_fp8 = cls._is_moe(problem) and layer.a_dtype in (dtypes.float8e4m3, dtypes.float8e5m2)
-        if is_int4 or is_moe_fp8:
+        is_fp8 = layer.a_dtype in (dtypes.float8e4m3, dtypes.float8e5m2)
+        if is_int4 or is_fp8:
             if is_int4:
                 is_valid_b_sign = (
                     layer.b_dtype == dtypes.int4
@@ -73,7 +73,7 @@ class TmaMmaStrategy(BaseMmaStrategy):
                 )
                 return not layer.has_zero_point and layer.weight_scale_group_size_n >= 64 and has_matching_gs
             has_non_fused_group_weight = layer.is_group_weight_scale and not (
-                is_moe_fp8 and layer.use_fused_e8m0_scale
+                is_fp8 and layer.use_fused_e8m0_scale
             )
             return layer.shape_n >= 64 or not has_non_fused_group_weight
 
@@ -88,7 +88,18 @@ class TmaMmaStrategy(BaseMmaStrategy):
             or layer.b_dtype.exponent_bits == 0
             or bool(layer.use_fused_e8m0_scale)
         )
-        return has_valid_b_fp and (not layer.is_group_weight_scale or bool(layer.use_fused_e8m0_scale))
+        if not has_valid_b_fp:
+            return False
+        if layer.is_group_weight_scale and not layer.use_fused_e8m0_scale:
+            is_valid_subbyte_int = (
+                layer.b_dtype.is_integer_type
+                and not layer.b_dtype.is_signed
+                and layer.b_dtype.num_bits < 8
+                and layer.weight_scale_group_size >= 64
+                and layer.shape_n >= 64
+            )
+            return is_valid_subbyte_int
+        return True
 
     @classmethod
     def _has_supported_accum(cls, problem: TuningProblem) -> bool:
