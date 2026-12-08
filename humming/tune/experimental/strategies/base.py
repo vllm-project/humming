@@ -1387,8 +1387,19 @@ class BaseMmaStrategy(Strategy):
         t_tc_clk = (active_ctas * eff_bm_tc * bn * bk / tc_macs) * tc_warp_eff * cta_group_tc_eff
 
         # 2. Weight dequantization CUDA-core ALU cycles (scales with bn*bk, independent of bm).
+        # Non-power-of-2 bit-widths (3/5/6/7-bit) straddle 32-bit word boundaries and amortize
+        # bit-extraction/unpack overhead better with wider block_n >= 128 and warp_n >= 64.
+        non_pow2_dequant_mult = 1.0
+        if problem.layer_config.b_dtype.num_bits in (3, 5, 6, 7):
+            wn = config["warp_shape"][1]
+            if bn < 128:
+                non_pow2_dequant_mult *= 1.15
+            if wn < 64:
+                non_pow2_dequant_mult *= 1.10
         dequant_elems = active_ctas * warps_m_dequant * bn * bk
-        t_dequant_clk = (dequant_elems * dequant_ops) / max(1.0, alu_ops * alu_warp_eff)
+        t_dequant_clk = (dequant_elems * dequant_ops * non_pow2_dequant_mult) / max(
+            1.0, alu_ops * alu_warp_eff
+        )
 
         if dequant_parallel_with_tc:
             t_compute_clk = max(t_tc_clk, t_dequant_clk)
