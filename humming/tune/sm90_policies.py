@@ -490,6 +490,17 @@ def get_overlap_config(
     is_masked = gemm_type == GemmType.GROUPED_MASKED
     is_a16 = layer.a_dtype.num_bits == 16
     is_unpacked_a8 = layer.a_dtype.num_bits == 8 and not use_wgmma_ss and not layer.use_packed_k_layout
+    has_weight_group_accum = (
+        layer.is_group_weight_scale or layer.is_block_weight_scale
+    ) and not layer.use_fused_e8m0_scale
+    has_contiguous_token_scale = gemm_type == GemmType.GROUPED_CONTIGUOUS and not layer.is_group_input_scale
+    use_h20_contiguous_fp8_overlap = (
+        is_h20
+        and is_unpacked_a8
+        and not layer.a_dtype.is_integer_type
+        and not has_weight_group_accum
+        and has_contiguous_token_scale
+    )
     can_overlap_a16 = is_a16 and not is_dense and (not is_h20 or is_masked) and layer.b_dtype.num_bits < 16
     can_overlap_packed = layer.use_packed_k_layout and not is_h20 and (not is_dense or shape_m <= 64)
     can_overlap_block = use_wgmma_ss and layer.is_block_weight_scale and not is_dense and not is_h20
@@ -543,7 +554,10 @@ def get_overlap_config(
             continue
         if has_separate_group_scales and has_long_narrow_reduction and block_n == 256:
             continue
-        warp_n = max(32 if is_a16 or (is_dense and shape_m <= 64) else 16, block_n // 8)
+        if use_h20_contiguous_fp8_overlap:
+            warp_n = block_n // 4
+        else:
+            warp_n = max(32 if is_a16 or (is_dense and shape_m <= 64) else 16, block_n // 8)
         if is_dense:
             max_m = 96 if is_h20 else 176
             if layer.is_group_input_scale:
@@ -556,7 +570,7 @@ def get_overlap_config(
                 max_m = 176
             if can_overlap_packed:
                 max_m = 160 if block_n == 128 else (96 if has_short_k_moe else 48)
-            if can_widen_unpacked:
+            if can_widen_unpacked and not use_h20_contiguous_fp8_overlap:
                 max_m = 176 if block_n == 128 else 128
                 if gemm_type == GemmType.INDEXED:
                     max_m = min(max_m, 160)
@@ -567,12 +581,14 @@ def get_overlap_config(
                 continue
             use_indexed_overlap = gemm_type == GemmType.INDEXED and block_m <= 32
             use_indexed_overlap &= is_unpacked_a8 or can_overlap_packed
+            config_stages = 3 if use_h20_contiguous_fp8_overlap and block_n == 256 else num_stages
+            config_raster = 4 if use_h20_contiguous_fp8_overlap and block_m >= 48 and block_n == 256 else 1
             config = {
                 "mma_type": MmaType.WGMMA.value,
                 "block_shape": (block_m, block_n, block_k),
                 "warp_shape": (block_m, warp_n, block_k),
-                "num_stages": num_stages,
-                "num_ctas_per_sm": 2 if use_indexed_overlap else 1,
+                "num_stages": config_stages,
+                "num_ctas_per_sm": 2 if use_indexed_overlap or use_h20_contiguous_fp8_overlap else 1,
                 "use_warp_spec": True,
                 "use_tma": True,
                 "use_stream_k": False,
@@ -580,7 +596,7 @@ def get_overlap_config(
                 "producer_stage_unroll": 1,
                 "wgmma_split_issue_wait": True,
                 "wgmma_use_late_as": layer.is_group_input_scale and (block_m > 96 or use_indexed_overlap),
-                "raster_group_m": 1,
+                "raster_group_m": config_raster,
             }
             fitted = fit_sm90_tile(
                 layer,
@@ -594,11 +610,12 @@ def get_overlap_config(
                 layer,
                 config["block_shape"],
                 gemm_type,
-                num_stages,
+                config_stages,
                 warp_shape=config["warp_shape"],
                 smem_reuse_mode="none",
                 use_tma=True,
                 use_warp_spec=True,
+                raster_group_m=config_raster,
                 mma_type=MmaType.WGMMA,
                 use_m_major_input_scale=use_m_major_input_scale,
             )
@@ -1400,6 +1417,11 @@ def get_packed_wna8_config(
         and not layer_config.use_fused_e8m0_scale
     )
     max_block_m = 64 if is_h20 else 160
+    if is_h20 and gemm_type == GemmType.GROUPED_MASKED:
+        max_masked_m = max(1, math.ceil(shape_m / layer_config.num_experts))
+        masked_alignment = 16 if layer_config.a_dtype.is_integer_type else 8
+        capped_m = max(16, math.ceil(max_masked_m / masked_alignment) * masked_alignment)
+        max_block_m = min(max_block_m, capped_m)
     num_sms = current_device.sm_count
     best_config = None
     best_score = math.inf
@@ -1513,6 +1535,34 @@ def get_packed_wna8_config(
             resident_ctas = 1 if layer_config.use_fused_e8m0_scale else best_config["num_ctas_per_sm"]
             if tiles.mean() < num_sms * resident_ctas / 2:
                 return None
+        is_h20_grouped = is_h20 and gemm_type in (GemmType.GROUPED_CONTIGUOUS, GemmType.GROUPED_MASKED)
+        is_small_wide_tile = block_m == 16 and block_n == 256 and not best_config["use_warp_spec"]
+        can_use_three_ctas = is_h20_grouped and is_small_wide_tile and layer_config.b_dtype.num_bits <= 4
+        if can_use_three_ctas:
+            three_cta = best_config | {
+                "warp_shape": (block_m, 64, 128),
+                "num_ctas_per_sm": 3,
+            }
+            fitted = fit_sm90_tile(
+                layer_config,
+                three_cta,
+                gemm_type=gemm_type,
+                use_m_major_input_scale=use_m_major_input_scale,
+            )
+            smem_size = estimate_smem_size_layer(
+                layer_config,
+                three_cta["block_shape"],
+                gemm_type,
+                three_cta["num_stages"],
+                warp_shape=three_cta["warp_shape"],
+                smem_reuse_mode=three_cta["smem_reuse_mode"],
+                use_tma=False,
+                use_warp_spec=False,
+                mma_type=MmaType.WGMMA,
+                use_m_major_input_scale=use_m_major_input_scale,
+            )
+            if fitted == three_cta and smem_size * 3 <= 227 * 1024:
+                best_config = three_cta
     return best_config
 
 
