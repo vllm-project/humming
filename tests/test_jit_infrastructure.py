@@ -1019,3 +1019,103 @@ def test_nvrtc_strip_unused_ptx_globals(tmp_path):
         )
         assert res_ptxas.returncode == 0, res_ptxas.stderr
         assert cubin_path.is_file() and cubin_path.stat().st_size > 0
+
+
+def test_get_optional_module_attr_matches_getattr(monkeypatch):
+    from types import SimpleNamespace
+
+    from humming.layer import _get_optional_module_attr
+
+    class StandardModule(torch.nn.Module):
+        def __init__(self):
+            super().__init__()
+            self.param = torch.nn.Parameter(torch.ones(2))
+            self.register_parameter("none_param", None)
+            self.register_buffer("buf", torch.zeros(2))
+            self.register_buffer("none_buf", None)
+            self.sub = torch.nn.Identity()
+            self.plain = 42
+
+        @property
+        def computed(self):
+            return "prop-value"
+
+    class CustomGetAttrModule(torch.nn.Module):
+        def __getattr__(self, name):
+            if name == "lazy_scale":
+                return "lazy-value"
+            return super().__getattr__(name)
+
+    class CustomGetAttributeModule(torch.nn.Module):
+        def __getattribute__(self, name):
+            if name == "intercepted":
+                return "intercepted-value"
+            return super().__getattribute__(name)
+
+    mod = StandardModule()
+    for name in ("param", "none_param", "buf", "none_buf", "sub", "plain", "computed", "missing"):
+        assert _get_optional_module_attr(mod, name) is getattr(mod, name, None)
+
+    custom_getattr = CustomGetAttrModule()
+    assert _get_optional_module_attr(custom_getattr, "lazy_scale") == "lazy-value"
+    assert _get_optional_module_attr(custom_getattr, "missing") is None
+
+    custom_getattribute = CustomGetAttributeModule()
+    assert _get_optional_module_attr(custom_getattribute, "intercepted") == "intercepted-value"
+    assert _get_optional_module_attr(custom_getattribute, "missing") is None
+
+    duck = SimpleNamespace(weight_scale="duck-scale")
+    assert _get_optional_module_attr(duck, "weight_scale") == "duck-scale"
+    assert _get_optional_module_attr(duck, "missing") is None
+
+    monkeypatch.setattr(torch.compiler, "is_compiling", lambda: True)
+    assert _get_optional_module_attr(mod, "param") is mod.param
+    assert _get_optional_module_attr(mod, "missing") is None
+
+
+def test_launcher_tma_cache_handles_shape_and_non_contiguous_inputs():
+    if not torch.cuda.is_available():
+        pytest.skip("CUDA unavailable")
+    from humming.device import current_device
+    from humming.layer import HummingLayer
+
+    if current_device.sm_version < 90:
+        pytest.skip("TMA requires SM90+")
+
+    torch.manual_seed(0)
+    layer = HummingLayer(
+        shape_n=256,
+        shape_k=256,
+        weight_config={"quant_method": "humming", "dtype": "int4", "group_size": 128},
+        torch_dtype=torch.bfloat16,
+    ).cuda()
+    layer.load_from_unquantized(torch.randn(256, 256, device="cuda", dtype=torch.bfloat16))
+    layer.transform()
+
+    tuning = {
+        "mma_type": "wgmma",
+        "block_shape": (64, 128, 64),
+        "warp_shape": (64, 32, 64),
+        "num_stages": 3,
+        "use_tma": True,
+        "use_tma_c": True,
+        "use_warp_spec": True,
+    }
+
+    x_full = torch.randn(64, 256, dtype=torch.bfloat16, device="cuda")
+    out_first = layer(x_full, tuning_config=tuning)
+    out_cached = layer(x_full, tuning_config=tuning)
+    torch.testing.assert_close(out_cached, out_first, atol=0.0, rtol=0.0)
+
+    # Slices share x_full.data_ptr() with different row counts; TMA cache keys must distinguish dims.
+    for rows in (16, 32, 48):
+        x_slice = x_full[:rows]
+        assert x_slice.data_ptr() == x_full.data_ptr()
+        out_slice = layer(x_slice, tuning_config=tuning)
+        torch.testing.assert_close(out_slice, out_first[:rows], atol=0.0, rtol=0.0)
+
+    # Non-contiguous inputs must still materialize contiguous storage cleanly.
+    x_noncontig = x_full.t().contiguous().t()
+    assert not x_noncontig.is_contiguous()
+    out_noncontig = layer(x_noncontig, tuning_config=tuning)
+    torch.testing.assert_close(out_noncontig, out_first, atol=0.0, rtol=0.0)

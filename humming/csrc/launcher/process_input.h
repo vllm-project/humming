@@ -82,15 +82,28 @@ struct ProcessInputShape {
   int64_t group_scale_stride;
 };
 
+using LoadedProcessInputKernel = LoadedKernel<ProcessInputKernelData>;
+
 static std::shared_mutex g_process_input_kernel_mutex;
 static std::unordered_map<std::string, std::tuple<int64_t, std::string>> g_process_input_path_ids;
 static std::unordered_map<int64_t, RegisteredProcessInputKernel> g_registered_process_input_kernels;
-static std::unordered_map<CUcontext, std::unordered_map<int64_t, LoadedKernel>> g_loaded_process_input_kernels;
+static std::unordered_map<CUcontext, std::unordered_map<int64_t, LoadedProcessInputKernel>> g_loaded_process_input_kernels;
 
-inline ProcessInputKernelData find_process_input_kernel_data(int64_t kernel_id) {
+inline ProcessInputKernelData find_process_input_kernel_data(
+    int64_t kernel_id, CUcontext context, ProcessInputKernelLaunchData &loaded, bool &has_loaded) {
   std::shared_lock lock(g_process_input_kernel_mutex);
+  auto context_it = g_loaded_process_input_kernels.find(context);
+  if (context_it != g_loaded_process_input_kernels.end()) {
+    auto kernel_it = context_it->second.find(kernel_id);
+    if (kernel_it != context_it->second.end()) {
+      loaded = {kernel_it->second.metadata, kernel_it->second.func};
+      has_loaded = true;
+      return kernel_it->second.metadata;
+    }
+  }
   auto it = g_registered_process_input_kernels.find(kernel_id);
   ASSERT_CHECK(it != g_registered_process_input_kernels.end(), "process-input kernel not found: ", kernel_id);
+  has_loaded = false;
   return it->second.metadata;
 }
 
@@ -104,9 +117,7 @@ inline ProcessInputKernelLaunchData get_or_load_process_input_kernel(int64_t ker
     if (context_it != g_loaded_process_input_kernels.end()) {
       auto kernel_it = context_it->second.find(kernel_id);
       if (kernel_it != context_it->second.end()) {
-        auto registered_it = g_registered_process_input_kernels.find(kernel_id);
-        ASSERT_CHECK(registered_it != g_registered_process_input_kernels.end(), "process-input kernel not found: ", kernel_id);
-        return {registered_it->second.metadata, kernel_it->second.func};
+        return {kernel_it->second.metadata, kernel_it->second.func};
       }
     }
 
@@ -117,17 +128,18 @@ inline ProcessInputKernelLaunchData get_or_load_process_input_kernel(int64_t ker
     metadata = registered_it->second.metadata;
   }
 
-  LoadedKernel kernel = {};
+  LoadedProcessInputKernel kernel = {};
   check_curesult(cuModuleLoadData(&kernel.module, cubin->data()), "cuModuleLoadData");
   check_curesult(
       cuModuleGetFunction(&kernel.func, kernel.module, kernel_name.c_str()),
       "cuModuleGetFunction");
+  kernel.metadata = metadata;
 
   std::unique_lock lock(g_process_input_kernel_mutex);
   auto &context_data = g_loaded_process_input_kernels[context];
   auto [it, inserted] = context_data.emplace(kernel_id, kernel);
   if (!inserted) check_curesult(cuModuleUnload(kernel.module), "cuModuleUnload");
-  return {metadata, it->second.func};
+  return {it->second.metadata, it->second.func};
 }
 
 inline std::tuple<int64_t, std::string> register_process_input_kernel(const std::string &cubin_path) {
@@ -267,33 +279,26 @@ inline ProcessInputShape process_input_shape(
   return shape;
 }
 
-inline std::vector<int64_t> process_input_output_shape(
-    const ProcessInputKernelData &data, const Tensor &inputs, const ProcessInputShape &shape) {
-  int64_t columns = data.hidden_size / data.output_packing;
-  if (data.layout == 0) {
-    std::vector<int64_t> output_shape;
-    output_shape.reserve(inputs.dim());
-    for (int64_t dimension = 0; dimension + 1 < inputs.dim(); dimension++)
-      output_shape.push_back(inputs.size(dimension));
-    output_shape.push_back(columns);
-    return output_shape;
-  }
-  return {shape.num_output_rows, columns};
-}
-
 inline void check_process_input_output(
     const ProcessInputKernelData &data,
     const Tensor &inputs,
     const ProcessInputShape &shape,
     const Tensor &outputs) {
-  auto expected_shape = process_input_output_shape(data, inputs, shape);
+  int64_t columns = data.hidden_size / data.output_packing;
   ScalarType dtype = dtype_id_to_tensor_dtype(data.source_dtype_id);
   if (data.quant_mode != InputQuantizationMode::Disabled)
     dtype = dtype_id_to_tensor_dtype(data.target_dtype_id);
   check_process_input_tensor(outputs, "outputs", inputs.get_device(), dtype);
-  ASSERT_CHECK(outputs.dim() == static_cast<int64_t>(expected_shape.size()), "invalid output rank");
-  for (size_t dimension = 0; dimension < expected_shape.size(); dimension++)
-    ASSERT_CHECK(outputs.size(dimension) == expected_shape[dimension], "invalid output shape");
+  if (data.layout == 0) {
+    ASSERT_CHECK(outputs.dim() == inputs.dim(), "invalid output rank");
+    for (int64_t dimension = 0; dimension + 1 < inputs.dim(); dimension++)
+      ASSERT_CHECK(outputs.size(dimension) == inputs.size(dimension), "invalid output shape");
+    ASSERT_CHECK(outputs.size(inputs.dim() - 1) == columns, "invalid output shape");
+  } else {
+    ASSERT_CHECK(
+        outputs.dim() == 2 && outputs.size(0) == shape.num_output_rows && outputs.size(1) == columns,
+        "invalid output shape");
+  }
 }
 
 inline std::optional<Tensor> prepare_process_input_group_scales(
@@ -498,8 +503,10 @@ inline void launch_process_input_impl(
   ASSERT_CHECK(configs_tensor.is_contiguous() && configs_tensor.get_device() < 0, "configs must be CPU");
   IntArrayRef configs(static_cast<int64_t *>(configs_tensor.data_ptr()), configs_tensor.numel());
   ASSERT_CHECK(configs.size() >= 4 && configs.size() % 4 == 0, "invalid process-input configs");
-  CUcontext context = get_current_context();
-  ProcessInputKernelData base = find_process_input_kernel_data(configs[2]);
+  CUcontext context = context_guard.context();
+  ProcessInputKernelLaunchData base_kernel = {};
+  bool has_base_kernel = false;
+  ProcessInputKernelData base = find_process_input_kernel_data(configs[2], context, base_kernel, has_base_kernel);
   check_process_input_tensor(inputs, "inputs", inputs.get_device(), dtype_id_to_tensor_dtype(base.source_dtype_id));
   bool has_aliased_storage = inputs.numel() > 0 && outputs.numel() > 0 && inputs.data_ptr() == outputs.data_ptr();
   if (is_inplace || has_aliased_storage) {
@@ -509,7 +516,10 @@ inline void launch_process_input_impl(
   }
   ProcessInputShape shape = process_input_shape(base, inputs, outputs, expert_tokens, scatter_idx, num_valid_tokens);
   int64_t config_index = process_input_config_index(configs, std::max<int64_t>(shape.num_work_rows, 1));
-  ProcessInputKernelLaunchData primary_kernel = get_or_load_process_input_kernel(configs[config_index + 2], context);
+  ProcessInputKernelLaunchData primary_kernel =
+      has_base_kernel && configs[config_index + 2] == configs[2]
+          ? base_kernel
+          : get_or_load_process_input_kernel(configs[config_index + 2], context);
   ProcessInputKernelData &primary = primary_kernel.metadata;
   ASSERT_CHECK(!primary.is_finalizer, "primary process-input kernel cannot be a finalizer");
   int64_t secondary_id = configs[config_index + 3];

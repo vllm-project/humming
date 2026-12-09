@@ -16,29 +16,43 @@ inline Tensor may_make_tensor_c(std::optional<Tensor> &c, const Tensor &a, Kerne
   return torch_empty({shape_m, shape_n}, c_dtype, a.device());
 }
 
-inline Tensor make_tensor_map_buffer(const Tensor &a, KernelData &kernel_data, uint32_t num_ctas) {
-  int64_t size = 0;
-
+inline std::optional<Tensor> make_tensor_map_buffer(const Tensor &a, KernelData &kernel_data, uint32_t num_ctas) {
   uint32_t rows = kernel_data.output_chunk_rows ? std::min(kernel_data.output_chunk_rows, kernel_data.block_shape_m) : kernel_data.block_shape_m;
   bool needs_tile_boundary = kernel_data.block_shape_m % rows != 0;
   if (kernel_data.use_tma_c && (kernel_data.gemm_type_id == 2 || kernel_data.gemm_type_id == 3 || needs_tile_boundary)) {
-    size = 32; // 32 int32 = 128 bytes
+    return torch_empty({static_cast<int64_t>(num_ctas) * 32}, ScalarType::Int, a.device());
   }
-
-  return torch_empty({size * num_ctas}, ScalarType::Int, a.device());
+  return std::nullopt;
 }
 
+struct ExpectedShape {
+  int64_t dims[4] = {};
+  int64_t ndim = 0;
+
+  ExpectedShape() = default;
+  ExpectedShape(std::initializer_list<int64_t> init) {
+    for (int64_t d : init)
+      push_back(d);
+  }
+  void push_back(int64_t d) {
+    ASSERT_CHECK(ndim < 4, "expected shape rank exceeds 4");
+    dims[ndim++] = d;
+  }
+  int64_t size() const { return ndim; }
+  int64_t operator[](int64_t i) const { return dims[i]; }
+};
+
 inline void check_tensor_common(
-    const Tensor &tensor, std::string name,
+    const Tensor &tensor, const char *name,
     int64_t expected_dev,
     ScalarType expected_dtype,
-    std::optional<std::vector<int64_t>> expected_shape_ = std::nullopt,
+    std::optional<ExpectedShape> expected_shape_ = std::nullopt,
     bool require_data_alignment = true) {
 
   ASSERT_CHECK(tensor.is_contiguous(), "error: ", name, ".is_contiguous() != true");
   ASSERT_CHECK(tensor.is_cuda(), "error: ", name, ".is_cuda() != true");
   ASSERT_CHECK(tensor.get_device() == expected_dev, "error: ", name, ".get_device() != a.get_device()");
-  if (require_data_alignment) check_tensor_data_alignment(tensor, name.c_str());
+  if (require_data_alignment) check_tensor_data_alignment(tensor, name);
 
   if (expected_shape_.has_value()) {
     auto &expected_shape = expected_shape_.value();
@@ -66,7 +80,7 @@ inline void check_tensor_common(
 }
 
 inline void check_tensor_a(const Tensor &tensor, KernelData &kernel_data, int64_t dev) {
-  std::vector<int64_t> expected_shape = {tensor.size(0)};
+  ExpectedShape expected_shape = {tensor.size(0)};
 
   int64_t shape_k = kernel_data.problem_shape_k - kernel_data.pad_shape_k;
   if (get_dtype_num_bits(kernel_data.a_dtype_id) == 4) {
@@ -85,7 +99,7 @@ inline void check_tensor_b(Tensor &tensor, KernelData &kernel_data, int64_t dev)
   uint32_t pack_size_k = 256 / get_dtype_num_bits(kernel_data.a_dtype_id);
   if (kernel_data.use_packed_k_layout) pack_size_k = 64;
 
-  std::vector<int64_t> expected_shape = {};
+  ExpectedShape expected_shape = {};
   if (kernel_data.gemm_type_id != 0) expected_shape.push_back(kernel_data.num_experts);
   if (kernel_data.use_raw_weight || kernel_data.use_flat_weight) {
     expected_shape.push_back(weight_shape_n);
@@ -98,7 +112,7 @@ inline void check_tensor_b(Tensor &tensor, KernelData &kernel_data, int64_t dev)
 };
 
 inline void check_tensor_c(Tensor &tensor, KernelData &kernel_data, int64_t dev, int64_t shape_m, int64_t top_k) {
-  std::vector<int64_t> expected_shape = {shape_m * (kernel_data.gemm_type_id == 1 ? top_k : 1)};
+  ExpectedShape expected_shape = {shape_m * (kernel_data.gemm_type_id == 1 ? top_k : 1)};
   expected_shape.push_back(kernel_data.problem_shape_n - kernel_data.pad_shape_n);
   auto expected_dtype = dtype_id_to_tensor_dtype(kernel_data.c_dtype_id);
   check_tensor_common(tensor, "c", dev, expected_dtype, expected_shape);
@@ -117,7 +131,7 @@ inline void check_tensor_as(std::optional<Tensor> &tensor, KernelData &kernel_da
   constexpr int64_t input_scale_m_alignment = 4;
   int64_t m_pad = (shape_m + input_scale_m_alignment - 1) / input_scale_m_alignment * input_scale_m_alignment;
   if (kernel_data.use_block_scaled_mma && group_size > 0) {
-    std::vector<int64_t> expected_shape;
+    ExpectedShape expected_shape;
     if (kernel_data.use_m_major_input_scale) {
       expected_shape = {(int64_t)CEIL_DIV(num_groups, 4), m_pad};
     } else {
@@ -125,10 +139,10 @@ inline void check_tensor_as(std::optional<Tensor> &tensor, KernelData &kernel_da
     }
     check_tensor_common(tensor.value(), "as", dev, ScalarType::Int, expected_shape);
   } else if (kernel_data.is_tensor_input_scale) {
-    std::vector<int64_t> expected_shape = {1};
+    ExpectedShape expected_shape = {1};
     check_tensor_common(tensor.value(), "as", dev, ScalarType::Float, expected_shape);
   } else {
-    std::vector<int64_t> expected_shape;
+    ExpectedShape expected_shape;
     if (kernel_data.use_m_major_input_scale && group_size > 0) {
       expected_shape = {(int64_t)num_groups, m_pad};
     } else if (kernel_data.use_m_major_input_scale) {
@@ -146,7 +160,7 @@ inline void check_tensor_as2(std::optional<Tensor> &tensor, KernelData &kernel_d
     return;
   }
   ASSERT_CHECK(tensor.has_value(), "as2 must not be none for the configured input_quant_mode");
-  std::vector<int64_t> expected_shape;
+  ExpectedShape expected_shape;
   if (kernel_data.is_tensor_input_scale_2) {
     expected_shape = {1};
   } else if (kernel_data.use_m_major_input_scale) {
@@ -159,7 +173,7 @@ inline void check_tensor_as2(std::optional<Tensor> &tensor, KernelData &kernel_d
 
 inline void check_tensor_bs(Tensor &tensor, KernelData &kernel_data, int64_t dev) {
   if (kernel_data.is_tensor_weight_scale) {
-    std::vector<int64_t> expected_shape = {kernel_data.gemm_type_id != 0 ? kernel_data.num_experts : 1};
+    ExpectedShape expected_shape = {kernel_data.gemm_type_id != 0 ? kernel_data.num_experts : 1};
     check_tensor_common(tensor, "bs", dev, ScalarType::Float, expected_shape);
     return;
   }
@@ -171,7 +185,7 @@ inline void check_tensor_bs(Tensor &tensor, KernelData &kernel_data, int64_t dev
   uint32_t num_groups = group_size == 0 ? 1 : CEIL_DIV(problem_shape_k, group_size);
   uint32_t num_groups_n = group_size_n == 0 ? 1 : CEIL_DIV(problem_shape_n, group_size_n);
 
-  std::vector<int64_t> expected_shape = {};
+  ExpectedShape expected_shape = {};
   auto expected_dtype = dtype_id_to_tensor_dtype(kernel_data.bs_dtype_id);
   if (kernel_data.gemm_type_id != 0) expected_shape.push_back(kernel_data.num_experts);
   if (kernel_data.use_block_scaled_mma && group_size > 0) {
@@ -205,7 +219,7 @@ inline void check_tensor_bzp(std::optional<Tensor> &tensor, KernelData &kernel_d
   uint32_t group_size = kernel_data.weight_scale_group_size;
   uint32_t num_groups = group_size == 0 ? 1 : CEIL_DIV(problem_shape_k, group_size);
 
-  std::vector<int64_t> expected_shape = {};
+  ExpectedShape expected_shape = {};
   if (kernel_data.gemm_type_id != 0) expected_shape.push_back(kernel_data.num_experts);
   ScalarType expected_dtype;
   if (kernel_data.is_fp_zero_point) {
@@ -227,7 +241,7 @@ inline void check_tensor_bzp(std::optional<Tensor> &tensor, KernelData &kernel_d
 inline void check_tensor_bias(std::optional<Tensor> &tensor, KernelData &kernel_data, int64_t dev) {
   if (!kernel_data.has_bias) return;
   ASSERT_CHECK(tensor.has_value(), "bias must not be none if has_bias");
-  std::vector<int64_t> expected_shape = {};
+  ExpectedShape expected_shape = {};
   if (kernel_data.gemm_type_id != 0) expected_shape.push_back(kernel_data.num_experts);
   expected_shape.push_back(kernel_data.problem_shape_n);
   auto expected_dtype = dtype_id_to_tensor_dtype(kernel_data.c_dtype_id);
@@ -237,7 +251,7 @@ inline void check_tensor_bias(std::optional<Tensor> &tensor, KernelData &kernel_
 inline void check_tensor_bs2(std::optional<Tensor> &tensor, KernelData &kernel_data, int64_t dev) {
   if (kernel_data.is_channel_weight_scale_2) {
     ASSERT_CHECK(tensor.has_value(), "bs2 must not be none if is_channel_weight_scale_2");
-    std::vector<int64_t> expected_shape = {};
+    ExpectedShape expected_shape = {};
     if (kernel_data.gemm_type_id != 0) expected_shape.push_back(kernel_data.num_experts);
     expected_shape.push_back(kernel_data.problem_shape_n);
     auto expected_dtype = dtype_id_to_tensor_dtype(kernel_data.c_dtype_id);
@@ -245,7 +259,7 @@ inline void check_tensor_bs2(std::optional<Tensor> &tensor, KernelData &kernel_d
     return;
   } else if (kernel_data.is_tensor_weight_scale_2) {
     ASSERT_CHECK(tensor.has_value(), "bs2 must not be none if is_tensor_weight_scale_2");
-    std::vector<int64_t> expected_shape = {kernel_data.gemm_type_id != 0 ? kernel_data.num_experts : 1};
+    ExpectedShape expected_shape = {kernel_data.gemm_type_id != 0 ? kernel_data.num_experts : 1};
     check_tensor_common(tensor.value(), "bs2", dev, ScalarType::Float, expected_shape);
   }
 };
@@ -285,7 +299,7 @@ inline void check_tensor_moe(
     ASSERT_CHECK(expert_layout.has_value(), "expert_layout must not be none for grouped gemm");
     ASSERT_CHECK(expert_layout.value().scalar_type() == ScalarType::Int || expert_layout.value().scalar_type() == ScalarType::Long,
         "expert_layout.dtype must be int32 or int64, got ", DTYPE_TO_STRING(expert_layout.value().scalar_type()));
-    std::vector<int64_t> expected_shape = {kernel_data.num_experts + 1};
+    ExpectedShape expected_shape = {kernel_data.num_experts + 1};
     check_tensor_common(expert_layout.value(), "expert_token_offset", dev, expert_layout.value().scalar_type(), expected_shape, false);
   }
   if (kernel_data.gemm_type_id == 3) {
@@ -294,12 +308,17 @@ inline void check_tensor_moe(
     ASSERT_CHECK(expert_layout.has_value(), "expert_layout must not be none for grouped gemm");
     ASSERT_CHECK(expert_layout.value().scalar_type() == ScalarType::Int || expert_layout.value().scalar_type() == ScalarType::Long,
         "expert_layout.dtype must be int32 or int64, got ", DTYPE_TO_STRING(expert_layout.value().scalar_type()));
-    std::vector<int64_t> expected_shape = {kernel_data.num_experts};
+    ExpectedShape expected_shape = {kernel_data.num_experts};
     check_tensor_common(expert_layout.value(), "expert_num_tokens", dev, expert_layout.value().scalar_type(), expected_shape, false);
   }
 };
 
-inline CUtensorMap make_tma_desc_a(Tensor tensor, KernelData &kernel_data) {
+inline uint64_t checked_tma_div(uint64_t num, uint64_t den, const char *name) {
+  ASSERT_CHECK(den > 0 && num % den == 0, "invalid TMA tensor shape for ", name);
+  return num / den;
+}
+
+inline CUtensorMap make_tma_desc_a(const Tensor &tensor, KernelData &kernel_data, CUcontext context) {
   if (!kernel_data.use_tma_a) return CUtensorMap();
 
   uint32_t tma_block_shape_m = kernel_data.block_shape_m / kernel_data.umma_cta_group_size;
@@ -316,26 +335,21 @@ inline CUtensorMap make_tma_desc_a(Tensor tensor, KernelData &kernel_data) {
   uint32_t tma_block_shape_k_packed =
       a_dtype_num_bits < 8 ? tma_block_shape_k * a_dtype_num_bits / 8 : tma_block_shape_k;
 
-  tensor = torch_view_shape(tensor, {-1, tensor.size(-1)});
+  uint64_t cols = static_cast<uint64_t>(tensor.size(-1));
+  uint64_t rows = tensor.dim() == 2 ? static_cast<uint64_t>(tensor.size(0)) : checked_tma_div(static_cast<uint64_t>(tensor.numel()), cols, "a");
   if (kernel_data.mma_type == MmaType::WGMMA && a_dtype_num_bits >= 8 &&
-      tensor.size(1) * a_dtype_num_bits % 1024 == 0 && kernel_data.block_shape_k * a_dtype_num_bits > 1024) {
-    CUtensorMap descriptor{};
+      cols * a_dtype_num_bits % 1024 == 0 && kernel_data.block_shape_k * a_dtype_num_bits > 1024) {
     // Split physical K into complete 128-byte slabs; the last stage may be OOB.
     uint32_t slab_elements = 1024 / a_dtype_num_bits;
-    uint64_t dimensions[] = {slab_elements, uint64_t(tensor.size(0)), uint64_t(tensor.size(1)) / slab_elements};
-    uint64_t strides[] = {uint64_t(tensor.size(1)) * a_dtype_num_bits / 8, 128};
+    uint64_t dimensions[] = {slab_elements, rows, cols / slab_elements};
+    uint64_t strides[] = {cols * a_dtype_num_bits / 8, 128};
     uint32_t box[] = {slab_elements, tma_block_shape_m, kernel_data.block_shape_k / slab_elements};
-    uint32_t element_strides[] = {1, 1, 1};
-    CUresult status = cuTensorMapEncodeTiled(&descriptor, get_tma_dtype(tensor.scalar_type()), 3,
-        tensor.data_ptr(), dimensions, strides, box, element_strides, CU_TENSOR_MAP_INTERLEAVE_NONE,
-        get_swizzle_enum(128), CU_TENSOR_MAP_L2_PROMOTION_NONE, CU_TENSOR_MAP_FLOAT_OOB_FILL_NONE);
-    ASSERT_CHECK(status == CUDA_SUCCESS, "TMA Encode Failed for A K slabs: ", int(status));
-    return descriptor;
+    return encode_tma_desc_cached(context, get_tma_dtype(tensor.scalar_type()), 3, tensor.data_ptr(), dimensions, strides, box, get_swizzle_enum(128), "a K slabs");
   }
-  return make_tma_desc(tensor, {tma_block_shape_k_packed, tma_block_shape_m}, swizzle_bytes, "a");
+  return make_tma_desc_contiguous(tensor, {rows, cols}, {tma_block_shape_k_packed, tma_block_shape_m}, swizzle_bytes, context, "a");
 }
 
-inline CUtensorMap make_tma_desc_as(std::optional<Tensor> &tensor_, KernelData &kernel_data) {
+inline CUtensorMap make_tma_desc_as(std::optional<Tensor> &tensor_, KernelData &kernel_data, CUcontext context) {
   if (!tensor_.has_value() || !kernel_data.use_tma_as) return CUtensorMap();
 
   uint32_t block_shape_m = kernel_data.block_shape_m;
@@ -344,47 +358,43 @@ inline CUtensorMap make_tma_desc_as(std::optional<Tensor> &tensor_, KernelData &
   uint32_t group_size = kernel_data.input_scale_group_size;
   uint32_t num_groups = group_size == 0 ? 1 : CEIL_DIV(block_shape_k, group_size);
 
-  auto tensor = tensor_.value();
-  if (kernel_data.use_block_scaled_mma && group_size > 0) {
-    tensor = torch_view_shape(tensor, {-1, tensor.size(-1)});
+  const Tensor &tensor = tensor_.value();
+  uint64_t numel = static_cast<uint64_t>(tensor.numel());
+  if (group_size == 0) {
+    return make_tma_desc_contiguous(tensor, {numel}, {block_shape_m}, 0, context, "as");
+  }
+
+  uint64_t cols = static_cast<uint64_t>(tensor.size(-1));
+  uint64_t rows = tensor.dim() == 2 ? static_cast<uint64_t>(tensor.size(0)) : checked_tma_div(numel, cols, "as");
+  if (kernel_data.use_block_scaled_mma) {
     uint32_t stage_words = CEIL_DIV(num_groups, 4);
     // Row-major boxes hold the tile's rows only; narrow stages load a whole 16-byte vector.
     if (!kernel_data.use_m_major_input_scale)
-      return make_tma_desc(tensor, {std::max(stage_words, 4u), kernel_data.block_shape_m}, 0, "as");
-    if (block_shape_m <= 256) return make_tma_desc(tensor, {block_shape_m, stage_words}, 0, "as");
+      return make_tma_desc_contiguous(tensor, {rows, cols}, {std::max(stage_words, 4u), kernel_data.block_shape_m}, 0, context, "as");
+    if (block_shape_m <= 256) return make_tma_desc_contiguous(tensor, {rows, cols}, {block_shape_m, stage_words}, 0, context, "as");
 
     // A box holds at most 256 elements per dimension: address the M rows as 64-bit pairs.
-    CUtensorMap descriptor = {};
-    uint64_t dimensions[] = {uint64_t(tensor.size(1)) / 2, uint64_t(tensor.size(0))};
-    uint64_t strides[] = {uint64_t(tensor.stride(0)) * tensor.element_size()};
+    uint64_t row_stride = tensor.dim() == 2 ? static_cast<uint64_t>(tensor.stride(0)) * tensor.element_size() : cols * tensor.element_size();
+    if (tensor.dim() != 2) ASSERT_CHECK(tensor.is_contiguous(), "TMA tensor wide M-major AS must be contiguous");
+    uint64_t dimensions[] = {checked_tma_div(cols, 2, "wide M-major AS"), rows};
+    uint64_t strides[] = {row_stride};
     uint32_t box[] = {block_shape_m / 2, stage_words};
-    uint32_t element_strides[] = {1, 1};
-    CUresult status = cuTensorMapEncodeTiled(&descriptor, CU_TENSOR_MAP_DATA_TYPE_UINT64, 2,
-        tensor.data_ptr(), dimensions, strides, box, element_strides, CU_TENSOR_MAP_INTERLEAVE_NONE,
-        CU_TENSOR_MAP_SWIZZLE_NONE, CU_TENSOR_MAP_L2_PROMOTION_NONE, CU_TENSOR_MAP_FLOAT_OOB_FILL_NONE);
-    ASSERT_CHECK(status == CUDA_SUCCESS, "TMA Encode Failed for wide M-major AS: ", int(status));
-    return descriptor;
-  }
-  if (group_size == 0) {
-    tensor = torch_view_shape(tensor, {-1});
-    return make_tma_desc(tensor, {block_shape_m}, 0, "as");
+    return encode_tma_desc_cached(context, CU_TENSOR_MAP_DATA_TYPE_UINT64, 2, tensor.data_ptr(), dimensions, strides, box, CU_TENSOR_MAP_SWIZZLE_NONE, "wide M-major AS");
   }
 
-  tensor = torch_view_shape(tensor, {-1, tensor.size(-1)});
-  return make_tma_desc(tensor, {block_shape_m, num_groups}, 0, "as");
+  return make_tma_desc_contiguous(tensor, {rows, cols}, {block_shape_m, num_groups}, 0, context, "as");
 }
 
-inline CUtensorMap make_tma_desc_as2(std::optional<Tensor> &tensor_, KernelData &kernel_data) {
+inline CUtensorMap make_tma_desc_as2(std::optional<Tensor> &tensor_, KernelData &kernel_data, CUcontext context) {
   if (!tensor_.has_value() || !kernel_data.use_tma_as2) return CUtensorMap();
 
   uint32_t block_shape_m = kernel_data.block_shape_m;
   if (kernel_data.gemm_type_id == 2 || kernel_data.gemm_type_id == 3) block_shape_m += 4;
-  auto tensor = tensor_.value();
-  tensor = torch_view_shape(tensor, {-1});
-  return make_tma_desc(tensor, {block_shape_m}, 0, "as2");
+  const Tensor &tensor = tensor_.value();
+  return make_tma_desc_contiguous(tensor, {static_cast<uint64_t>(tensor.numel())}, {block_shape_m}, 0, context, "as2");
 }
 
-inline CUtensorMap make_tma_desc_b(Tensor &tensor, KernelData &kernel_data) {
+inline CUtensorMap make_tma_desc_b(const Tensor &tensor, KernelData &kernel_data, CUcontext context) {
   if (!kernel_data.use_tma_b) return CUtensorMap();
 
   uint32_t num_bits = get_dtype_num_bits(kernel_data.b_dtype_id);
@@ -392,7 +402,6 @@ inline CUtensorMap make_tma_desc_b(Tensor &tensor, KernelData &kernel_data) {
   uint32_t block_shape_k = kernel_data.block_shape_k;
 
   if (kernel_data.use_flat_weight) {
-    CUtensorMap descriptor{};
     bool use_wgmma_ss = kernel_data.mma_type == MmaType::WGMMA && !kernel_data.use_ldmatrix_dequant;
     uint64_t warp_n = use_wgmma_ss ? kernel_data.warp_shape_n : 16;
     uint64_t shape_n = kernel_data.weight_shape_n;
@@ -400,77 +409,68 @@ inline CUtensorMap make_tma_desc_b(Tensor &tensor, KernelData &kernel_data) {
     uint64_t row_bytes = uint64_t(tensor.size(-1)) * 4;
     uint64_t dimensions[] = {64, shape_n / warp_n, warp_n / 16, row_bytes / 16, num_experts};
     uint64_t strides[] = {warp_n * 16, 256, shape_n * 16, shape_n * row_bytes};
-    uint32_t box[] = {64, uint32_t(block_shape_n / warp_n), uint32_t(warp_n / 16),
-        block_shape_k * num_bits / 128, 1};
-    uint32_t element_strides[] = {1, 1, 1, 1, 1};
-    CUresult status = cuTensorMapEncodeTiled(&descriptor, CU_TENSOR_MAP_DATA_TYPE_INT32, 5,
-        tensor.data_ptr(), dimensions, strides, box, element_strides, CU_TENSOR_MAP_INTERLEAVE_NONE,
-        CU_TENSOR_MAP_SWIZZLE_NONE, CU_TENSOR_MAP_L2_PROMOTION_NONE, CU_TENSOR_MAP_FLOAT_OOB_FILL_NONE);
-    ASSERT_CHECK(status == CUDA_SUCCESS, "TMA Encode Failed for flat weights: ", int(status));
-    return descriptor;
+    uint32_t box[] = {64, uint32_t(block_shape_n / warp_n), uint32_t(warp_n / 16), block_shape_k * num_bits / 128, 1};
+    return encode_tma_desc_cached(context, CU_TENSOR_MAP_DATA_TYPE_INT32, 5, tensor.data_ptr(), dimensions, strides, box, CU_TENSOR_MAP_SWIZZLE_NONE, "flat weights");
   }
 
+  uint64_t numel = static_cast<uint64_t>(tensor.numel());
   if (kernel_data.use_raw_weight) {
     // FP4/FP6 in an f8f6f4 instruction uses padded 16-element blocks in SMEM.
     bool expand_low_bit = num_bits < 8 && get_dtype_num_bits(kernel_data.a_dtype_id) == 8;
     uint32_t smem_bits = expand_low_bit ? 8 : num_bits;
     uint32_t swizzle_bytes = expand_low_bit ? 128 : std::min(128u, block_shape_k * smem_bits / 8);
+    uint32_t box_n = std::min(256u, kernel_data.use_umma_ss ? std::max(128u, block_shape_n) : block_shape_n);
     if (expand_low_bit) {
-      CUtensorMap descriptor{};
       uint64_t dimensions[] = {uint64_t(tensor.size(-1)) * 32 / num_bits, uint64_t(kernel_data.weight_shape_n), std::max(1u, kernel_data.num_experts)};
       uint64_t strides[] = {uint64_t(tensor.size(-1)) * 4, uint64_t(tensor.size(-1)) * 4 * kernel_data.weight_shape_n};
-      uint32_t box[] = {swizzle_bytes, std::min(256u, kernel_data.use_umma_ss ? std::max(128u, block_shape_n) : block_shape_n), 1};
-      uint32_t element_strides[] = {1, 1, 1};
-      CUresult status = cuTensorMapEncodeTiled(
-          &descriptor, num_bits == 4 ? CU_TENSOR_MAP_DATA_TYPE_16U4_ALIGN16B : CU_TENSOR_MAP_DATA_TYPE_16U6_ALIGN16B,
-          kernel_data.num_experts > 1 ? 3 : 2, tensor.data_ptr(),
-          dimensions, strides, box, element_strides, CU_TENSOR_MAP_INTERLEAVE_NONE,
-          get_swizzle_enum(swizzle_bytes), CU_TENSOR_MAP_L2_PROMOTION_NONE, CU_TENSOR_MAP_FLOAT_OOB_FILL_NONE);
-      ASSERT_CHECK(status == CUDA_SUCCESS, "TMA Encode Failed for expanded low-bit weights");
-      return descriptor;
+      uint32_t box[] = {swizzle_bytes, box_n, 1};
+      return encode_tma_desc_cached(
+          context,
+          num_bits == 4 ? CU_TENSOR_MAP_DATA_TYPE_16U4_ALIGN16B : CU_TENSOR_MAP_DATA_TYPE_16U6_ALIGN16B,
+          kernel_data.num_experts > 1 ? 3 : 2,
+          tensor.data_ptr(),
+          dimensions,
+          strides,
+          box,
+          get_swizzle_enum(swizzle_bytes),
+          "expanded low-bit weights");
     }
+    uint64_t last_dim = static_cast<uint64_t>(tensor.size(-1));
     if (kernel_data.num_experts <= 1) {
-      auto rows = torch_view_shape(tensor, {-1, tensor.size(-1)});
-      return make_tma_desc(rows, {swizzle_bytes / 4, std::min(256u, kernel_data.use_umma_ss ? std::max(128u, block_shape_n) : block_shape_n)}, swizzle_bytes, "b");
+      return make_tma_desc_contiguous(tensor, {checked_tma_div(numel, last_dim, "b"), last_dim}, {swizzle_bytes / 4, box_n}, swizzle_bytes, context, "b");
     }
-    auto rows = torch_view_shape(tensor, {-1, kernel_data.weight_shape_n, tensor.size(-1)});
-    return make_tma_desc(rows, {swizzle_bytes / 4, std::min(256u, kernel_data.use_umma_ss ? std::max(128u, block_shape_n) : block_shape_n), 1}, swizzle_bytes, "b");
+    uint64_t shape_n = static_cast<uint64_t>(kernel_data.weight_shape_n);
+    return make_tma_desc_contiguous(tensor, {checked_tma_div(numel, shape_n * last_dim, "b"), shape_n, last_dim}, {swizzle_bytes / 4, box_n, 1}, swizzle_bytes, context, "b");
   }
 
   uint32_t pack_size_k = 256 / get_dtype_num_bits(kernel_data.a_dtype_id);
   if (kernel_data.use_packed_k_layout) pack_size_k = 64;
 
+  uint64_t k_packs = kernel_data.weight_shape_k / pack_size_k;
+  uint64_t n_words = uint64_t(kernel_data.weight_shape_n) * num_bits / 32;
   if (kernel_data.num_experts <= 1) {
-    tensor = torch_view_shape(tensor, {kernel_data.weight_shape_k / pack_size_k,
-                                          kernel_data.weight_shape_n * num_bits / 32, pack_size_k});
-    return make_tma_desc(tensor, {pack_size_k, block_shape_n * num_bits / 32, block_shape_k / pack_size_k}, 0, "b");
+    return make_tma_desc_contiguous(tensor, {k_packs, n_words, pack_size_k}, {pack_size_k, block_shape_n * num_bits / 32, block_shape_k / pack_size_k}, 0, context, "b");
   }
-  tensor = torch_view_shape(tensor, {-1, kernel_data.weight_shape_k / pack_size_k,
-                                        kernel_data.weight_shape_n * num_bits / 32, pack_size_k});
-
-  return make_tma_desc(tensor, {pack_size_k, block_shape_n * num_bits / 32, block_shape_k / pack_size_k, 1}, 0, "b");
+  uint64_t experts = checked_tma_div(numel, k_packs * n_words * pack_size_k, "b");
+  return make_tma_desc_contiguous(tensor, {experts, k_packs, n_words, pack_size_k}, {pack_size_k, block_shape_n * num_bits / 32, block_shape_k / pack_size_k, 1}, 0, context, "b");
 }
 
-inline CUtensorMap make_tma_desc_c(Tensor tensor, KernelData &kernel_data) {
+inline CUtensorMap make_tma_desc_c(const Tensor &tensor, KernelData &kernel_data, CUcontext context) {
   if (!kernel_data.use_tma_c) return CUtensorMap();
-  tensor = torch_view_shape(tensor, {-1, tensor.size(-1)});
-  const uint32_t rows = kernel_data.output_tile_rows;
-  if (tensor.size(-1) % 64 != 0) return make_tma_desc(tensor, {64, rows}, 128, "c");
+  uint64_t cols = static_cast<uint64_t>(tensor.size(-1));
+  uint64_t rows = tensor.dim() == 2 ? static_cast<uint64_t>(tensor.size(0)) : checked_tma_div(static_cast<uint64_t>(tensor.numel()), cols, "c");
+  const uint32_t tile_rows = kernel_data.output_tile_rows;
+  if (cols % 64 != 0) return make_tma_desc_contiguous(tensor, {rows, cols}, {64, tile_rows}, 128, context, "c");
 
+  ASSERT_CHECK(tensor.is_contiguous(), "TMA tensor c must be contiguous");
   const uint32_t columns = kernel_data.output_tile_columns;
-  CUtensorMap descriptor = {};
-  uint64_t dimensions[] = {64, uint64_t(tensor.size(0)), uint64_t(tensor.size(1) / 64)};
-  uint64_t strides[] = {uint64_t(tensor.size(1) * 2), 128};
-  uint32_t box[] = {64, rows, columns / 64};
-  uint32_t element_strides[] = {1, 1, 1};
-  CUresult status = cuTensorMapEncodeTiled(&descriptor, get_tma_dtype(tensor.scalar_type()), 3,
-      tensor.data_ptr(), dimensions, strides, box, element_strides, CU_TENSOR_MAP_INTERLEAVE_NONE,
-      get_swizzle_enum(128), CU_TENSOR_MAP_L2_PROMOTION_NONE, CU_TENSOR_MAP_FLOAT_OOB_FILL_NONE);
-  ASSERT_CHECK(status == CUDA_SUCCESS, "TMA Encode Failed for C N slabs: ", int(status));
-  return descriptor;
+  uint64_t dimensions[] = {64, rows, cols / 64};
+  uint64_t strides[] = {cols * 2, 128};
+  uint32_t box[] = {64, tile_rows, columns / 64};
+  return encode_tma_desc_cached(context, get_tma_dtype(tensor.scalar_type()), 3, tensor.data_ptr(), dimensions, strides, box, get_swizzle_enum(128), "c N slabs");
 }
 
-inline CUtensorMap make_tma_desc_bs(Tensor tensor, KernelData &kernel_data) {
+inline CUtensorMap make_tma_desc_bs(const Tensor &tensor, KernelData &kernel_data, CUcontext context) {
   if (!kernel_data.use_tma_bs) return CUtensorMap();
 
   uint32_t block_shape_n = kernel_data.block_shape_n;
@@ -478,8 +478,9 @@ inline CUtensorMap make_tma_desc_bs(Tensor tensor, KernelData &kernel_data) {
   uint32_t group_size = kernel_data.weight_scale_group_size;
   uint32_t num_groups = group_size == 0 ? 1 : CEIL_DIV(block_shape_k, group_size);
 
-  uint32_t num_experts = std::max(1u, kernel_data.num_experts);
-  tensor = torch_view_shape(tensor, {num_experts, -1, tensor.size(-1)});
+  uint64_t num_experts = std::max(1u, kernel_data.num_experts);
+  uint64_t last_dim = static_cast<uint64_t>(tensor.size(-1));
+  uint64_t mid_dim = checked_tma_div(static_cast<uint64_t>(tensor.numel()), num_experts * last_dim, "bs");
 
   if (kernel_data.use_block_scaled_mma && kernel_data.is_group_weight_scale) {
     uint32_t num_bits = get_dtype_num_bits(kernel_data.a_dtype_id);
@@ -491,18 +492,15 @@ inline CUtensorMap make_tma_desc_bs(Tensor tensor, KernelData &kernel_data) {
       packed_num_groups = CEIL_DIV(num_groups, 4);
     }
     if (packed_block_n > 256) {
-      tensor = torch_view_shape(tensor, {num_experts, -1, tensor.size(-1) / 8, 8});
-      return make_tma_desc(tensor, {8, packed_block_n / 8, packed_num_groups, 1}, 0, "bs");
+      return make_tma_desc_contiguous(tensor, {num_experts, mid_dim, checked_tma_div(last_dim, 8, "bs"), 8}, {8, packed_block_n / 8, packed_num_groups, 1}, 0, context, "bs");
     }
-    return make_tma_desc(tensor, {packed_block_n, packed_num_groups, 1}, 0, "bs");
+    return make_tma_desc_contiguous(tensor, {num_experts, mid_dim, last_dim}, {packed_block_n, packed_num_groups, 1}, 0, context, "bs");
   }
 
-  tensor = torch_view_shape(tensor, {num_experts, tensor.size(1), -1, 16});
-
-  return make_tma_desc(tensor, {16, block_shape_n / 16, num_groups, 1}, 0, "bs");
+  return make_tma_desc_contiguous(tensor, {num_experts, mid_dim, checked_tma_div(last_dim, 16, "bs"), 16}, {16, block_shape_n / 16, num_groups, 1}, 0, context, "bs");
 }
 
-inline CUtensorMap make_tma_desc_bzp(std::optional<Tensor> &tensor_, KernelData &kernel_data) {
+inline CUtensorMap make_tma_desc_bzp(std::optional<Tensor> &tensor_, KernelData &kernel_data, CUcontext context) {
   if (!tensor_.has_value() || !kernel_data.use_tma_bzp) return CUtensorMap();
 
   uint32_t block_shape_n = kernel_data.block_shape_n;
@@ -510,39 +508,39 @@ inline CUtensorMap make_tma_desc_bzp(std::optional<Tensor> &tensor_, KernelData 
   uint32_t group_size = kernel_data.weight_scale_group_size;
   uint32_t num_groups = group_size == 0 ? 1 : CEIL_DIV(block_shape_k, group_size);
 
-  auto tensor = tensor_.value();
-  tensor = torch_view_shape(tensor, {std::max(1u, kernel_data.num_experts), -1, tensor.size(-1)});
+  const Tensor &tensor = tensor_.value();
+  uint64_t num_experts = std::max(1u, kernel_data.num_experts);
+  uint64_t last_dim = static_cast<uint64_t>(tensor.size(-1));
+  uint64_t mid_dim = checked_tma_div(static_cast<uint64_t>(tensor.numel()), num_experts * last_dim, "bzp");
 
   if (kernel_data.is_fp_zero_point) {
-    return make_tma_desc(tensor, {block_shape_n, num_groups, 1}, 0, "bzp");
+    return make_tma_desc_contiguous(tensor, {num_experts, mid_dim, last_dim}, {block_shape_n, num_groups, 1}, 0, context, "bzp");
   }
 
   uint32_t num_bits = get_dtype_num_bits(kernel_data.b_dtype_id) <= 4 ? 4 : 8;
   if (kernel_data.use_block_scaled_mma && get_dtype_num_bits(kernel_data.a_dtype_id) == 4 && group_size > 0) {
     uint32_t scale_vec = 256 / 4 / group_size;
-    if (scale_vec > 1) return make_tma_desc(tensor, {block_shape_n * num_bits * scale_vec / 32, num_groups / scale_vec, 1}, 0, "bzp");
+    if (scale_vec > 1) return make_tma_desc_contiguous(tensor, {num_experts, mid_dim, last_dim}, {block_shape_n * num_bits * scale_vec / 32, num_groups / scale_vec, 1}, 0, context, "bzp");
   }
-  return make_tma_desc(tensor, {block_shape_n * num_bits / 32, num_groups, 1}, 0, "bzp");
+  return make_tma_desc_contiguous(tensor, {num_experts, mid_dim, last_dim}, {block_shape_n * num_bits / 32, num_groups, 1}, 0, context, "bzp");
 }
 
-inline CUtensorMap make_tma_desc_bias(std::optional<Tensor> &tensor_, KernelData &kernel_data) {
+inline CUtensorMap make_tma_desc_bias(std::optional<Tensor> &tensor_, KernelData &kernel_data, CUcontext context) {
   if (!tensor_.has_value() || !kernel_data.use_tma_bias) return CUtensorMap();
 
   uint32_t block_shape_n = kernel_data.block_shape_n;
-
-  auto tensor = tensor_.value();
-  tensor = torch_view_shape(tensor, {std::max(1u, kernel_data.num_experts), -1, 32});
-
-  return make_tma_desc(tensor, {32, block_shape_n / 32, 1}, 0, "bias");
+  const Tensor &tensor = tensor_.value();
+  uint64_t num_experts = std::max(1u, kernel_data.num_experts);
+  uint64_t mid_dim = checked_tma_div(static_cast<uint64_t>(tensor.numel()), num_experts * 32, "bias");
+  return make_tma_desc_contiguous(tensor, {num_experts, mid_dim, 32}, {32, block_shape_n / 32, 1}, 0, context, "bias");
 }
 
-inline CUtensorMap make_tma_desc_bs2(std::optional<Tensor> &tensor_, KernelData &kernel_data) {
+inline CUtensorMap make_tma_desc_bs2(std::optional<Tensor> &tensor_, KernelData &kernel_data, CUcontext context) {
   if (!tensor_.has_value() || !kernel_data.use_tma_bs2) return CUtensorMap();
 
   uint32_t block_shape_n = kernel_data.block_shape_n;
-
-  auto tensor = tensor_.value();
-  tensor = torch_view_shape(tensor, {std::max(1u, kernel_data.num_experts), -1, 32});
-
-  return make_tma_desc(tensor, {32, block_shape_n / 32, 1}, 0, "bs2");
+  const Tensor &tensor = tensor_.value();
+  uint64_t num_experts = std::max(1u, kernel_data.num_experts);
+  uint64_t mid_dim = checked_tma_div(static_cast<uint64_t>(tensor.numel()), num_experts * 32, "bs2");
+  return make_tma_desc_contiguous(tensor, {num_experts, mid_dim, 32}, {32, block_shape_n / 32, 1}, 0, context, "bs2");
 }
