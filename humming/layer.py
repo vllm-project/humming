@@ -389,7 +389,8 @@ class HummingLayer(torch.nn.Module):
 
         # Stream-K synchronization state must not be shared between layers:
         # separate layers may execute concurrently on different CUDA streams.
-        locks = torch.zeros((2048,), dtype=torch.int32, device=torch.cuda.current_device())
+        num_locks = max(4096, current_device.sm_count * 64)
+        locks = torch.zeros((num_locks,), dtype=torch.int32, device=torch.cuda.current_device())
         self.register_buffer("locks", locks)
 
     @property

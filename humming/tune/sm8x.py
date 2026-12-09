@@ -196,7 +196,7 @@ class Sm86Heuristics(DeviceHeuristics):
                 "block_shape": (128, 128, 512 // a_dtype.num_bits),
                 "warp_shape": (128, 32, 512 // a_dtype.num_bits),
                 "num_stages": 2,
-                "num_warps_per_sm": 2,
+                "num_ctas_per_sm": 2,
             }
         elif group_size == 0 and a_dtype.num_bits == b_dtype.num_bits:
             return {

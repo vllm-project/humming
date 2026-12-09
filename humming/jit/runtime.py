@@ -14,13 +14,8 @@ from humming.utils.cpu import get_parallel_build_workers
 from humming.utils.cubin import get_cubin_kernel_names
 
 
-@dataclasses.dataclass(kw_only=True)
-class KernelRuntime:
-    disable_fast_math: ClassVar[bool] = False
-    _instances: ClassVar[dict[tuple[Any, ...], "KernelRuntime"]] = {}
-    _instances_lock: ClassVar[threading.Lock] = threading.Lock()
-
-    def __new__(cls, *args, **kwargs):
+class _KernelRuntimeMeta(type):
+    def __call__(cls, *args, **kwargs):
         def get_value(value):
             if isinstance(value, dtypes.DataType):
                 return str(value)
@@ -36,12 +31,22 @@ class KernelRuntime:
             existing = cls._instances.get(signature)
             if existing is not None and existing.inited:
                 return existing
-            instance = super().__new__(cls)
+
+        instance = cls.__new__(cls, *args, **kwargs)
+        if isinstance(instance, cls):
             instance.inited = False
             instance._instance_signature = signature
             instance._context_kernels = {}
             instance._kernel_load_lock = threading.Lock()
-            return instance
+            instance.__init__(*args, **kwargs)
+        return instance
+
+
+@dataclasses.dataclass(kw_only=True)
+class KernelRuntime(metaclass=_KernelRuntimeMeta):
+    disable_fast_math: ClassVar[bool] = False
+    _instances: ClassVar[dict[tuple[Any, ...], "KernelRuntime"]] = {}
+    _instances_lock: ClassVar[threading.Lock] = threading.Lock()
 
     def __post_init__(self):
         if self.inited:
@@ -49,11 +54,6 @@ class KernelRuntime:
         self.init_sm_version()
         self.init_kernel()
         self.inited = True
-        if not hasattr(self, "_vars"):
-            self._vars = vars(self)
-        else:
-            for key, value in self._vars.items():
-                setattr(self, key, value)
         signature = getattr(self, "_instance_signature", None)
         if signature is not None:
             with type(self)._instances_lock:

@@ -26,6 +26,13 @@ _CUH_MTIME_LOCK = threading.Lock()
 _CUH_MTIME_CACHE: tuple[str, float, str] | None = None
 _FILE_HASH_LOCK = threading.Lock()
 _FILE_HASH_CACHE: dict[str, tuple[int, int, str]] = {}
+_NICE_BIN = shutil.which("nice")
+
+
+def _with_low_priority(cmd: list[str], niceness: int = 10) -> list[str]:
+    if _NICE_BIN is None:
+        return cmd
+    return [_NICE_BIN, "-n", str(niceness), *cmd]
 
 
 def _get_cached_file_hash(path: Path) -> str:
@@ -219,7 +226,7 @@ def _find_ptx_global_delimiters(stmt: str) -> tuple[int, int]:
         and stmt.rstrip().endswith(";")
     )
     if is_simple_single_line:
-        return stmt.find("="), stmt.rfind(";")
+        return stmt.find("="), stmt.find(";")
 
     decl_depth = 0
     eq_pos = -1
@@ -334,6 +341,46 @@ def _get_worker_idle_timeout() -> float:
         return _DEFAULT_NVRTC_WORKER_IDLE_TIMEOUT_SECONDS
 
 
+def _is_pid_alive(pid: int) -> bool:
+    if pid <= 0:
+        return False
+    if os.name == "nt":
+        return True
+    try:
+        os.kill(pid, 0)
+    except ProcessLookupError:
+        return False
+    except PermissionError:
+        return True
+    except OSError:
+        return True
+    return True
+
+
+def _cleanup_stale_nvrtc_pch_dirs() -> None:
+    """Remove orphaned nvrtc_pch/p<pid>_w* directories left behind by killed processes."""
+    pch_root = Path(jit_utils.get_humming_tmp_dir()) / "nvrtc_pch"
+    if not pch_root.is_dir():
+        return
+    current_pid = os.getpid()
+    try:
+        entries = list(pch_root.iterdir())
+    except OSError:
+        return
+    for entry in entries:
+        if not entry.is_dir():
+            continue
+        name = entry.name
+        if not name.startswith("p") or "_w" not in name:
+            continue
+        pid_str = name[1:].split("_w", 1)[0]
+        if not pid_str.isdigit():
+            continue
+        pid = int(pid_str)
+        if pid != current_pid and not _is_pid_alive(pid):
+            shutil.rmtree(entry, ignore_errors=True)
+
+
 class _NvrtcWorker:
     """Persistent nvrtc_compile --worker process reusing libnvrtc and its PCH heap."""
 
@@ -344,7 +391,7 @@ class _NvrtcWorker:
         self.last_pch_key: str | None = None
         self.last_used: float = time.monotonic()
         self._process = subprocess.Popen(
-            [binary_path, "--worker", "--nvrtc-path", nvrtc_lib_path],
+            _with_low_priority([binary_path, "--worker", "--nvrtc-path", nvrtc_lib_path]),
             stdin=subprocess.PIPE,
             stdout=subprocess.PIPE,
             stderr=subprocess.DEVNULL,
@@ -445,6 +492,7 @@ class _NvrtcWorkerPool:
         self._idle_timeout = idle_timeout
         self._reap_timer: threading.Timer | None = None
         self._reap_deadline: float | None = None
+        self._cleaned_stale_pch_pid: int | None = None
 
     def _get_idle_timeout(self) -> float:
         if self._idle_timeout is not None:
@@ -507,8 +555,13 @@ class _NvrtcWorkerPool:
     def _acquire(
         self, binary_path: str, nvrtc_lib_path: str, pch_key: str | None
     ) -> tuple[_NvrtcWorker, bool]:
-        pool_key = (os.getpid(), binary_path, nvrtc_lib_path)
+        current_pid = os.getpid()
+        should_clean_stale = False
+        pool_key = (current_pid, binary_path, nvrtc_lib_path)
         with self._lock:
+            if self._cleaned_stale_pch_pid != current_pid:
+                self._cleaned_stale_pch_pid = current_pid
+                should_clean_stale = True
             workers = self._idle.get(pool_key)
             if workers:
                 # Prefer an idle worker whose active PCH already matches this compile job.
@@ -524,6 +577,8 @@ class _NvrtcWorkerPool:
                     if worker.is_alive():
                         return worker, True
                     worker.close()
+        if should_clean_stale:
+            _cleanup_stale_nvrtc_pch_dirs()
         return _NvrtcWorker(binary_path, nvrtc_lib_path, _allocate_worker_id()), False
 
     def _release(self, worker: _NvrtcWorker) -> None:
@@ -861,7 +916,9 @@ class NVRTCCompiler(Compiler):
         if stripped_ptx != raw_ptx:
             ptx_file.write_text(stripped_ptx, encoding="utf-8")
 
-        ptxas_result = subprocess.run(ptxas_cmd, stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True)
+        ptxas_result = subprocess.run(
+            _with_low_priority(ptxas_cmd), stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True
+        )
         combined_stdout = stdout + ptxas_result.stdout
         combined_stderr = stderr + ptxas_result.stderr
         if ptxas_result.returncode == 0:
@@ -886,7 +943,9 @@ class NVRTCCompiler(Compiler):
             except (BrokenPipeError, EOFError, OSError):
                 pass
 
-        result = subprocess.run(cmd, stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True)
+        result = subprocess.run(
+            _with_low_priority(cmd), stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True
+        )
         return result.returncode, result.stdout, result.stderr
 
 
@@ -952,5 +1011,7 @@ class NVCCCompiler(Compiler):
         with open(cache_dirname / "cmdline.json", "w") as f:
             json.dump(cmd, f, ensure_ascii=False)
 
-        result = subprocess.run(cmd, stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True)
+        result = subprocess.run(
+            _with_low_priority(cmd), stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True
+        )
         return result.returncode, result.stdout, result.stderr

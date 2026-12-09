@@ -67,6 +67,7 @@ jobs:
               "humming/_native/${{ matrix.arch }}/libhumming_launcher.so",
               "humming/_native/${{ matrix.arch }}/libcubinpatch.so",
               "humming/_native/${{ matrix.arch }}/_device_info.abi3.so",
+              "humming/_native/${{ matrix.arch }}/_cupti_profiler.abi3.so",
               "humming/_native/${{ matrix.arch }}/manifest.json",
               "humming/_native/${{ matrix.arch }}/nvrtc_compile",
           }
@@ -164,7 +165,7 @@ jobs:
               native_dir + name
               for name in (
                   "humming_launcher.dll", "cubinpatch.dll",
-                  "_device_info.pyd", "nvrtc_compile.exe", "manifest.json",
+                  "_device_info.pyd", "_cupti_profiler.pyd", "nvrtc_compile.exe", "manifest.json",
               )
           }
           with zipfile.ZipFile(wheels[0]) as wheel:

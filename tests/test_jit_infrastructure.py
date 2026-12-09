@@ -136,13 +136,31 @@ def test_precompiled_manifest_survives_package_relocation(tmp_path, monkeypatch,
 @pytest.mark.parametrize(
     "is_windows, expected",
     [
-        (False, ("libhumming_launcher.so", "libcubinpatch.so", "_device_info.abi3.so", "nvrtc_compile")),
-        (True, ("humming_launcher.dll", "cubinpatch.dll", "_device_info.pyd", "nvrtc_compile.exe")),
+        (
+            False,
+            (
+                "libhumming_launcher.so",
+                "libcubinpatch.so",
+                "_device_info.abi3.so",
+                "_cupti_profiler.abi3.so",
+                "nvrtc_compile",
+            ),
+        ),
+        (
+            True,
+            (
+                "humming_launcher.dll",
+                "cubinpatch.dll",
+                "_device_info.pyd",
+                "_cupti_profiler.pyd",
+                "nvrtc_compile.exe",
+            ),
+        ),
     ],
 )
 def test_native_artifact_names(monkeypatch, is_windows, expected):
     monkeypatch.setattr(jit_utils, "IS_WINDOWS", is_windows)
-    components = ("launcher", "cubin_patcher", "device_info", "nvrtc_compile")
+    components = ("launcher", "cubin_patcher", "device_info", "cupti_profiler", "nvrtc_compile")
     assert tuple(jit_utils.get_native_artifact_name(name) for name in components) == expected
 
 
@@ -391,6 +409,7 @@ def test_precompiled_native_helpers(tmp_path):
     sources = {
         "launcher": "launcher",
         "device_info": "device_info.cpp",
+        "cupti_profiler": "cupti_profiler.cpp",
         "cubin_patcher": "patch_cubin.cpp",
         "nvrtc_compile": "nvrtc_compile.cpp",
     }
@@ -704,19 +723,25 @@ def test_compile_many_obeys_worker_limit(monkeypatch, limit):
 
 
 @pytest.mark.parametrize(
-    "available, env_value, expected",
+    "available, available_mem_gib, env_value, expected",
     [
-        (8, None, 8),
-        (16, None, 16),
-        (32, None, 16),
-        (64, None, 16),
-        (65, None, 32),
-        (128, None, 32),
-        (128, "64", 64),
-        (8, "64", 8),
+        (1, 64, None, 1),
+        (8, 64, None, 6),
+        (22, 64, None, 17),
+        (53, 64, None, 42),
+        (64, 64, None, 48),
+        (128, 64, None, 48),
+        (64, 16, None, 24),
+        (64, 8, None, 8),
+        (64, 4, None, 1),
+        (64, None, None, 48),
+        (128, 8, "64", 64),
+        (8, 64, "64", 8),
     ],
 )
-def test_get_parallel_build_workers_default_limit(monkeypatch, available, env_value, expected):
+def test_get_parallel_build_workers_default_limit(
+    monkeypatch, available, available_mem_gib, env_value, expected
+):
     from humming.utils import cpu
 
     monkeypatch.delenv("HUMMING_DISABLE_PARALLEL_BUILD", raising=False)
@@ -725,6 +750,8 @@ def test_get_parallel_build_workers_default_limit(monkeypatch, available, env_va
     else:
         monkeypatch.setenv("HUMMING_MAX_PARALLEL_BUILD_WORKERS", env_value)
     monkeypatch.setattr(cpu, "get_available_cpu_count", lambda: available)
+    mem_bytes = None if available_mem_gib is None else available_mem_gib * 1024 * 1024 * 1024
+    monkeypatch.setattr(cpu, "get_available_memory_bytes", lambda: mem_bytes)
     assert cpu.get_parallel_build_workers() == expected
 
 
