@@ -303,6 +303,17 @@ def get_sm90_specialized_config(
     )
     if block_scaled_config is not None:
         return finalize_config(block_scaled_config)
+    h20_moe_config = get_h20_moe_residency_config(
+        layer_config,
+        shape_m,
+        gemm_type,
+        use_f16_accum,
+        use_batch_invariant,
+        is_h20=is_h20,
+        use_m_major_input_scale=use_m_major_input_scale,
+    )
+    if h20_moe_config is not None:
+        return finalize_config(h20_moe_config)
     scaled_config = get_scaled_a8_config(
         layer_config,
         shape_m,
@@ -343,6 +354,126 @@ def get_sm90_specialized_config(
     if packed_config is not None:
         return finalize_config(packed_config)
     return finalize_config(scaled_config)
+
+
+def get_h20_moe_residency_config(
+    layer_config: LayerConfig,
+    shape_m: int,
+    gemm_type: GemmType,
+    use_f16_accum: bool,
+    use_batch_invariant: bool,
+    *,
+    is_h20: bool = False,
+    use_m_major_input_scale: bool = False,
+) -> dict | None:
+    """Select multi-CTA H20 MoE schedules for A16, W4A8i, and large-M indexed MXFP4."""
+    if not is_h20 or gemm_type == GemmType.DENSE or not layer_config.num_experts:
+        return None
+    if use_f16_accum or use_batch_invariant or layer_config.use_packed_k_layout:
+        return None
+    if layer_config.shape_n % 256 or layer_config.shape_k <= 1024:
+        return None
+    if get_problem_rejection_reasons(layer_config, MmaType.WGMMA):
+        return None
+
+    a_bits = layer_config.a_dtype.num_bits
+    b_bits = layer_config.b_dtype.num_bits
+    is_a16 = a_bits == 16 and b_bits < 16
+    has_compact_a16_dequant = b_bits <= 4 and not layer_config.has_zero_point
+    is_int8_lowbit = (
+        layer_config.a_dtype == dtypes.int8 and b_bits <= 4 and not layer_config.is_group_input_scale
+    )
+    is_token_scaled_mxfp4 = (
+        layer_config.a_dtype in (dtypes.float8e4m3, dtypes.float8e5m2)
+        and layer_config.b_dtype == dtypes.float4e2m1
+        and layer_config.use_fused_e8m0_scale
+        and not layer_config.is_group_input_scale
+    )
+    if not (is_a16 or is_int8_lowbit or is_token_scaled_mxfp4):
+        return None
+
+    block_k = 64 if is_a16 else 128
+    if layer_config.shape_k % block_k:
+        return None
+
+    rows_per_expert = shape_m / layer_config.num_experts
+    tile_spec: tuple[int, int, int, int] | None = None
+
+    if gemm_type == GemmType.GROUPED_MASKED and (is_a16 or is_int8_lowbit):
+        max_masked_m = max(1, math.ceil(rows_per_expert))
+        if max_masked_m <= 96:
+            if is_int8_lowbit:
+                if max_masked_m <= 16:
+                    block_m = 8 if max_masked_m <= 8 else 16
+                    tile_spec = (block_m, 64, 3, 3)
+                else:
+                    target_rows = max_masked_m if max_masked_m <= 32 else max_masked_m / 2
+                    block_m = max(24, math.ceil(target_rows / 8) * 8)
+                    if block_m > 32 and block_m % 16:
+                        block_m = math.ceil(block_m / 16) * 16
+                    tile_spec = (block_m, 32, 2, 4)
+            else:
+                if max_masked_m <= 32:
+                    block_m = max(8, math.ceil(max_masked_m / 8) * 8)
+                    tile_spec = (block_m, 64, 3, 3)
+                elif max_masked_m <= 64 and has_compact_a16_dequant:
+                    block_m = max(24, math.ceil((max_masked_m / 2) / 8) * 8)
+                    tile_spec = (block_m, 64, 3, 3)
+                elif max_masked_m <= 48 or max_masked_m > 64:
+                    tile_spec = (48, 32, 2, 4)
+    elif gemm_type == GemmType.GROUPED_CONTIGUOUS:
+        if is_int8_lowbit and rows_per_expert >= 6:
+            if rows_per_expert <= 16:
+                tile_spec = (16, 64, 3, 3)
+            else:
+                tile_spec = (32, 32, 2, 4)
+        elif is_a16 and rows_per_expert >= 28:
+            padded_32 = math.ceil(rows_per_expert / 32) * 32
+            padded_48 = math.ceil(rows_per_expert / 48) * 48
+            if padded_32 <= padded_48 and (has_compact_a16_dequant or rows_per_expert <= 48):
+                tile_spec = (32, 64, 3, 3)
+    elif gemm_type == GemmType.INDEXED and rows_per_expert >= 64:
+        if is_token_scaled_mxfp4 or (is_a16 and has_compact_a16_dequant):
+            tile_spec = (32, 64, 3, 3)
+
+    if tile_spec is None:
+        return None
+
+    block_m, warp_n, num_ctas_per_sm, num_stages = tile_spec
+    config = {
+        "mma_type": MmaType.WGMMA.value,
+        "block_shape": (block_m, 256, block_k),
+        "warp_shape": (block_m, warp_n, block_k),
+        "num_stages": num_stages,
+        "num_ctas_per_sm": num_ctas_per_sm,
+        "use_warp_spec": False,
+        "use_tma": False,
+        "use_tma_c": False,
+        "use_stream_k": True,
+        "smem_reuse_mode": "all_stages",
+        "raster_group_m": 1,
+    }
+    fitted = fit_sm90_tile(
+        layer_config,
+        config,
+        gemm_type=gemm_type,
+        use_m_major_input_scale=use_m_major_input_scale,
+    )
+    if fitted != config:
+        return None
+    smem_size = estimate_smem_size_layer(
+        layer_config,
+        config["block_shape"],
+        gemm_type,
+        num_stages,
+        warp_shape=config["warp_shape"],
+        smem_reuse_mode="all_stages",
+        use_tma=False,
+        use_warp_spec=False,
+        mma_type=MmaType.WGMMA,
+        use_m_major_input_scale=use_m_major_input_scale,
+    )
+    return config if smem_size * num_ctas_per_sm <= 227 * 1024 else None
 
 
 def get_compact_scaled_moe_config(

@@ -510,7 +510,11 @@ def test_large_token_scaled_moe_considers_wider_m_tiles(
     monkeypatch.setattr(DeviceInfo, "sm_count", property(lambda self: num_sms))
     layer = _layer(shape_n, 2048, num_experts=256, input_scale_group_size=0)
     config = heuristics.get_config(layer, routed_m, gemm_type=gemm_type, use_m_major_input_scale=True)
-    assert config["block_shape"][0] > 64
+    if heuristics is Sm90H20Heuristics and gemm_type == GemmType.INDEXED and shape_n % 256 == 0:
+        assert config["block_shape"] == (32, 256, 128)
+        assert config["num_ctas_per_sm"] == 3
+    else:
+        assert config["block_shape"][0] > 64
     assert not config["use_stream_k"]
     tuning_values = {key: value for key, value in config.items() if key in TuningConfig.get_field_names()}
     assert get_register_budget_error(layer, TuningConfig(**tuning_values), registers_per_sm=65536) is None

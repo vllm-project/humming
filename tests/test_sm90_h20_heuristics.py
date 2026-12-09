@@ -1,8 +1,9 @@
 import pytest
 
 from humming import dtypes
-from humming.config import GemmType, LayerConfig
+from humming.config import GemmType, LayerConfig, TuningConfig
 from humming.device import DeviceInfo
+from humming.tune.candidate import get_register_budget_error
 from humming.tune.sm90_h20 import Sm90H20Heuristics
 
 
@@ -86,10 +87,10 @@ def test_sparse_long_k_moe_uses_mma_without_extra_row_padding(shape_n, gemm_type
 @pytest.mark.parametrize(
     ("shape_m", "block_shape", "warp_shape", "num_ctas", "use_stream_k"),
     [
-        (3072, (40, 256, 64), (40, 64, 64), 2, True),
+        (3072, (32, 256, 64), (32, 64, 64), 3, True),
         (3840, (48, 128, 64), (48, 32, 64), 3, False),
-        (12288, (48, 128, 64), (48, 32, 64), 3, False),
-        (24576, (48, 128, 64), (48, 32, 64), 3, False),
+        (12288, (32, 256, 64), (32, 64, 64), 3, False),
+        (24576, (32, 256, 64), (32, 64, 64), 3, False),
     ],
 )
 @pytest.mark.parametrize("a_dtype", [dtypes.float16, dtypes.bfloat16])
@@ -168,3 +169,86 @@ def test_packed_mxfp4_indexed_w13_matches_w2_small_m_progression():
 
     large_w13 = Sm90H20Heuristics.get_config(w13, 10240, gemm_type=GemmType.INDEXED)
     assert large_w13["block_shape"][0] == 40
+
+
+def _w4a8i_layer(shape_n: int, shape_k: int, num_experts: int) -> LayerConfig:
+    return LayerConfig(
+        shape_n=shape_n,
+        shape_k=shape_k,
+        num_experts=num_experts,
+        a_dtype=dtypes.int8,
+        b_dtype=dtypes.int4,
+        c_dtype=dtypes.bfloat16,
+        bs_dtype=dtypes.bfloat16,
+        weight_scale_group_size=128,
+        input_scale_group_size=0,
+        sm_version=90,
+    )
+
+
+def _w8a16_layer(shape_n: int, shape_k: int, num_experts: int) -> LayerConfig:
+    return LayerConfig(
+        shape_n=shape_n,
+        shape_k=shape_k,
+        num_experts=num_experts,
+        a_dtype=dtypes.bfloat16,
+        b_dtype=dtypes.float8e4m3,
+        c_dtype=dtypes.bfloat16,
+        bs_dtype=dtypes.float32,
+        weight_scale_group_size=128,
+        weight_scale_group_size_n=128,
+        sm_version=90,
+    )
+
+
+def test_h20_a16_and_w4a8i_grouped_masked_select_high_residency_tiles():
+    mx_a16 = _mxfp4_layer(4608, 5120, dtypes.bfloat16)
+    w8_a16 = _w8a16_layer(4096, 6144, num_experts=32)
+    w4a8i = _w4a8i_layer(4096, 6144, num_experts=32)
+
+    checks = [
+        (mx_a16, 96 * 16, (16, 256, 64), 3),
+        (mx_a16, 96 * 32, (32, 256, 64), 3),
+        (mx_a16, 96 * 64, (32, 256, 64), 3),
+        (mx_a16, 96 * 96, (48, 256, 64), 2),
+        (w8_a16, 32 * 16, (16, 256, 64), 3),
+        (w8_a16, 32 * 32, (32, 256, 64), 3),
+        (w8_a16, 32 * 48, (48, 256, 64), 2),
+        (w4a8i, 32 * 16, (16, 256, 128), 3),
+        (w4a8i, 32 * 24, (24, 256, 128), 2),
+        (w4a8i, 32 * 32, (32, 256, 128), 2),
+        (w4a8i, 32 * 64, (32, 256, 128), 2),
+        (w4a8i, 32 * 96, (48, 256, 128), 2),
+    ]
+    for layer, shape_m, expected_block, expected_ctas in checks:
+        config = Sm90H20Heuristics.get_config(layer, shape_m, gemm_type=GemmType.GROUPED_MASKED)
+        assert config["block_shape"] == expected_block
+        assert config["num_ctas_per_sm"] == expected_ctas
+        assert not config.get("use_warp_spec", False)
+        tuning_values = {k: v for k, v in config.items() if k in TuningConfig.get_field_names()}
+        assert get_register_budget_error(layer, TuningConfig(**tuning_values), registers_per_sm=65536) is None
+
+
+def test_h20_w4a8i_grouped_contiguous_and_indexed_mxfp4_residency():
+    w4a8i = _w4a8i_layer(4096, 6144, num_experts=32)
+    gc_small = Sm90H20Heuristics.get_config(w4a8i, 32 * 16, gemm_type=GemmType.GROUPED_CONTIGUOUS)
+    gc_large = Sm90H20Heuristics.get_config(w4a8i, 32 * 64, gemm_type=GemmType.GROUPED_CONTIGUOUS)
+    assert gc_small["block_shape"] == (16, 256, 128)
+    assert gc_small["num_ctas_per_sm"] == 3
+    assert gc_large["block_shape"] == (32, 256, 128)
+    assert gc_large["num_ctas_per_sm"] == 2
+
+    mx_tok = _mxfp4_layer(4608, 5120, dtypes.float8e4m3)
+    idx_large = Sm90H20Heuristics.get_config(mx_tok, 96 * 64, gemm_type=GemmType.INDEXED)
+    assert idx_large["block_shape"] == (32, 256, 128)
+    assert idx_large["num_ctas_per_sm"] == 3
+    assert not idx_large.get("use_warp_spec", False)
+
+    mx_a16 = _mxfp4_layer(4608, 5120, dtypes.bfloat16)
+    idx_a16 = Sm90H20Heuristics.get_config(mx_a16, 96 * 64, gemm_type=GemmType.INDEXED)
+    assert idx_a16["block_shape"] == (32, 256, 64)
+    assert idx_a16["num_ctas_per_sm"] == 3
+
+    for layer, config in ((w4a8i, gc_small), (w4a8i, gc_large), (mx_tok, idx_large), (mx_a16, idx_a16)):
+        tuning_values = {k: v for k, v in config.items() if k in TuningConfig.get_field_names()}
+        assert get_register_budget_error(layer, TuningConfig(**tuning_values), registers_per_sm=65536) is None
