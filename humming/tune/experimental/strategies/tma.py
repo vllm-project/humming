@@ -32,7 +32,17 @@ class TmaMmaStrategy(BaseMmaStrategy):
 
         is_a16 = layer.a_dtype in (dtypes.float16, dtypes.bfloat16) and layer.b_dtype.num_bits <= 8
         if is_a16:
-            return not layer.is_block_weight_scale and not layer.is_group_input_scale
+            if layer.is_group_input_scale:
+                return False
+            if layer.weight_scale_group_size and layer.weight_scale_group_size < 16:
+                return False
+            if layer.is_block_weight_scale:
+                return (
+                    not layer.has_zero_point
+                    and layer.weight_scale_group_size_n >= 64
+                    and layer.bs_dtype == dtypes.float32
+                )
+            return True
 
         if layer.has_zero_point and layer.is_fp_zero_point:
             return False
@@ -77,9 +87,6 @@ class TmaMmaStrategy(BaseMmaStrategy):
             )
             return layer.shape_n >= 64 or not has_non_fused_group_weight
 
-        if layer.is_block_weight_scale or layer.is_group_input_scale:
-            return False
-
         is_int8 = layer.a_dtype == dtypes.int8 and layer.b_dtype.num_bits <= 8
         if not is_int8:
             return False
@@ -90,22 +97,28 @@ class TmaMmaStrategy(BaseMmaStrategy):
         )
         if not has_valid_b_fp:
             return False
-        if layer.is_group_weight_scale and not layer.use_fused_e8m0_scale:
-            is_valid_subbyte_int = (
-                layer.b_dtype.is_integer_type
-                and not layer.b_dtype.is_signed
-                and layer.b_dtype.num_bits < 8
-                and layer.weight_scale_group_size >= 64
-                and layer.shape_n >= 64
+        if layer.b_dtype.is_integer_type and layer.b_dtype.num_bits < 8 and layer.b_dtype.is_signed:
+            return False
+        has_invalid_input_group = bool(layer.input_scale_group_size) and layer.input_scale_group_size < 32
+        has_invalid_weight_group = (
+            not layer.use_fused_e8m0_scale
+            and bool(layer.weight_scale_group_size)
+            and layer.weight_scale_group_size < 32
+        )
+        if has_invalid_input_group or has_invalid_weight_group:
+            return False
+        if layer.is_block_weight_scale:
+            has_matching_gs = (
+                not layer.is_group_input_scale
+                or layer.input_scale_group_size == layer.weight_scale_group_size
             )
-            return is_valid_subbyte_int
-        return True
+            return not layer.has_zero_point and layer.weight_scale_group_size_n >= 64 and has_matching_gs
+        has_non_fused_group_weight = layer.is_group_weight_scale and not layer.use_fused_e8m0_scale
+        return layer.shape_n >= 64 or not has_non_fused_group_weight
 
     @classmethod
     def _has_supported_accum(cls, problem: TuningProblem) -> bool:
-        if cls._is_moe(problem):
-            return cls._has_supported_f16_accum(problem)
-        return not problem.use_f16_accum or problem.layer_config.a_dtype == dtypes.float16
+        return cls._has_supported_f16_accum(problem)
 
     def _min_block_m(self, problem: TuningProblem) -> int:
         a_dtype = problem.layer_config.a_dtype
@@ -208,7 +221,7 @@ class TmaMmaStrategy(BaseMmaStrategy):
             return None
 
         k_iters = math.ceil((layer.shape_k - layer.pad_shape_k) / bk)
-        top_stages = max(2, min(self.plain_stage_cap, max(2, k_iters // 2) if k_iters <= 8 else k_iters))
+        top_stages = max(2, min(self.plain_stage_cap, k_iters))
         tma_fields: dict[str, Any] = {}
         is_indexed = problem.gemm_type == GemmType.INDEXED
         if use_tma:
@@ -801,6 +814,8 @@ class TmaMmaStrategy(BaseMmaStrategy):
                 ts.use_tma,
                 bool(cfg["use_stream_k"]),
                 cfg["block_shape"],
+                eval_ctx.effective_ctas(cfg, ts),
+                ts.cluster_size,
             )
 
         ranked = self._select_diverse_top_k(
@@ -851,10 +866,16 @@ class TmaMmaStrategy(BaseMmaStrategy):
                 if 1 <= next_ctas <= 4:
                     stage_opts = range(config["num_stages"], 1, -1) if delta > 0 else (config["num_stages"],)
                     for next_stages in stage_opts:
+                        cta_patch: dict[str, Any] = {
+                            "num_ctas_per_sm": next_ctas,
+                            "num_stages": next_stages,
+                        }
+                        if next_ctas >= 2 and config.get("producer_registers", 24) > 24:
+                            cta_patch["producer_registers"] = 24
                         resized = validate(
                             self._apply_schedule(
                                 problem,
-                                config | {"num_ctas_per_sm": next_ctas, "num_stages": next_stages},
+                                config | cta_patch,
                                 config["use_stream_k"],
                             )
                         )

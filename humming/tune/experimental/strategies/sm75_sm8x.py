@@ -67,13 +67,17 @@ class Sm75Sm8xMmaStrategy(BaseMmaStrategy):
 
         is_a16 = a_dtype.num_bits == 16
         if is_a16:
-            has_valid_a16_gs = not layer.weight_scale_group_size or layer.weight_scale_group_size >= 16
-            return (
-                layer.b_dtype.num_bits < 16
-                and has_valid_a16_gs
-                and not layer.is_block_weight_scale
-                and not layer.is_group_input_scale
-            )
+            if layer.b_dtype.num_bits >= 16 or layer.is_group_input_scale:
+                return False
+            if layer.weight_scale_group_size and layer.weight_scale_group_size < 16:
+                return False
+            if layer.is_block_weight_scale:
+                return (
+                    not layer.has_zero_point
+                    and layer.weight_scale_group_size_n >= 64
+                    and layer.bs_dtype == dtypes.float32
+                )
+            return True
 
         if layer.b_dtype.num_bits > a_dtype.num_bits:
             return False
@@ -194,7 +198,7 @@ class Sm75Sm8xMmaStrategy(BaseMmaStrategy):
 
         k_iters = math.ceil((layer.shape_k - layer.pad_shape_k) / bk)
         stage_cap = self._stage_cap(problem, ctas, bn)
-        top_stages = max(2, min(stage_cap, max(2, k_iters // 2) if k_iters <= 8 else k_iters))
+        top_stages = max(2, min(stage_cap, k_iters))
 
         # Prefer the deepest pipeline that fits SMEM, using output_chunk_rows=32 only when needed.
         for num_stages in range(top_stages, 1, -1):
@@ -408,7 +412,7 @@ class Sm75Sm8xMmaStrategy(BaseMmaStrategy):
         seen_keys: set[tuple] = set()
         tile_cache = eval_ctx.layer.tile_cache
         fixed_schedules = (False,) if batch_invariant else None
-        max_accum_regs = 96 if (has_partial and b_bits < 8 and is_large_smem) else 128
+        max_accum_regs = 96 if (has_partial and a_bits != b_bits and is_large_smem) else 128
 
         for bn in (64, 128, 256):
             if layer.shape_n % bn != 0:

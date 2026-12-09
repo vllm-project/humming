@@ -173,10 +173,18 @@ class BlendedBackendStrategy(Strategy):
 
         share = self._mma_share(problem)
         if share <= 0.0:
-            yield from self.fast_strategy.propose(problem)
+            fast_configs = list(self.fast_strategy.propose(problem))
+            if fast_configs:
+                yield from fast_configs
+            else:
+                yield from self.mma_strategy.propose(problem)
             return
         if share >= 1.0:
-            yield from self.mma_strategy.propose(problem)
+            mma_configs = list(self.mma_strategy.propose(problem))
+            if mma_configs:
+                yield from mma_configs
+            else:
+                yield from self.fast_strategy.propose(problem)
             return
 
         fast_configs = list(self.fast_strategy.propose(problem))

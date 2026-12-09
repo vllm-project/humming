@@ -273,7 +273,7 @@ class Sm10xUmmaStrategy(BaseMmaStrategy):
                 not is_indexed and (problem.use_m_major_input_scale or can_load_rows)
             )
 
-        reuse_modes: tuple[str, ...] = ("none", "last_stage", "all_stages") if is_moe else ("none",)
+        reuse_modes: tuple[str, ...] = ("none", "last_stage", "all_stages")
 
         for reuse_mode in reuse_modes:
             for num_stages in range(top_stages, 1, -1):

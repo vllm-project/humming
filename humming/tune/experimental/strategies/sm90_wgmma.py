@@ -247,7 +247,9 @@ class Sm90WgmmaStrategy(BaseMmaStrategy):
         has_partial_a8 = self._has_partial_accum_a8(problem)
         total_acc = ((bm * wn) // accum_div) * (2 if has_partial_a8 else 1)
         non_accum = (
-            (40 if is_same_width else 52) + (16 if not is_warp_spec else 0) + (12 if has_partial_a8 else 0)
+            (28 if (is_same_width and is_warp_spec) else (40 if is_same_width else 52))
+            + (16 if not is_warp_spec else 0)
+            + (12 if has_partial_a8 else 0)
         )
         return total_acc + non_accum <= self._math_register_budget(problem, config)
 
@@ -341,7 +343,8 @@ class Sm90WgmmaStrategy(BaseMmaStrategy):
         extra_fields: dict[str, Any] = {}
         if use_warp_spec:
             needs_indexed_producer_regs = is_indexed and bm > 64 and ctas <= 2
-            extra_fields["producer_registers"] = 40 if (a_bits != 16 or needs_indexed_producer_regs) else 24
+            needs_more_prod_regs = (ctas == 1 and a_bits != 16) or needs_indexed_producer_regs
+            extra_fields["producer_registers"] = 40 if needs_more_prod_regs else 24
         if use_tma and is_indexed:
             extra_fields["use_tma_a"] = False
         if layer.is_group_input_scale:
@@ -417,8 +420,9 @@ class Sm90WgmmaStrategy(BaseMmaStrategy):
         active_ctas = ctas if use_sk else min(ctas, max(1, (tiles + device.num_sms - 1) // device.num_sms))
         total_wgs = num_wgs * active_ctas
 
-        # Two active math warpgroups per SM saturate Hopper WGMMA; 1 WG underutilizes Tensor Cores.
-        wg_eff = 1.0 if total_wgs >= 2 else (1.42 if bm <= 32 else 1.72)
+        # Two active math warpgroups per SM saturate Hopper WGMMA; 4 math WGs (2-WG x 2 CTA)
+        # further hide short-K prologue/epilogue latency on compact tiles.
+        wg_eff = 0.90 if total_wgs >= 4 else (1.0 if total_wgs >= 2 else (1.42 if bm <= 32 else 1.72))
         ws_tc_scale = 0.90 if (use_ws and bm >= 32) else 1.0
         is_non_tma_a_ws = is_moe and use_ws and not config.get("use_tma_a", True) and bm <= 16
         is_tiny_moe_ws = is_moe and use_ws and bm <= 16
@@ -491,12 +495,13 @@ class Sm90WgmmaStrategy(BaseMmaStrategy):
 
         needs_a8_bk64 = (
             layer.shape_k < 1024
+            or layer.shape_k % 128 != 0
             or eff_m >= 128
-            or layer.input_scale_group_size == 64
-            or (not layer.use_fused_e8m0_scale and layer.weight_scale_group_size == 64)
+            or layer.input_scale_group_size in (32, 64)
+            or (not layer.use_fused_e8m0_scale and layer.weight_scale_group_size in (32, 64))
         )
         if a_bits == 16:
-            raw_bks: tuple[int, ...] = (64, 128, 256)
+            raw_bks: tuple[int, ...] = (64, 128, 256) if layer.shape_k % 64 == 0 else (32, 64, 128, 256)
         elif layer.use_packed_k_layout:
             raw_bks = (128, 256, 512) if eff_m <= 48 else (128, 256)
         elif needs_a8_bk64:
@@ -657,7 +662,7 @@ class Sm90WgmmaStrategy(BaseMmaStrategy):
                             elif is_moe and bm <= 64 and bn == 512 and wn == 64:
                                 ws_ctas = (1, 2, 3)
                             elif bn == 256 and wn == 32:
-                                ws_ctas = (1,)
+                                ws_ctas = (1, 2) if bm <= 64 else (1,)
                             elif bm <= 64 and bn == 128 and is_h20:
                                 ws_ctas = (1, 2, 3)
                             elif bm <= 128 and (bn <= 128 or (wn == 64 and bm <= 64)):
@@ -720,7 +725,17 @@ class Sm90WgmmaStrategy(BaseMmaStrategy):
         def get_regime_key(cfg: dict[str, Any]) -> tuple:
             ts = eval_ctx.get_tile_static(cfg)
             mode = "warp_spec" if ts.use_ws else ("tma" if ts.use_tma else "plain")
-            return (mode, bool(cfg["use_stream_k"]), ts.bm, ts.bn, ts.bk, eval_ctx.effective_ctas(cfg, ts))
+            return (
+                mode,
+                bool(cfg["use_stream_k"]),
+                ts.bm,
+                ts.bn,
+                ts.bk,
+                ts.wn,
+                ts.wk,
+                eval_ctx.effective_ctas(cfg, ts),
+                ts.cluster_size,
+            )
 
         ranked = self._select_diverse_top_k(
             scored,
@@ -868,10 +883,16 @@ class Sm90WgmmaStrategy(BaseMmaStrategy):
                 if 1 <= next_cta <= max_ws_ctas:
                     stage_opts = range(config["num_stages"], 2, -1) if delta > 0 else (config["num_stages"],)
                     for next_stages in stage_opts:
+                        cta_patch: dict[str, Any] = {
+                            "num_ctas_per_sm": next_cta,
+                            "num_stages": next_stages,
+                        }
+                        if next_cta >= 2 and config.get("producer_registers", 24) > 24:
+                            cta_patch["producer_registers"] = 24
                         resized = validate(
                             self._apply_schedule(
                                 problem,
-                                config | {"num_ctas_per_sm": next_cta, "num_stages": next_stages},
+                                config | cta_patch,
                                 config["use_stream_k"],
                             )
                         )

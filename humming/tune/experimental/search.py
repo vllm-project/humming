@@ -226,17 +226,12 @@ def _worst_padding_probe_m(
     if m_unit >= 64:
         offset = max(16, (offset // 16) * 16)
 
-    mid = (lower + upper) // 2
-    base_k = max(1, mid // m_unit)
-    best_m: int | None = None
-    for k in (base_k, base_k - 1, base_k + 1):
-        if k < 1:
-            continue
+    first_k = max(0, lower // m_unit)
+    for k in (first_k, first_k + 1):
         candidate = k * m_unit + offset
         if lower < candidate < upper:
-            if best_m is None or abs(candidate - mid) < abs(best_m - mid):
-                best_m = candidate
-    return best_m
+            return candidate
+    return None
 
 
 def _get_adaptive_m_step(current_m: int, base_small_step: int, wave_m: float, k_scale: float) -> int:
@@ -248,7 +243,7 @@ def _get_adaptive_m_step(current_m: int, base_small_step: int, wave_m: float, k_
     effective_waves = (current_m / wave_m) * k_scale
     if effective_waves < 1.5:
         wave_step = 32 if current_m < 512 else 64
-    elif effective_waves < 3.0:
+    elif effective_waves < 3.0 or current_m < 512:
         wave_step = 64
     elif effective_waves < 6.0:
         wave_step = 128
@@ -378,12 +373,8 @@ def build_range_grid(
     n_tiles = max(1, math.ceil(shape_n / ref_block_n))
     wave_m = ref_block_m * max(1.0, num_sms / n_tiles)
 
-    if shape_k >= 8192:
-        k_scale = 2.0
-    elif shape_k <= 2048:
-        k_scale = 0.75
-    else:
-        k_scale = 1.0
+    # Keep M-grid resolution independent of large K; block_m padding cliffs depend on M, not K.
+    k_scale = 0.75 if shape_k <= 2048 else 1.0
 
     if options.min_step <= 8:
         points.update(m for m in (1, 2, 4, 8) if min_m <= m <= max_m)
@@ -881,6 +872,14 @@ class Tuner:
         )
         return total_pending
 
+    @staticmethod
+    def _config_m_unit(key: str) -> int:
+        cfg = config_from_key(key)
+        block_shape = cfg.get("block_shape")
+        if not block_shape:
+            return 0
+        return int(block_shape[0]) * int(cfg.get("multi_cast_size_b", 1))
+
     def _coalesce_point_assignments(self, grid_ms: list[int], selected_by_m: dict[int, str]) -> None:
         is_dense = not self.problem.layer_config.num_experts
         prev_key: str | None = None
@@ -890,6 +889,11 @@ class Tuner:
                 prev_key = cur_key
                 continue
             if prev_key is not None and prev_key != cur_key:
+                prev_m_unit = self._config_m_unit(prev_key)
+                cur_m_unit = self._config_m_unit(cur_key)
+                if is_dense and shape_m <= 512 and prev_m_unit > cur_m_unit:
+                    prev_key = cur_key
+                    continue
                 prev_batch = self._timing_batches.get((shape_m, prev_key))
                 cur_batch = self._timing_batches.get((shape_m, cur_key))
                 same_batch = prev_batch is not None and prev_batch == cur_batch
@@ -985,13 +989,21 @@ class Tuner:
                     prev_m is not None and prev_m in updated_ms and selected_by_m[prev_m] == cur_key
                 )
 
-                if interval_size_by_m[shape_m] == 1 and not prev_switched_into_cur:
+                is_dense = not self.problem.layer_config.num_experts
+                is_dense_small_m = is_dense and shape_m <= 64
+                if interval_size_by_m[shape_m] == 1 and not prev_switched_into_cur and not is_dense_small_m:
                     neighbors = set(neighbor_keys_by_m[shape_m])
                     ranked_neighbors = [key for key in ranked if key in neighbors]
                     if ranked_neighbors:
                         best_neighbor = ranked_neighbors[0]
+                        grows_bm_cliff = (
+                            is_dense
+                            and shape_m <= 512
+                            and self._config_m_unit(best_neighbor) > self._config_m_unit(cur_key)
+                        )
                         neighbor_time = self.timings[shape_m, best_neighbor]
-                        if neighbor_time / best_time - 1.0 <= self.options.relative_tolerance:
+                        within_tol = neighbor_time / best_time - 1.0 <= self.options.relative_tolerance
+                        if not grows_bm_cliff and within_tol:
                             selected_by_m[shape_m] = best_neighbor
                             updated_ms.add(shape_m)
                             continue
@@ -1024,10 +1036,15 @@ class Tuner:
             if len(interval_ms) > max_len or (is_dense and upper <= 64):
                 continue
             neighbors: list[str] = []
+            cur_m_unit = self._config_m_unit(cur_key) if (is_dense and upper <= 512) else 0
             if idx > 0:
-                neighbors.append(intervals[idx - 1][2])
+                left_key = intervals[idx - 1][2]
+                if not cur_m_unit or self._config_m_unit(left_key) <= cur_m_unit:
+                    neighbors.append(left_key)
             if idx + 1 < len(intervals):
-                neighbors.append(intervals[idx + 1][2])
+                right_key = intervals[idx + 1][2]
+                if not cur_m_unit or self._config_m_unit(right_key) <= cur_m_unit:
+                    neighbors.append(right_key)
             neighbors = [key for key in dict.fromkeys(neighbors) if key != cur_key]
             valid_neighbors: list[str] = []
             for neighbor_key in neighbors:
@@ -1289,7 +1306,7 @@ class Tuner:
                 dict.fromkeys([seed_key, *self._expand_refinement_keys(self._problem_at(rep_m), seed_key)])
             )
 
-        for interval_index, (lower, upper, winner_key, interval_ms) in enumerate(intervals):
+        for interval_index, (lower, upper, _winner_key, interval_ms) in enumerate(intervals):
             span_ratio = interval_ms[-1] / interval_ms[0]
             if len(interval_ms) <= 1:
                 rep_ms = [upper]
@@ -1304,8 +1321,13 @@ class Tuner:
             for seed_key in interval_seeds[interval_index]:
                 candidate_keys.extend(expanded_cache[(seed_key, upper <= 256)])
             candidate_keys = list(dict.fromkeys(candidate_keys))
-            if len(interval_ms) >= 2 and span_ratio >= 1.5:
-                pad_m = _worst_padding_probe_m(self.problem, config_from_key(winner_key), lower, upper)
+            if upper - lower >= 32 and (
+                not self.problem.layer_config.num_experts or (len(interval_ms) >= 2 and span_ratio >= 1.5)
+            ):
+                # Probe the worst padding cliff across the largest-block_m seed so a runner-up
+                # with a larger block_m cannot steal the interval on an aligned endpoint.
+                largest_seed = max(interval_seeds[interval_index], key=self._config_m_unit)
+                pad_m = _worst_padding_probe_m(self.problem, config_from_key(largest_seed), lower, upper)
                 if pad_m is not None:
                     rep_ms.append(pad_m)
 
@@ -1437,24 +1459,25 @@ class Tuner:
                         continue
                     alt_tiles = math.ceil((cliff_lo + 1) / alt_unit)
                     m_cap = alt_tiles * alt_unit
-                    if not (cliff_lo < m_cap < cliff_hi) or m_cap > 0.90 * winner_padded:
+                    if not (cliff_lo < m_cap < cliff_hi) or m_cap > 0.94 * winner_padded:
                         continue
-                    nearby_times = [
-                        elapsed
+                    nearby_rates = [
+                        elapsed / m_val
                         for m_val, elapsed in measured_by_key[alt_key]
-                        if nearby_lo <= m_val <= nearby_hi
+                        if nearby_lo <= m_val <= nearby_hi and m_val > 0
                     ]
-                    if not nearby_times:
+                    if not nearby_rates:
                         continue
-                    ref_time = min(nearby_times)
+                    ref_rate = min(nearby_rates)
                     prev = best_alt_by_cap.get(m_cap)
-                    if prev is None or ref_time < prev[0]:
-                        best_alt_by_cap[m_cap] = (ref_time, alt_key)
+                    if prev is None or ref_rate < prev[0]:
+                        best_alt_by_cap[m_cap] = (ref_rate, alt_key)
 
                 if not best_alt_by_cap:
                     continue
-                # Prefer up to 2 split points per cliff with the largest padding savings (smallest m_cap).
-                chosen_caps = sorted(best_alt_by_cap.items(), key=lambda item: item[0])[:2]
+                # Prefer up to 3 split points per cliff with the fastest per-row throughput,
+                # so slow tiny-bm configs cannot evict viable medium-bm cliff-covering tiles.
+                chosen_caps = sorted(best_alt_by_cap.items(), key=lambda item: item[1][0])[:3]
                 cliff_probes: list[tuple[int, list[str]]] = []
                 for m_cap, (_, alt_key) in chosen_caps:
                     problem = self._problem_at(m_cap)
@@ -1476,6 +1499,10 @@ class Tuner:
                 split_plans.append((interval_index, cliff_plans))
 
         if not rank_requests:
+            return intervals
+
+        pending_needed = self._estimate_pending_measurements(rank_requests, require_same_batch=True)
+        if self.measurement_count + pending_needed > self.options.max_measurements:
             return intervals
 
         self._rank_many(rank_requests, require_same_batch=True)
@@ -1507,6 +1534,8 @@ class Tuner:
                 if best_split is None:
                     continue
                 m_cap, alt_key, _ = best_split
+                if len(self.probe_ms) >= self.options.max_points and m_cap not in self.probe_ms:
+                    continue
                 if cliff_lo > cursor:
                     split_result.append((cursor, cliff_lo, winner_key, [cliff_lo]))
                 self.probe_ms.add(m_cap)

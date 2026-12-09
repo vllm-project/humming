@@ -28,8 +28,17 @@ class Sm12xMmaStrategy(BaseMmaStrategy):
         a_dtype, b_dtype = layer.a_dtype, layer.b_dtype
         is_a16 = a_dtype in (dtypes.float16, dtypes.bfloat16) and b_dtype.num_bits < 16
         if is_a16:
-            has_valid_gs = not layer.weight_scale_group_size or layer.weight_scale_group_size >= 16
-            return has_valid_gs and not layer.is_block_weight_scale and not layer.is_group_input_scale
+            if layer.is_group_input_scale:
+                return False
+            if layer.weight_scale_group_size and layer.weight_scale_group_size < 16:
+                return False
+            if layer.is_block_weight_scale:
+                return (
+                    not layer.has_zero_point
+                    and layer.weight_scale_group_size_n >= 64
+                    and layer.bs_dtype == dtypes.float32
+                )
+            return True
 
         if a_dtype.num_bits not in (4, 8) or b_dtype.num_bits > a_dtype.num_bits:
             return False
@@ -221,7 +230,7 @@ class Sm12xMmaStrategy(BaseMmaStrategy):
 
         extra_fields: dict[str, Any] = {}
         if use_warp_spec:
-            extra_fields["producer_registers"] = 24 if is_a16 else 40
+            extra_fields["producer_registers"] = 24 if (is_a16 or ctas >= 2) else 40
         if use_tma and is_indexed:
             extra_fields["use_tma_a"] = False
         if use_tma and layer.is_group_input_scale:
@@ -488,10 +497,7 @@ class Sm12xMmaStrategy(BaseMmaStrategy):
         if not bks:
             return []
 
-        is_bw_starved = (
-            device.memory_bandwidth_gbps > 0.0 and (device.memory_bandwidth_gbps / device.num_sms) < 7.0
-        )
-        allow_large_m_mxmma = is_bw_starved and layer.mxmma_supported and eff_m >= 96
+        allow_large_m_mxmma = layer.mxmma_supported and eff_m >= 96
         if allow_large_m_mxmma:
             max_bm = 256
             anchors: tuple[int, ...] = (64, 96, 128, 160, 192, 256)
@@ -617,7 +623,7 @@ class Sm12xMmaStrategy(BaseMmaStrategy):
             if is_moe:
                 eff_cta = eval_ctx.effective_ctas(cfg, ts)
                 return (cfg["block_shape"], bool(cfg["use_stream_k"]), ts.use_ws, ts.use_tma, eff_cta)
-            return (cfg["block_shape"], bool(cfg["use_stream_k"]), ts.use_ws)
+            return (cfg["block_shape"], bool(cfg["use_stream_k"]), ts.use_ws, ts.use_tma)
 
         axis_fn = (
             (lambda cfg: (bool(cfg.get("use_warp_spec", False)), bool(cfg.get("use_tma", False))))
@@ -711,6 +717,8 @@ class Sm12xMmaStrategy(BaseMmaStrategy):
                         "num_stages": next_stages,
                         "raster_group_m": None,
                     }
+                    if is_warp_spec and next_ctas >= 2 and config.get("producer_registers", 24) > 24:
+                        cta_base["producer_registers"] = 24
                     cta_cfg = validate(self._apply_schedule(problem, cta_base, next_sk))
                     if cta_cfg is not None:
                         yield cta_cfg

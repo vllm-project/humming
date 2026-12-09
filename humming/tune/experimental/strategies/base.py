@@ -1063,7 +1063,11 @@ class BaseMmaStrategy(Strategy):
             scale_groups.append(layer.weight_scale_group_size)
         if not scale_groups:
             return True
-        return block_k <= min(scale_groups)
+        min_group = min(scale_groups)
+        min_block_k = 512 // layer.a_dtype.num_bits
+        if min_group < min_block_k:
+            return block_k == min_block_k
+        return block_k <= min_group
 
     @staticmethod
     def _device_hw_specs(
