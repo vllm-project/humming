@@ -165,34 +165,43 @@ __global__ __launch_bounds__(TuningConfig::kThreadsPerTask * TuningConfig::kToke
         static_scale *= __ldg(static_tensor_scales);
 
       auto result = quant_group<Config>(values, scratch + kTransformScratch, static_scale, collected_scale);
-      ScaleStorage<OutputScaleType> group_output_scale{};
-      float token_scale = 0.f;
-      if constexpr (Config::kFusedGroupToken) {
-        float m3_scale = decode_scale<QuantScaleType>(result.scale);
-        float token_maximum = token_group_scale_max<
-            G,
-            V,
-            Config::kThreadsPerTask,
-            kNumWarps,
-            0>(m3_scale, scratch + kTransformScratch);
-        token_scale = token_scale_from_m3_bits(__float_as_uint(token_maximum));
-        float local_scale = token_scale > 0.f ? m3_scale / token_scale : 0.f;
-        group_output_scale = encode_scale<OutputScaleType>(local_scale);
-      } else {
-        group_output_scale = result.scale;
+      if constexpr (Config::kPhase != ProcessInputQuantizationPhase::CollectAbsmax) {
+        PRAGMA_UNROLL
+        for (uint32_t route = 0; route < Config::kOutputsPerToken; route++) {
+          auto write = ProcessInputThreadTask<Config>(ctx, route);
+          if (!write.skip_output) {
+            store_packed<kPackedBytes>(write.template output<TargetType::kBits>(output), result.packed, write.zero_output());
+          }
+        }
       }
-      bool scale_leader;
-      if constexpr (Config::kDynamicTokenMode) {
-        scale_leader = thread.input_col == 0;
-      } else {
-        scale_leader = thread.input_col % G == 0;
-      }
+      if constexpr (Config::kReduce) {
+        ScaleStorage<OutputScaleType> group_output_scale{};
+        float token_scale = 0.f;
+        if constexpr (Config::kFusedGroupToken) {
+          float m3_scale = decode_scale<QuantScaleType>(result.scale);
+          float token_maximum = token_group_scale_max<
+              G,
+              V,
+              Config::kThreadsPerTask,
+              kNumWarps,
+              0>(m3_scale, scratch + kTransformScratch);
+          token_scale = token_scale_from_m3_bits(__float_as_uint(token_maximum));
+          float local_scale = token_scale > 0.f ? m3_scale * reciprocal_power_of_two(token_scale) : 0.f;
+          group_output_scale = encode_scale<OutputScaleType>(local_scale);
+        } else {
+          group_output_scale = result.scale;
+        }
+        bool scale_leader;
+        if constexpr (Config::kDynamicTokenMode) {
+          scale_leader = thread.input_col == 0;
+        } else {
+          scale_leader = thread.input_col % G == 0;
+        }
 
-      PRAGMA_UNROLL
-      for (uint32_t route = 0; route < Config::kOutputsPerToken; route++) {
-        auto write = ProcessInputThreadTask<Config>(ctx, route);
-        if (!write.skip_output) {
-          if constexpr (Config::kReduce) {
+        PRAGMA_UNROLL
+        for (uint32_t route = 0; route < Config::kOutputsPerToken; route++) {
+          auto write = ProcessInputThreadTask<Config>(ctx, route);
+          if (!write.skip_output) {
             if (scale_leader) {
               uint64_t scale_index = write.output_row;
               if constexpr (Config::kDynamicGroupScale) {
@@ -207,9 +216,6 @@ __global__ __launch_bounds__(TuningConfig::kThreadsPerTask * TuningConfig::kToke
             }
             if constexpr (Config::kFusedGroupToken)
               if (thread.input_col == 0) token_scales[write.output_row] = write.zero_output() ? 0.f : token_scale;
-          }
-          if constexpr (Config::kPhase != ProcessInputQuantizationPhase::CollectAbsmax) {
-            store_packed<kPackedBytes>(write.template output<TargetType::kBits>(output), result.packed, write.zero_output());
           }
         }
       }
@@ -280,13 +286,14 @@ __global__ __launch_bounds__(kTokensPerBlock * 32) void finalize_group_token_sca
   maximum = __shfl_sync(0xFFFFFFFFu, maximum, 0);
 #endif
   float token_scale = maximum == 0 ? 0.f : token_scale_from_m3(static_cast<uint16_t>(maximum));
+  float inv_token_scale = token_scale > 0.f ? reciprocal_power_of_two(token_scale) : 0.f;
   PRAGMA_UNROLL
   for (uint32_t route = 0; route < Config::kOutputsPerToken; ++route) {
     auto task = ProcessInputThreadTask<Config>(ctx, route);
     if (!task.skip_output) {
       if (lane == 0) token_scales[task.output_row] = task.zero_output() ? 0.f : token_scale;
       for (uint32_t group = lane; group < kGroupsPerToken; group += 32) {
-        float scale = !task.zero_output() && token_scale > 0.f ? decode_scale<M3BFloat16>(input[source_row * kGroupsPerToken + group]) / token_scale : 0.f;
+        float scale = !task.zero_output() && inv_token_scale > 0.f ? decode_scale<M3BFloat16>(input[source_row * kGroupsPerToken + group]) * inv_token_scale : 0.f;
         uint64_t index = group_scale_index<Config, OutputScaleType>(task.output_row, group, group_scale_stride);
         store_scale<OutputScaleType>(output_scales, index, encode_scale<OutputScaleType>(scale));
       }
