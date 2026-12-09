@@ -290,12 +290,15 @@ class TuningCache:
         if not isinstance(raw_intervals, list) or not raw_intervals:
             return None
         intervals: list[tuple[int, int, dict[str, Any]]] = []
-        for entry in raw_intervals:
-            if not isinstance(entry, dict) or not isinstance(entry.get("config"), dict):
-                return None
-            intervals.append(
-                (int(entry["min_m"]), int(entry["max_m"]), _restore_tuning_config(entry["config"]))
-            )
+        try:
+            for entry in raw_intervals:
+                if not isinstance(entry, dict) or not isinstance(entry.get("config"), dict):
+                    return None
+                intervals.append(
+                    (int(entry["min_m"]), int(entry["max_m"]), _restore_tuning_config(entry["config"]))
+                )
+        except (KeyError, TypeError, ValueError):
+            return None
         return intervals
 
     def save_range(

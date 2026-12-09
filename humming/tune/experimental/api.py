@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import functools
 import math
 import os
 from collections.abc import Mapping
@@ -107,12 +108,14 @@ def _make_synthetic_quantized_inputs(
     num_rows: int,
     use_m_major_input_scale: bool,
     device: torch.device,
-) -> tuple[torch.Tensor, torch.Tensor | None, torch.Tensor | None]:
+    *,
+    include_inputs: bool = True,
+) -> tuple[torch.Tensor | None, torch.Tensor | None, torch.Tensor | None]:
     """Allocate layout-exact synthetic quantized inputs without JIT-compiling process_input."""
     eff_k = layer.shape_k - layer.pad_shape_k
     if layer.a_dtype.num_bits == 16:
         dtype = dtypes.torch_dtype_map[layer.a_dtype]
-        inputs = torch.randn((num_rows, eff_k), device=device, dtype=dtype) * 0.5
+        inputs = torch.randn((num_rows, eff_k), device=device, dtype=dtype) * 0.5 if include_inputs else None
         return inputs, None, None
 
     config = ProcessInputProblemConfig(
@@ -125,15 +128,19 @@ def _make_synthetic_quantized_inputs(
         use_m_major_input_scale=use_m_major_input_scale,
     )
 
-    out_dtype = config.output_torch_dtype
-    if out_dtype in (torch.uint8, torch.int8):
-        # Values in [0, 120) keep packed FP4/INT4/INT8 finite and non-NaN.
-        inputs = torch.randint(0, 120, (num_rows, config.output_row_size), dtype=out_dtype, device=device)
-    elif out_dtype in (torch.float16, torch.bfloat16, torch.float32):
-        inputs = torch.randn((num_rows, config.output_row_size), dtype=out_dtype, device=device) * 0.5
-    else:
-        raw_fp32 = torch.randn((num_rows, config.output_row_size), dtype=torch.float32, device=device) * 0.5
-        inputs = raw_fp32.to(out_dtype)
+    inputs: torch.Tensor | None = None
+    if include_inputs:
+        out_dtype = config.output_torch_dtype
+        if out_dtype in (torch.uint8, torch.int8):
+            # Values in [0, 120) keep packed FP4/INT4/INT8 finite and non-NaN.
+            inputs = torch.randint(0, 120, (num_rows, config.output_row_size), dtype=out_dtype, device=device)
+        elif out_dtype in (torch.float16, torch.bfloat16, torch.float32):
+            inputs = torch.randn((num_rows, config.output_row_size), dtype=out_dtype, device=device) * 0.5
+        else:
+            raw_fp32 = (
+                torch.randn((num_rows, config.output_row_size), dtype=torch.float32, device=device) * 0.5
+            )
+            inputs = raw_fp32.to(out_dtype)
 
     group_scale = None
     if config.quant_mode.has_group_scale:
@@ -257,7 +264,7 @@ def create_layer_benchmark(
     weight_tensors: Mapping[str, torch.Tensor] | None = None,
     samples: int | None = None,
     sleep_cycles: int | None = None,
-    overlap_compile: bool = True,
+    overlap_compile: bool | None = None,
 ) -> CuptiBenchmark:
     """Create a ready-to-use CuptiBenchmark for a layer using zero-sync synthetic tensors."""
     device_index = get_device_index(device)
@@ -277,35 +284,33 @@ def create_layer_benchmark(
 
         num_locks = max(4096, DeviceInfo(device_index).sm_count * 64)
         locks = torch.zeros((num_locks,), dtype=torch.int32, device=torch_device)
-        shared_out_holder = [torch.empty((max(max_m, 1024), eff_n), device=torch_device, dtype=out_dtype)]
-        input_pool_holder: list[tuple[int, torch.Tensor, torch.Tensor | None, torch.Tensor | None] | None] = [
-            None
-        ]
-        max_runtime_cache_entries = 16
-        dense_cache: dict[int, tuple[dict[str, Any], torch.Tensor]] = {}
-        moe_cache: dict[tuple[int, float], dict[str, Any]] = {}
+        shared_out = torch.empty((max(max_m, 1024), eff_n), device=torch_device, dtype=out_dtype)
+        input_pool: tuple[int, torch.Tensor, torch.Tensor | None, torch.Tensor | None] | None = None
         distributions = get_moe_distributions(expert_probability_cv) if is_moe else ()
 
         def get_shared_out(rows: int) -> torch.Tensor:
-            if rows > shared_out_holder[0].shape[0]:
-                shared_out_holder[0] = torch.empty((rows, eff_n), device=torch_device, dtype=out_dtype)
-            return shared_out_holder[0][:rows]
+            nonlocal shared_out
+            if rows > shared_out.shape[0]:
+                shared_out = torch.empty((rows, eff_n), device=torch_device, dtype=out_dtype)
+            return shared_out[:rows]
 
         def get_inputs(
             rows: int, use_m_major: bool
         ) -> tuple[torch.Tensor, torch.Tensor | None, torch.Tensor | None]:
-            pool = input_pool_holder[0]
-            if pool is None or rows > pool[0]:
+            nonlocal input_pool
+            if input_pool is None or rows > input_pool[0]:
                 alloc_rows = max(rows, max_m)
                 inp_p, asc_p, asc2_p = _make_synthetic_quantized_inputs(
                     layer, alloc_rows, False, torch_device
                 )
-                pool = (alloc_rows, inp_p, asc_p, asc2_p)
-                input_pool_holder[0] = pool
-            alloc_rows, inp_p, asc_p, asc2_p = pool
+                assert inp_p is not None
+                input_pool = (alloc_rows, inp_p, asc_p, asc2_p)
+            alloc_rows, inp_p, asc_p, asc2_p = input_pool
             inp = inp_p[:rows]
             if use_m_major:
-                _, asc, asc2 = _make_synthetic_quantized_inputs(layer, rows, True, torch_device)
+                _, asc, asc2 = _make_synthetic_quantized_inputs(
+                    layer, rows, True, torch_device, include_inputs=False
+                )
                 return inp, asc, asc2
             asc = (
                 asc_p[:rows]
@@ -319,24 +324,13 @@ def create_layer_benchmark(
             )
             return inp, asc, asc2
 
+        @functools.lru_cache(maxsize=16)
         def get_dense_runtime(shape_m: int) -> tuple[dict[str, Any], torch.Tensor]:
-            cached = dense_cache.get(shape_m)
-            if cached is not None:
-                return cached
             inp, asc, asc2 = get_inputs(shape_m, compute_config.use_m_major_input_scale)
-            tensors = {"inputs": inp, "input_scale": asc, "input_scale_2": asc2}
-            out = get_shared_out(shape_m)
-            if len(dense_cache) >= max_runtime_cache_entries:
-                dense_cache.pop(next(iter(dense_cache)))
-            dense_cache[shape_m] = (tensors, out)
-            return tensors, out
+            return {"inputs": inp, "input_scale": asc, "input_scale_2": asc2}, get_shared_out(shape_m)
 
+        @functools.lru_cache(maxsize=16)
         def get_moe_runtime(routed_m: int, cv: float) -> dict[str, Any]:
-            cache_key = (routed_m, cv)
-            cached = moe_cache.get(cache_key)
-            if cached is not None:
-                return cached
-
             num_experts = layer.num_experts or 1
             eff_top_k = math.gcd(routed_m, top_k) if routed_m >= top_k else 1
             batch_tokens = max(1, routed_m // eff_top_k)
@@ -344,37 +338,24 @@ def create_layer_benchmark(
             seed = int(routed_m * 31 + round(cv * 100))
             counts_np = _sample_skewed_expert_counts(total_routed, num_experts, cv, seed)
 
+            extra: dict[str, Any] = {}
+            expert_layout: torch.Tensor | None = None
+            valid_shape_m = 0
             if compute_config.gemm_type == GemmType.INDEXED:
-                inp, asc, asc2 = get_inputs(batch_tokens, False)
-                perm_np = np.random.RandomState(seed + 1).permutation(total_routed).astype(np.int32)
-                runtime: dict[str, Any] = {
-                    "eff_top_k": eff_top_k,
-                    "counts_np": counts_np,
-                    "perm_np": perm_np,
-                    "inputs": inp,
-                    "input_scale": asc,
-                    "input_scale_2": asc2,
-                    "expert_layout": None,
-                    "indexed_by_bm": {},
-                    "output_rows": total_routed,
-                    "valid_shape_m": 0,
-                }
+                input_rows, use_m_major, output_rows = batch_tokens, False, total_routed
+                extra["counts_np"] = counts_np
+                extra["perm_np"] = np.random.RandomState(seed + 1).permutation(total_routed).astype(np.int32)
+                extra["indexed_by_bm"] = {}
             elif compute_config.gemm_type == GemmType.GROUPED_CONTIGUOUS:
                 offsets_np = np.empty(num_experts + 1, dtype=np.int64)
                 offsets_np[0] = 0
                 np.cumsum(counts_np, out=offsets_np[1:])
                 expert_layout = torch.from_numpy(offsets_np).to(torch_device, non_blocking=True)
-                inp, asc, asc2 = get_inputs(total_routed, compute_config.use_m_major_input_scale)
-                runtime = {
-                    "eff_top_k": eff_top_k,
-                    "inputs": inp,
-                    "input_scale": asc,
-                    "input_scale_2": asc2,
-                    "expert_layout": expert_layout,
-                    "indexed_by_bm": {},
-                    "output_rows": total_routed,
-                    "valid_shape_m": 0,
-                }
+                input_rows, use_m_major, output_rows = (
+                    total_routed,
+                    compute_config.use_m_major_input_scale,
+                    total_routed,
+                )
             else:
                 max_expert_tokens = int(counts_np.max()) if counts_np.size else 0
                 expert_max = max(64, round_up(max(max_expert_tokens, ceil_div(routed_m, num_experts)), 32))
@@ -382,22 +363,32 @@ def create_layer_benchmark(
                     torch_device, non_blocking=True
                 )
                 grouped_rows = num_experts * expert_max
-                inp, asc, asc2 = get_inputs(grouped_rows, compute_config.use_m_major_input_scale)
-                runtime = {
-                    "eff_top_k": eff_top_k,
-                    "inputs": inp,
-                    "input_scale": asc,
-                    "input_scale_2": asc2,
-                    "expert_layout": expert_layout,
-                    "indexed_by_bm": {},
-                    "output_rows": grouped_rows,
-                    "valid_shape_m": total_routed,
-                }
+                input_rows, use_m_major, output_rows = (
+                    grouped_rows,
+                    compute_config.use_m_major_input_scale,
+                    grouped_rows,
+                )
+                valid_shape_m = total_routed
 
-            if len(moe_cache) >= max_runtime_cache_entries:
-                moe_cache.pop(next(iter(moe_cache)))
-            moe_cache[cache_key] = runtime
-            return runtime
+            inp, asc, asc2 = get_inputs(input_rows, use_m_major)
+            return {
+                "eff_top_k": eff_top_k,
+                "inputs": inp,
+                "input_scale": asc,
+                "input_scale_2": asc2,
+                "expert_layout": expert_layout,
+                "output_rows": output_rows,
+                "valid_shape_m": valid_shape_m,
+                **extra,
+            }
+
+        def prepare_one(config: dict):
+            return HummingKernel.prepare_kernels(
+                layer_str,
+                compute_str,
+                [(0, _UNBOUNDED_UPPER_M, config)],
+                device=device_index,
+            )
 
         def prepare_many(_problem: TuningProblem, configs: list[dict]) -> None:
             try:
@@ -412,41 +403,27 @@ def create_layer_benchmark(
                     raise CandidateRejected(str(exc)) from exc
                 for cfg in configs:
                     try:
-                        HummingKernel.prepare_kernels(
-                            layer_str,
-                            compute_str,
-                            [(0, _UNBOUNDED_UPPER_M, cfg)],
-                            device=device_index,
-                        )
+                        prepare_one(cfg)
                     except Exception:
                         pass
 
         def prepare(problem: TuningProblem, config: dict):
             try:
-                cfg_list = HummingKernel.prepare_kernels(
-                    layer_str,
-                    compute_str,
-                    [(0, _UNBOUNDED_UPPER_M, config)],
-                    device=device_index,
-                )
+                cfg_list = prepare_one(config)
             except Exception as exc:
                 raise CandidateRejected(str(exc)) from exc
 
             if not is_moe:
                 tensors, out = get_dense_runtime(problem.shape_m)
-
-                def run_dense():
-                    ops.launch_kernel(
-                        configs=cfg_list,
-                        outputs=out,
-                        locks=locks,
-                        top_k=1,
-                        **tensors,
-                        **kernel_tensors,
-                    )
-                    return out
-
-                return run_dense
+                return functools.partial(
+                    ops.launch_kernel,
+                    configs=cfg_list,
+                    outputs=out,
+                    locks=locks,
+                    top_k=1,
+                    **tensors,
+                    **kernel_tensors,
+                )
 
             scenarios = []
             block_m = config["block_shape"][0]
@@ -466,35 +443,23 @@ def create_layer_benchmark(
                     sorted_ids = expert_ids = num_tokens_padded = None
                     expert_layout = runtime["expert_layout"]
 
-                def make_moe_runner(
-                    _rt=runtime,
-                    _out=out,
-                    _sids=sorted_ids,
-                    _eids=expert_ids,
-                    _ntp=num_tokens_padded,
-                    _el=expert_layout,
-                ):
-                    def run_moe():
-                        ops.launch_kernel(
-                            configs=cfg_list,
-                            outputs=_out,
-                            locks=locks,
-                            top_k=_rt["eff_top_k"],
-                            inputs=_rt["inputs"],
-                            input_scale=_rt["input_scale"],
-                            input_scale_2=_rt["input_scale_2"],
-                            sorted_ids=_sids,
-                            expert_ids=_eids,
-                            num_tokens_padded=_ntp,
-                            expert_layout=_el,
-                            valid_shape_m=_rt["valid_shape_m"],
-                            **kernel_tensors,
-                        )
-                        return _out
-
-                    return run_moe
-
-                scenarios.append((weight, make_moe_runner()))
+                runner = functools.partial(
+                    ops.launch_kernel,
+                    configs=cfg_list,
+                    outputs=out,
+                    locks=locks,
+                    top_k=runtime["eff_top_k"],
+                    inputs=runtime["inputs"],
+                    input_scale=runtime["input_scale"],
+                    input_scale_2=runtime["input_scale_2"],
+                    sorted_ids=sorted_ids,
+                    expert_ids=expert_ids,
+                    num_tokens_padded=num_tokens_padded,
+                    expert_layout=expert_layout,
+                    valid_shape_m=runtime["valid_shape_m"],
+                    **kernel_tensors,
+                )
+                scenarios.append((weight, runner))
             return scenarios
 
         return CuptiBenchmark(
@@ -520,13 +485,9 @@ def get_tuned_config(
     cache: bool | str | os.PathLike[str] = True,
 ) -> dict[str, Any] | list[tuple[int, int, dict[str, Any]]]:
     """Autotune a single shape_m or full M-range, mirroring get_heuristics_config."""
-    candidate_scale = max(1, (num_candidates + 3) // 4)
-    refine_scale = 1 + max(0, refine_level - 1)
-    max_measurements = 4096 * candidate_scale * refine_scale
     options = SearchOptions(
         candidates_per_strategy=num_candidates,
         refine_level=refine_level,
-        max_measurements=max_measurements,
     )
     device_index = get_device_index(device)
     with torch.cuda.device(device_index):
@@ -540,15 +501,23 @@ def get_tuned_config(
             gemm_type = GemmType.DENSE
         if isinstance(gemm_type, str):
             gemm_type = GemmType(gemm_type)
+        if gemm_type == GemmType.DENSE and layer_config.num_experts:
+            raise ValueError("gemm_type cannot be 'dense' for MoE GEMM")
 
         if use_f16_accum and layer_config.use_block_scaled_mma:
             raise ValueError("block-scaled layers require FP32 accumulation")
+
+        resolved_shape_m: int | None = None
+        if shape_m is not None:
+            if isinstance(shape_m, bool) or not isinstance(shape_m, (int, np.integer)):
+                raise TypeError("shape_m must be an integer or None")
+            resolved_shape_m = int(shape_m)
 
         min_m = 1
         max_m = 65536 if layer_config.num_experts else 8192
 
         profile = get_device_profile(device_index)
-        probe_m = shape_m if isinstance(shape_m, int) else min_m
+        probe_m = resolved_shape_m if resolved_shape_m is not None else min_m
         problem = TuningProblem(
             layer_config=layer_config,
             shape_m=probe_m,
@@ -568,8 +537,8 @@ def get_tuned_config(
             "min_step": options.min_step,
         }
         if tuning_cache is not None:
-            if isinstance(shape_m, int):
-                cached_point = tuning_cache.load_point(problem, shape_m, search_key=search_key)
+            if resolved_shape_m is not None:
+                cached_point = tuning_cache.load_point(problem, resolved_shape_m, search_key=search_key)
                 if cached_point is not None:
                     return cached_point["config"]
             else:
@@ -583,7 +552,7 @@ def get_tuned_config(
             use_batch_invariant=use_batch_invariant,
             use_m_major_input_scale=use_m_major_input_scale,
         )
-        benchmark_max_m = shape_m if isinstance(shape_m, int) else max_m
+        benchmark_max_m = resolved_shape_m if resolved_shape_m is not None else max_m
         benchmark = create_layer_benchmark(
             layer_config,
             compute_config,
@@ -591,8 +560,8 @@ def get_tuned_config(
             device=device_index,
         )
         tuner = Tuner(problem, benchmark, options=options, cache=tuning_cache)
-        if isinstance(shape_m, int):
-            return tuner.tune(shape_m).config
+        if resolved_shape_m is not None:
+            return tuner.tune(resolved_shape_m).config
 
         intervals = tuner.tune_range(min_m, max_m)
         return _extend_final_interval(intervals)

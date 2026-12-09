@@ -36,9 +36,13 @@ def _normalize_prepared_scenarios(prepared: PreparedBenchmark) -> tuple[Weighted
         if not isinstance(item, tuple) or len(item) != 2:
             raise ValueError("each benchmark scenario must be a (weight, callable) pair")
         weight, runner = item
-        if not isinstance(weight, (int, float)) or isinstance(weight, bool):
-            raise ValueError("scenario weight must be a finite positive number")
-        if not math.isfinite(weight) or weight <= 0:
+        is_valid_weight = (
+            isinstance(weight, (int, float))
+            and not isinstance(weight, bool)
+            and math.isfinite(weight)
+            and weight > 0
+        )
+        if not is_valid_weight:
             raise ValueError("scenario weight must be a finite positive number")
         if not callable(runner):
             raise ValueError("scenario runner must be callable")
@@ -61,18 +65,16 @@ def _aggregate_drift_normalized(
     sleep_by_config: dict[int, list[float]] | None = None,
 ) -> dict[int, float]:
     """Cancel common GPU clock drift across samples by per-sample geomean normalization."""
-    if len(config_indices) < 2:
-        return {
-            cfg_idx: _aggregate_sample_times([v for v in values_by_config[cfg_idx] if v > 0])
-            for cfg_idx in config_indices
-        }
-
-    num_samples = len(values_by_config[config_indices[0]])
-    shared_samples = [
-        sample
-        for sample in range(num_samples)
-        if all(values_by_config[cfg_idx][sample] > 0 for cfg_idx in config_indices)
-    ]
+    num_samples = len(values_by_config[config_indices[0]]) if config_indices else 0
+    shared_samples = (
+        [
+            sample
+            for sample in range(num_samples)
+            if all(values_by_config[cfg_idx][sample] > 0 for cfg_idx in config_indices)
+        ]
+        if len(config_indices) >= 2
+        else []
+    )
     if len(shared_samples) < max(2, minimum_samples):
         return {
             cfg_idx: _aggregate_sample_times([v for v in values_by_config[cfg_idx] if v > 0])
@@ -83,45 +85,56 @@ def _aggregate_drift_normalized(
     # (detected via the pre-kernel sleep probe), keeping at least 2 samples.
     if sleep_by_config is not None and len(shared_samples) > 2:
         spread_by_sample: list[tuple[float, int]] = []
+        complete_probe_count = 0
         for sample in shared_samples:
             sleeps = [sleep_by_config[cfg_idx][sample] for cfg_idx in config_indices]
             if all(val > 0 for val in sleeps):
                 spread = max(sleeps) / min(sleeps)
+                complete_probe_count += 1
             else:
-                spread = 1.0
+                spread = math.inf
             spread_by_sample.append((spread, sample))
-        stable_samples = [sample for spread, sample in spread_by_sample if spread <= 1.05]
-        if len(stable_samples) >= 2:
-            shared_samples = stable_samples
-        else:
-            spread_by_sample.sort()
-            keep_count = max(2, len(spread_by_sample) // 2)
-            shared_samples = [sample for _, sample in spread_by_sample[:keep_count]]
+        if complete_probe_count >= 2:
+            stable_samples = [sample for spread, sample in spread_by_sample if spread <= 1.05]
+            if len(stable_samples) >= 2:
+                shared_samples = stable_samples
+            else:
+                spread_by_sample.sort()
+                keep_count = max(2, len(spread_by_sample) // 2)
+                shared_samples = [sample for _, sample in spread_by_sample[:keep_count]]
 
-    scales: dict[int, float] = {}
-    for sample in shared_samples:
-        log_sum = sum(math.log(values_by_config[cfg_idx][sample]) for cfg_idx in config_indices)
-        scales[sample] = math.exp(log_sum / len(config_indices))
-
+    scales = {
+        sample: math.exp(
+            sum(math.log(values_by_config[cfg_idx][sample]) for cfg_idx in config_indices)
+            / len(config_indices)
+        )
+        for sample in shared_samples
+    }
     baseline_scale = statistics.median(scales.values())
-    results: dict[int, float] = {}
-    for cfg_idx in config_indices:
-        normalized = [values_by_config[cfg_idx][sample] / scales[sample] for sample in shared_samples]
-        results[cfg_idx] = _aggregate_sample_times(normalized) * baseline_scale
-    return results
+    return {
+        cfg_idx: _aggregate_sample_times(
+            [
+                values_by_config[cfg_idx][sample] * (baseline_scale / scales[sample])
+                for sample in shared_samples
+            ]
+        )
+        for cfg_idx in config_indices
+    }
 
 
 class CuptiBenchmark:
+    """Measure compiled kernel configurations with CUPTI hardware timestamps."""
+
     def __init__(
         self,
         prepare: Callable[[TuningProblem, dict], PreparedBenchmark],
-        check: Callable[[TuningProblem, dict, object], None] | None = None,
         *,
+        prepare_many: Callable[[TuningProblem, list[dict]], Any] | None = None,
+        check: Callable[[TuningProblem, dict, Any], None] | None = None,
         samples: int | None = None,
-        sleep_cycles: int | None = None,
         eviction_bytes: int | None = None,
-        prepare_many: Callable[[TuningProblem, list[dict]], None] | None = None,
-        max_jobs_per_session: int = 256,
+        sleep_cycles: int | None = None,
+        max_jobs_per_session: int = 128,
         overlap_compile: bool | None = None,
     ):
         # B300 cold-cache UMMA validation showed repeatable power-cap throttling
@@ -147,14 +160,9 @@ class CuptiBenchmark:
         self.prepare_many = prepare_many
         self.check = check
         self._explicit_samples = samples
-        self.samples = 5 if samples is None else samples
         self.sleep_cycles = sleep_cycles
         self.max_jobs_per_session = max_jobs_per_session
         self.overlap_compile = overlap_compile
-        self.last_samples_ms: dict[int, tuple[float, ...]] = {}
-        self.last_scenario_medians_ms: dict[int, tuple[float, ...]] = {}
-        self.last_estimated_clocks_mhz: dict[int, tuple[float | None, ...]] = {}
-        self.missing_sample_count = 0
 
     def __call__(self, problem: TuningProblem, config: dict) -> float:
         result = self.measure_many(problem, [config])[0]
@@ -185,37 +193,55 @@ class CuptiBenchmark:
         }
         return json.dumps(compile_config, sort_keys=True, separators=(",", ":"))
 
+    def _build_compile_plan(
+        self,
+        requests: list[tuple[TuningProblem, list[dict]]],
+    ) -> tuple[
+        dict[tuple[tuple, str], tuple[TuningProblem, dict, float]],
+        dict[int, set[tuple[tuple, str]]],
+        dict[tuple[tuple, str], list[int]],
+    ]:
+        compile_items: dict[tuple[tuple, str], tuple[TuningProblem, dict, float]] = {}
+        request_dependencies: dict[int, set[tuple[tuple, str]]] = {}
+        waiters_by_compile_key: dict[tuple[tuple, str], list[int]] = defaultdict(list)
+        layer_dicts: dict[tuple, dict] = {}
+
+        for request_index, (problem, configs) in enumerate(requests):
+            if not configs:
+                continue
+            group_key = self._compile_group_key(problem)
+            layer_dict = layer_dicts.setdefault(group_key, problem.layer_config.to_dict())
+            dependencies: set[tuple[tuple, str]] = set()
+            for config in configs:
+                compile_key = (group_key, self._compile_config_signature(config))
+                if compile_key not in compile_items:
+                    cost = float(HummingKernel.estimate_compile_cost(layer_dict | config))
+                    compile_items[compile_key] = (problem, config, cost)
+                dependencies.add(compile_key)
+            request_dependencies[request_index] = dependencies
+            for compile_key in dependencies:
+                waiters_by_compile_key[compile_key].append(request_index)
+        return compile_items, request_dependencies, waiters_by_compile_key
+
     def _compile_requests(
         self, requests: list[tuple[TuningProblem, list[dict]]]
     ) -> dict[tuple[tuple, str], CandidateRejected]:
         compile_errors: dict[tuple[tuple, str], CandidateRejected] = {}
         if self.prepare_many is None:
             return compile_errors
-        grouped_problems: dict[tuple, TuningProblem] = {}
-        grouped_configs: dict[tuple, list[dict]] = defaultdict(list)
-        seen_configs: dict[tuple, set[str]] = defaultdict(set)
-        for problem, configs in requests:
-            group_key = self._compile_group_key(problem)
-            grouped_problems.setdefault(group_key, problem)
-            for config in configs:
-                signature = self._compile_config_signature(config)
-                if signature not in seen_configs[group_key]:
-                    seen_configs[group_key].add(signature)
-                    grouped_configs[group_key].append(config)
-        for group_key, configs in grouped_configs.items():
-            if configs:
-                problem = grouped_problems[group_key]
-                layer_dict = problem.layer_config.to_dict()
-                ordered_configs = sorted(
-                    configs,
-                    key=lambda config: HummingKernel.estimate_compile_cost(layer_dict | config),
-                    reverse=True,
-                )
-                try:
-                    self.prepare_many(problem, ordered_configs)
-                except CandidateRejected as error:
-                    for config in ordered_configs:
-                        compile_errors[(group_key, self._compile_config_signature(config))] = error
+        compile_items, _, _ = self._build_compile_plan(requests)
+        grouped: dict[tuple, list[tuple[tuple[tuple, str], TuningProblem, dict, float]]] = defaultdict(list)
+        for compile_key, (problem, config, cost) in compile_items.items():
+            grouped[compile_key[0]].append((compile_key, problem, config, cost))
+        for items in grouped.values():
+            items.sort(key=lambda item: item[3], reverse=True)
+            problem = items[0][1]
+            ordered_configs = [item[2] for item in items]
+            try:
+                self.prepare_many(problem, ordered_configs)
+            except CandidateRejected as error:
+                for compile_key, _, _, _ in items:
+                    compile_errors[compile_key] = error
         return compile_errors
 
     @staticmethod
@@ -227,19 +253,20 @@ class CuptiBenchmark:
         """Schedule heaviest stragglers at t=0 alongside a few fast early-unlock CUBINs."""
         fast_slots = min(6, max(1, max_workers // 3), len(compile_items) // 2)
         request_order = sorted(
-            request_dependencies.keys(),
+            request_dependencies,
             key=lambda idx: max(compile_items[key][2] for key in request_dependencies[idx]),
         )
         fast_keys: list[tuple[tuple, str]] = []
         fast_key_set: set[tuple[tuple, str]] = set()
         for request_index in request_order:
-            ordered_deps = sorted(request_dependencies[request_index], key=lambda key: compile_items[key][2])
-            for compile_key in ordered_deps:
+            for compile_key in sorted(
+                request_dependencies[request_index], key=lambda key: compile_items[key][2]
+            ):
                 if compile_key not in fast_key_set:
                     fast_key_set.add(compile_key)
                     fast_keys.append(compile_key)
-                    if len(fast_keys) >= fast_slots:
-                        break
+                if len(fast_keys) >= fast_slots:
+                    break
             if len(fast_keys) >= fast_slots:
                 break
 
@@ -263,19 +290,18 @@ class CuptiBenchmark:
         jobs: list[tuple[int, tuple[WeightedScenario, ...]]] = []
         for config_index, config in enumerate(configs):
             if compile_errors and group_key is not None:
-                compile_key = (group_key, self._compile_config_signature(config))
-                compile_error = compile_errors.get(compile_key)
+                compile_error = compile_errors.get((group_key, self._compile_config_signature(config)))
                 if compile_error is not None:
                     all_results[request_index][config_index] = compile_error
                     continue
             try:
                 scenarios = _normalize_prepared_scenarios(self.prepare(problem, config))
-                output = scenarios[0][1]()
-                try:
-                    if self.check is not None:
+                if self.check is not None:
+                    output = scenarios[0][1]()
+                    try:
                         self.check(problem, config, output)
-                except AssertionError as error:
-                    raise CandidateRejected(f"correctness check failed: {error}") from error
+                    except AssertionError as error:
+                        raise CandidateRejected(f"correctness check failed: {error}") from error
             except CandidateRejected as error:
                 all_results[request_index][config_index] = error
             else:
@@ -285,8 +311,7 @@ class CuptiBenchmark:
     @staticmethod
     def _estimate_min_kernel_us(problem: TuningProblem) -> float:
         """Lower-bound kernel duration in microseconds from DRAM traffic and Tensor Core FLOPs."""
-        layer = problem.layer_config
-        device = problem.device
+        layer, device = problem.layer_config, problem.device
         shape_n = max(1, layer.shape_n - layer.pad_shape_n)
         shape_k = max(1, layer.shape_k - layer.pad_shape_k)
         bw_gbps = device.memory_bandwidth_gbps if device.memory_bandwidth_gbps > 0.0 else 1000.0
@@ -305,13 +330,13 @@ class CuptiBenchmark:
 
     def _samples_for_request(
         self,
-        problem: TuningProblem | None,
+        problem: TuningProblem,
         jobs: list[tuple[int, tuple[WeightedScenario, ...]]],
     ) -> int:
         if self._explicit_samples is not None:
             return self._explicit_samples
         has_multi_scenario = any(len(scenarios) > 1 for _, scenarios in jobs)
-        is_ultra_short = problem is not None and self._estimate_min_kernel_us(problem) < 25.0
+        is_ultra_short = self._estimate_min_kernel_us(problem) < 25.0
         if has_multi_scenario:
             return 6 if is_ultra_short else 4
         return 9 if is_ultra_short else 5
@@ -322,14 +347,12 @@ class CuptiBenchmark:
         all_results: list[list[float | CandidateRejected]],
         *,
         session: CuptiSession,
-        record_last_samples: bool,
-        requests: list[tuple[TuningProblem, list[dict]]] | None = None,
+        requests: list[tuple[TuningProblem, list[dict]]],
     ) -> None:
         samples_by_request: dict[int, int] = {}
         min_samples_by_request: dict[int, int] = {}
         for request_index, jobs in chunk:
-            problem = requests[request_index][0] if requests is not None else None
-            req_samples = self._samples_for_request(problem, jobs)
+            req_samples = self._samples_for_request(requests[request_index][0], jobs)
             samples_by_request[request_index] = req_samples
             min_samples_by_request[request_index] = (
                 max(1, req_samples - 1) if req_samples <= 3 else max(1, req_samples - 2)
@@ -339,10 +362,9 @@ class CuptiBenchmark:
         # Prime instruction/descriptor caches once per (request, config) outside tags.
         for _, jobs in chunk:
             for _, scenarios in jobs:
-                _, run = scenarios[0]
                 if self.sleep_cycles:
                     torch.cuda._sleep(self.sleep_cycles)
-                run()
+                scenarios[0][1]()
         torch.cuda.synchronize(self.device)
         session.flush()
 
@@ -358,18 +380,16 @@ class CuptiBenchmark:
                         self.eviction_buffer.zero_()
                         key = (request_index, config_index, scenario_index, sample)
                         if self.sleep_cycles:
-                            clock_tag = next_tag_id
+                            clock_tags[key] = next_tag_id
+                            session.push_tag(next_tag_id)
                             next_tag_id += 1
-                            clock_tags[key] = clock_tag
-                            session.push_tag(clock_tag)
                             try:
                                 torch.cuda._sleep(self.sleep_cycles)
                             finally:
                                 session.pop_tag()
-                        kernel_tag = next_tag_id
+                        kernel_tags[key] = next_tag_id
+                        session.push_tag(next_tag_id)
                         next_tag_id += 1
-                        kernel_tags[key] = kernel_tag
-                        session.push_tag(kernel_tag)
                         try:
                             run()
                         finally:
@@ -377,124 +397,87 @@ class CuptiBenchmark:
         torch.cuda.synchronize(self.device)
         measured = session.flush()
 
-        scenario_timings: dict[tuple[int, int, int], list[float]] = {}
-        for request_index, jobs in chunk:
-            req_samples = samples_by_request[request_index]
-            for config_index, scenarios in jobs:
-                for scenario_index in range(len(scenarios)):
-                    scenario_timings[(request_index, config_index, scenario_index)] = [
-                        measured.get(kernel_tags[(request_index, config_index, scenario_index, sample)], 0.0)
-                        for sample in range(req_samples)
-                    ]
-
-        has_sufficient_samples = all(
-            sum(1 for value in values if value > 0) >= min_samples_by_request[req_idx]
-            for (req_idx, _, _), values in scenario_timings.items()
-        )
-        if not has_sufficient_samples:
-            raise RuntimeError(
-                "CUPTI session did not record correlated GPU timestamps for all benchmarked kernels"
-            )
-
         for request_index, jobs in chunk:
             req_samples = samples_by_request[request_index]
             req_min_samples = min_samples_by_request[request_index]
-            config_indices = [config_index for config_index, _ in jobs]
-            num_scenarios = len(jobs[0][1]) if jobs else 0
-            all_same_scenario_count = all(len(scenarios) == num_scenarios for _, scenarios in jobs)
+            max_scenarios = max((len(scenarios) for _, scenarios in jobs), default=0)
+            weighted_sums = {cfg_idx: 0.0 for cfg_idx, _ in jobs}
+            total_weights = {cfg_idx: sum(w for w, _ in scenarios) for cfg_idx, scenarios in jobs}
 
-            scenario_medians_by_config: dict[int, list[float]] = {cfg_idx: [] for cfg_idx in config_indices}
-            if all_same_scenario_count and num_scenarios > 0:
-                for scenario_index in range(num_scenarios):
-                    values_by_config = {
-                        cfg_idx: scenario_timings[(request_index, cfg_idx, scenario_index)]
-                        for cfg_idx in config_indices
+            for scenario_index in range(max_scenarios):
+                active_jobs = [
+                    (cfg_idx, s[scenario_index][0]) for cfg_idx, s in jobs if scenario_index < len(s)
+                ]
+                active_cfgs = [cfg_idx for cfg_idx, _ in active_jobs]
+                values_by_config = {
+                    cfg_idx: [
+                        measured.get(kernel_tags[(request_index, cfg_idx, scenario_index, sample)], 0.0)
+                        for sample in range(req_samples)
+                    ]
+                    for cfg_idx in active_cfgs
+                }
+                has_sufficient = all(
+                    sum(1 for v in vals if v > 0) >= req_min_samples for vals in values_by_config.values()
+                )
+                if not has_sufficient:
+                    raise RuntimeError(
+                        "CUPTI session did not record correlated GPU timestamps for all benchmarked kernels"
+                    )
+                sleep_by_config = (
+                    {
+                        cfg_idx: [
+                            measured.get(clock_tags[(request_index, cfg_idx, scenario_index, sample)], 0.0)
+                            for sample in range(req_samples)
+                        ]
+                        for cfg_idx in active_cfgs
                     }
-                    sleep_by_config = (
-                        {
-                            cfg_idx: [
-                                measured.get(
-                                    clock_tags[(request_index, cfg_idx, scenario_index, sample)],
-                                    0.0,
-                                )
-                                for sample in range(req_samples)
-                            ]
-                            for cfg_idx in config_indices
-                        }
-                        if self.sleep_cycles
-                        else None
-                    )
-                    agg = _aggregate_drift_normalized(
-                        config_indices,
-                        values_by_config,
-                        req_min_samples,
-                        sleep_by_config=sleep_by_config,
-                    )
-                    for cfg_idx in config_indices:
-                        scenario_medians_by_config[cfg_idx].append(agg[cfg_idx])
+                    if self.sleep_cycles
+                    else None
+                )
+                agg = _aggregate_drift_normalized(
+                    active_cfgs, values_by_config, req_min_samples, sleep_by_config=sleep_by_config
+                )
+                for cfg_idx, weight in active_jobs:
+                    weighted_sums[cfg_idx] += weight * agg[cfg_idx]
 
-            for config_index, scenarios in jobs:
-                total_weight = sum(weight for weight, _ in scenarios)
-                weighted_sum = 0.0
-                medians: list[float] = []
-                for scenario_index, (weight, _) in enumerate(scenarios):
-                    values = scenario_timings[(request_index, config_index, scenario_index)]
-                    complete_indices = [sample for sample, value in enumerate(values) if value > 0]
-                    complete_values = [values[sample] for sample in complete_indices]
-                    self.missing_sample_count += req_samples - len(complete_values)
-                    if all_same_scenario_count and scenario_index < len(
-                        scenario_medians_by_config[config_index]
-                    ):
-                        scenario_median = scenario_medians_by_config[config_index][scenario_index]
-                    else:
-                        scenario_median = _aggregate_sample_times(complete_values)
-                    medians.append(scenario_median)
-                    weighted_sum += weight * scenario_median
-                    if record_last_samples and scenario_index == 0:
-                        self.last_samples_ms[config_index] = tuple(complete_values)
-                        clocks = []
-                        for sample in complete_indices:
-                            clock_tag = clock_tags.get((request_index, config_index, scenario_index, sample))
-                            elapsed = measured.get(clock_tag, 0.0) if clock_tag is not None else 0.0
-                            clocks.append(self.sleep_cycles / (elapsed * 1000) if elapsed > 0 else None)
-                        self.last_estimated_clocks_mhz[config_index] = tuple(clocks)
-                if record_last_samples:
-                    self.last_scenario_medians_ms[config_index] = tuple(medians)
-                all_results[request_index][config_index] = weighted_sum / total_weight
+            for cfg_idx, _ in jobs:
+                all_results[request_index][cfg_idx] = weighted_sums[cfg_idx] / total_weights[cfg_idx]
 
-    def _build_overlap_compile_plan(
+    def _measure_ready_queue(
         self,
+        ready_queue: deque[int],
         requests: list[tuple[TuningProblem, list[dict]]],
-    ) -> tuple[
-        dict[tuple[tuple, str], tuple[TuningProblem, dict, float]],
-        dict[int, set[tuple[tuple, str]]],
-        dict[tuple[tuple, str], list[int]],
-    ]:
-        compile_items: dict[tuple[tuple, str], tuple[TuningProblem, dict, float]] = {}
-        request_dependencies: dict[int, set[tuple[tuple, str]]] = {}
-        waiters_by_compile_key: dict[tuple[tuple, str], list[int]] = defaultdict(list)
-        layer_dicts: dict[tuple, dict] = {}
-
-        for request_index, (problem, configs) in enumerate(requests):
-            if not configs:
-                continue
-            group_key = self._compile_group_key(problem)
-            layer_dict = layer_dicts.setdefault(group_key, problem.layer_config.to_dict())
-            dependencies: set[tuple[tuple, str]] = set()
-            for config in configs:
-                compile_key = (group_key, self._compile_config_signature(config))
-                if compile_key not in compile_items:
-                    estimated_cost = float(HummingKernel.estimate_compile_cost(layer_dict | config))
-                    compile_items[compile_key] = (problem, config, estimated_cost)
-                dependencies.add(compile_key)
-            request_dependencies[request_index] = dependencies
-            for compile_key in dependencies:
-                waiters_by_compile_key[compile_key].append(request_index)
-        return compile_items, request_dependencies, waiters_by_compile_key
-
-    def _max_scenarios_per_session(self) -> int:
-        """Pack multi-scenario workloads (e.g. MoE CVs) into full job chunks without bloating traces."""
-        return max(self.max_jobs_per_session, min(self.max_jobs_per_session * 4, 512))
+        all_results: list[list[float | CandidateRejected]],
+        *,
+        session: CuptiSession,
+        compile_errors: dict[tuple[tuple, str], CandidateRejected] | None = None,
+        drain_all: bool = False,
+    ) -> None:
+        max_scenarios = max(self.max_jobs_per_session, min(self.max_jobs_per_session * 4, 512))
+        while ready_queue:
+            chunk: list[tuple[int, list[tuple[int, tuple[WeightedScenario, ...]]]]] = []
+            chunk_jobs = 0
+            chunk_scenarios = 0
+            while ready_queue:
+                next_jobs = len(requests[ready_queue[0]][1])
+                scenarios_per_job = max(1, chunk_scenarios // chunk_jobs) if chunk_jobs else 1
+                exceeds_jobs = chunk_jobs + next_jobs > self.max_jobs_per_session
+                exceeds_scenarios = chunk_scenarios + next_jobs * scenarios_per_job > max_scenarios
+                if chunk and (exceeds_jobs or exceeds_scenarios):
+                    break
+                request_index = ready_queue.popleft()
+                problem, configs = requests[request_index]
+                jobs = self._prepare_request_jobs(
+                    request_index, problem, configs, all_results, compile_errors=compile_errors
+                )
+                if jobs:
+                    chunk.append((request_index, jobs))
+                    chunk_jobs += len(jobs)
+                    chunk_scenarios += sum(len(scenarios) for _, scenarios in jobs)
+            if chunk:
+                self._measure_session_chunk(chunk, all_results, session=session, requests=requests)
+            if not drain_all:
+                break
 
     def _measure_with_overlapped_compile(
         self,
@@ -502,16 +485,10 @@ class CuptiBenchmark:
         all_results: list[list[float | CandidateRejected]],
         session: CuptiSession,
     ) -> bool:
-        """Stream GPU measurement chunks as background CPU compilations finish.
-
-        Returns False when there is too little compilation work to overlap,
-        allowing the caller to use the synchronous path.
-        """
+        """Stream GPU measurement chunks as background CPU compilations finish."""
         assert self.prepare_many is not None
-        compile_items, request_dependencies, waiters_by_compile_key = self._build_overlap_compile_plan(
-            requests
-        )
-        if len(compile_items) <= 1 or not request_dependencies:
+        compile_items, remaining_deps, waiters_by_compile_key = self._build_compile_plan(requests)
+        if len(compile_items) <= 1 or not remaining_deps:
             return False
 
         build_workers = get_parallel_build_workers()
@@ -519,7 +496,7 @@ class CuptiBenchmark:
         if cpu_count > 2:
             build_workers = min(build_workers, cpu_count - 1)
         max_workers = max(1, min(len(compile_items), build_workers))
-        ordered_keys = self._order_compile_keys_for_overlap(compile_items, request_dependencies, max_workers)
+        ordered_keys = self._order_compile_keys_for_overlap(compile_items, remaining_deps, max_workers)
 
         prepare_many = self.prepare_many
         device_index = self.device.index
@@ -530,9 +507,6 @@ class CuptiBenchmark:
                 prepare_many(problem_rep, [config_rep])
 
         compile_errors: dict[tuple[tuple, str], CandidateRejected] = {}
-        remaining_dependencies = {
-            request_index: set(dependencies) for request_index, dependencies in request_dependencies.items()
-        }
         ready_queue: deque[int] = deque()
 
         with ThreadPoolExecutor(max_workers=max_workers) as executor:
@@ -543,12 +517,7 @@ class CuptiBenchmark:
             def drain_completed(wait_timeout: float | None) -> int:
                 if not in_flight:
                     return 0
-                if wait_timeout is None:
-                    wait(in_flight.keys(), return_when=FIRST_COMPLETED)
-                elif wait_timeout > 0:
-                    wait(in_flight.keys(), timeout=wait_timeout, return_when=FIRST_COMPLETED)
-
-                done_futures = [future for future in in_flight if future.done()]
+                done_futures, _ = wait(in_flight, timeout=wait_timeout, return_when=FIRST_COMPLETED)
                 newly_ready: list[int] = []
                 for future in done_futures:
                     compile_key = in_flight.pop(future)
@@ -557,14 +526,13 @@ class CuptiBenchmark:
                     except CandidateRejected as error:
                         compile_errors[compile_key] = error
                     for request_index in waiters_by_compile_key[compile_key]:
-                        remaining_dependencies[request_index].discard(compile_key)
-                        if not remaining_dependencies[request_index]:
+                        remaining_deps[request_index].discard(compile_key)
+                        if not remaining_deps[request_index]:
                             newly_ready.append(request_index)
                 newly_ready.sort()
                 ready_queue.extend(newly_ready)
                 return len(done_futures)
 
-            max_scenarios_per_session = self._max_scenarios_per_session()
             try:
                 while in_flight or ready_queue:
                     drain_completed(wait_timeout=0.0)
@@ -574,49 +542,23 @@ class CuptiBenchmark:
 
                     # Wait up to 20ms to coalesce fast warm-cache completions into
                     # full CUPTI chunks without stalling cold-cache GPU overlap.
-                    ready_jobs = sum(len(requests[request_index][1]) for request_index in ready_queue)
+                    ready_jobs = sum(len(requests[idx][1]) for idx in ready_queue)
                     if in_flight and ready_jobs < self.max_jobs_per_session:
                         deadline = time.monotonic() + 0.02
                         while in_flight and ready_jobs < self.max_jobs_per_session:
                             remaining = deadline - time.monotonic()
                             if remaining <= 0 or drain_completed(wait_timeout=remaining) == 0:
                                 break
-                            ready_jobs = sum(len(requests[request_index][1]) for request_index in ready_queue)
+                            ready_jobs = sum(len(requests[idx][1]) for idx in ready_queue)
 
-                    chunk: list[tuple[int, list[tuple[int, tuple[WeightedScenario, ...]]]]] = []
-                    chunk_job_count = 0
-                    chunk_scenario_count = 0
-                    while ready_queue:
-                        next_index = ready_queue[0]
-                        next_job_count = len(requests[next_index][1])
-                        scenarios_per_job = (
-                            max(1, chunk_scenario_count // chunk_job_count) if chunk_job_count else 1
-                        )
-                        estimated_next_scenarios = next_job_count * scenarios_per_job
-                        exceeds_jobs = chunk_job_count + next_job_count > self.max_jobs_per_session
-                        exceeds_scenarios = (
-                            chunk_scenario_count + estimated_next_scenarios > max_scenarios_per_session
-                        )
-                        if chunk and (exceeds_jobs or exceeds_scenarios):
-                            break
-                        request_index = ready_queue.popleft()
-                        problem, configs = requests[request_index]
-                        jobs = self._prepare_request_jobs(
-                            request_index, problem, configs, all_results, compile_errors=compile_errors
-                        )
-                        if jobs:
-                            chunk.append((request_index, jobs))
-                            chunk_job_count += len(jobs)
-                            chunk_scenario_count += sum(len(scenarios) for _, scenarios in jobs)
-
-                    if chunk:
-                        self._measure_session_chunk(
-                            chunk,
-                            all_results,
-                            session=session,
-                            record_last_samples=False,
-                            requests=requests,
-                        )
+                    self._measure_ready_queue(
+                        ready_queue,
+                        requests,
+                        all_results,
+                        session=session,
+                        compile_errors=compile_errors,
+                        drain_all=False,
+                    )
             except BaseException:
                 for pending_future in in_flight:
                     pending_future.cancel()
@@ -630,56 +572,19 @@ class CuptiBenchmark:
         all_results: list[list[float | CandidateRejected]] = [
             [CandidateRejected("not measured") for _ in configs] for _, configs in requests
         ]
-        self.last_samples_ms = {}
-        self.last_scenario_medians_ms = {}
-        self.last_estimated_clocks_mhz = {}
-
         with torch.cuda.device(self.device), CuptiSession() as session:
             can_overlap = self.overlap_compile and self.prepare_many is not None and len(requests) > 1
             if can_overlap and self._measure_with_overlapped_compile(requests, all_results, session):
                 return all_results
 
             compile_errors = self._compile_requests(requests)
-
-            prepared_requests: list[tuple[int, list[tuple[int, tuple[WeightedScenario, ...]]]]] = []
-            for request_index, (problem, configs) in enumerate(requests):
-                jobs = self._prepare_request_jobs(
-                    request_index, problem, configs, all_results, compile_errors=compile_errors
-                )
-                if jobs:
-                    prepared_requests.append((request_index, jobs))
-
-            if not prepared_requests:
-                return all_results
-
-            max_scenarios_per_session = self._max_scenarios_per_session()
-            chunks: list[list[tuple[int, list[tuple[int, tuple[WeightedScenario, ...]]]]]] = []
-            current_chunk: list[tuple[int, list[tuple[int, tuple[WeightedScenario, ...]]]]] = []
-            current_job_count = 0
-            current_scenario_count = 0
-            for item in prepared_requests:
-                job_count = len(item[1])
-                scenario_count = sum(len(scenarios) for _, scenarios in item[1])
-                exceeds_jobs = current_job_count + job_count > self.max_jobs_per_session
-                exceeds_scenarios = current_scenario_count + scenario_count > max_scenarios_per_session
-                if current_chunk and (exceeds_jobs or exceeds_scenarios):
-                    chunks.append(current_chunk)
-                    current_chunk = []
-                    current_job_count = 0
-                    current_scenario_count = 0
-                current_chunk.append(item)
-                current_job_count += job_count
-                current_scenario_count += scenario_count
-            if current_chunk:
-                chunks.append(current_chunk)
-
-            record_last_samples = len(requests) == 1
-            for chunk in chunks:
-                self._measure_session_chunk(
-                    chunk,
-                    all_results,
-                    session=session,
-                    record_last_samples=record_last_samples,
-                    requests=requests,
-                )
+            ready_queue = deque(range(len(requests)))
+            self._measure_ready_queue(
+                ready_queue,
+                requests,
+                all_results,
+                session=session,
+                compile_errors=compile_errors,
+                drain_all=True,
+            )
         return all_results

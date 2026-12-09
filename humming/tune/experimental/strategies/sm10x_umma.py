@@ -267,7 +267,7 @@ class Sm10xUmmaStrategy(BaseMmaStrategy):
         )
         is_moe = self._is_moe(problem)
         if is_moe and layer.use_raw_weight:
-            default_chunk_rows = 32 if (cta_group == 2 or bm >= 32) else 0
+            default_chunk_rows = 32 if bm >= 32 else 0
         else:
             default_chunk_rows = 32 if (cta_group == 2 or bm > 32) else 0
         resolved_chunk_rows = default_chunk_rows if output_chunk_rows is None else output_chunk_rows

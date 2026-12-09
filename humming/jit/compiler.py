@@ -341,6 +341,46 @@ def _get_worker_idle_timeout() -> float:
         return _DEFAULT_NVRTC_WORKER_IDLE_TIMEOUT_SECONDS
 
 
+def _is_pid_alive(pid: int) -> bool:
+    if pid <= 0:
+        return False
+    if os.name == "nt":
+        return True
+    try:
+        os.kill(pid, 0)
+    except ProcessLookupError:
+        return False
+    except PermissionError:
+        return True
+    except OSError:
+        return True
+    return True
+
+
+def _cleanup_stale_nvrtc_pch_dirs() -> None:
+    """Remove orphaned nvrtc_pch/p<pid>_w* directories left behind by killed processes."""
+    pch_root = Path(jit_utils.get_humming_tmp_dir()) / "nvrtc_pch"
+    if not pch_root.is_dir():
+        return
+    current_pid = os.getpid()
+    try:
+        entries = list(pch_root.iterdir())
+    except OSError:
+        return
+    for entry in entries:
+        if not entry.is_dir():
+            continue
+        name = entry.name
+        if not name.startswith("p") or "_w" not in name:
+            continue
+        pid_str = name[1:].split("_w", 1)[0]
+        if not pid_str.isdigit():
+            continue
+        pid = int(pid_str)
+        if pid != current_pid and not _is_pid_alive(pid):
+            shutil.rmtree(entry, ignore_errors=True)
+
+
 class _NvrtcWorker:
     """Persistent nvrtc_compile --worker process reusing libnvrtc and its PCH heap."""
 
@@ -452,6 +492,7 @@ class _NvrtcWorkerPool:
         self._idle_timeout = idle_timeout
         self._reap_timer: threading.Timer | None = None
         self._reap_deadline: float | None = None
+        self._cleaned_stale_pch_pid: int | None = None
 
     def _get_idle_timeout(self) -> float:
         if self._idle_timeout is not None:
@@ -514,8 +555,13 @@ class _NvrtcWorkerPool:
     def _acquire(
         self, binary_path: str, nvrtc_lib_path: str, pch_key: str | None
     ) -> tuple[_NvrtcWorker, bool]:
-        pool_key = (os.getpid(), binary_path, nvrtc_lib_path)
+        current_pid = os.getpid()
+        should_clean_stale = False
+        pool_key = (current_pid, binary_path, nvrtc_lib_path)
         with self._lock:
+            if self._cleaned_stale_pch_pid != current_pid:
+                self._cleaned_stale_pch_pid = current_pid
+                should_clean_stale = True
             workers = self._idle.get(pool_key)
             if workers:
                 # Prefer an idle worker whose active PCH already matches this compile job.
@@ -531,6 +577,8 @@ class _NvrtcWorkerPool:
                     if worker.is_alive():
                         return worker, True
                     worker.close()
+        if should_clean_stale:
+            _cleanup_stale_nvrtc_pch_dirs()
         return _NvrtcWorker(binary_path, nvrtc_lib_path, _allocate_worker_id()), False
 
     def _release(self, worker: _NvrtcWorker) -> None:

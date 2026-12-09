@@ -570,20 +570,23 @@ class TmaMmaStrategy(BaseMmaStrategy):
         batch_invariant: bool,
     ) -> list[tuple[int, int, int]]:
         a_bits = problem.layer_config.a_dtype.num_bits
+        min_warp_m = 16 if problem.layer_config.a_dtype.is_floating_point_type and a_bits < 16 else 8
         half_k = bk // 2
         can_split_k = not batch_invariant and half_k >= base_k
 
         warps: list[tuple[int, int, int]] = []
         if bn == 256:
             if bm >= 192:
-                warps.append((bm // 2, 64, bk))
+                if bm % (2 * min_warp_m) == 0:
+                    warps.append((bm // 2, 64, bk))
             elif bm == 128:
                 warps.extend([(64, 64, bk), (128, 32, bk)])
             else:
                 warps.extend([(bm, 32, bk), (bm, 64, bk)])
         elif bn == 128:
             if bm >= 192:
-                warps.append((bm // 2, 32, bk))
+                if bm % (2 * min_warp_m) == 0:
+                    warps.append((bm // 2, 32, bk))
             elif bm == 128:
                 warps.extend([(128, 32, bk), (64, 32, bk)])
                 if a_bits < 16:
