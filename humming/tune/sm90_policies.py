@@ -490,7 +490,10 @@ def get_overlap_config(
     is_masked = gemm_type == GemmType.GROUPED_MASKED
     is_a16 = layer.a_dtype.num_bits == 16
     is_unpacked_a8 = layer.a_dtype.num_bits == 8 and not use_wgmma_ss and not layer.use_packed_k_layout
-    can_overlap_a16 = is_a16 and not is_dense and (not is_h20 or is_masked) and layer.b_dtype.num_bits < 16
+    has_large_masked_a16 = not (is_h20 and is_masked) or shape_m > layer.num_experts * 32
+    is_supported_a16_moe = is_a16 and not is_dense and (not is_h20 or is_masked)
+    can_overlap_a16 = is_supported_a16_moe and has_large_masked_a16 and layer.b_dtype.num_bits < 16
+    use_h20_two_cta = is_h20 and is_unpacked_a8 and not layer.is_group_input_scale and (is_dense or is_masked)
     can_overlap_packed = layer.use_packed_k_layout and not is_h20 and (not is_dense or shape_m <= 64)
     can_overlap_block = use_wgmma_ss and layer.is_block_weight_scale and not is_dense and not is_h20
     can_overlap_small_ss = use_wgmma_ss and is_dense and not is_h20 and shape_m <= 64
@@ -512,10 +515,13 @@ def get_overlap_config(
     num_stages = 4
     if layer.use_packed_k_layout and layer.is_group_input_scale and layer.shape_k <= 512:
         num_stages = min(4, max(3, layer.shape_k // block_k))
-    if is_dense and shape_m <= (64 if is_h20 else 32):
+    if is_dense and shape_m < 32:
         return None
-    if is_dense and shape_m <= 64 and layer.shape_k > 1024:
-        return None
+    if not use_h20_two_cta:
+        if is_dense and shape_m <= (64 if is_h20 else 32):
+            return None
+        if is_dense and shape_m <= 64 and layer.shape_k > 1024:
+            return None
 
     has_separate_group_scales = layer.is_group_input_scale and not layer.use_fused_e8m0_scale
     has_long_narrow_reduction = layer.shape_k > 4096 and layer.shape_n <= 1024
@@ -543,9 +549,14 @@ def get_overlap_config(
             continue
         if has_separate_group_scales and has_long_narrow_reduction and block_n == 256:
             continue
-        warp_n = max(32 if is_a16 or (is_dense and shape_m <= 64) else 16, block_n // 8)
+        if use_h20_two_cta and is_dense and block_n == 256:
+            continue
+        if use_h20_two_cta:
+            warp_n = block_n // 4
+        else:
+            warp_n = max(32 if is_a16 or (is_dense and shape_m <= 64) else 16, block_n // 8)
         if is_dense:
-            max_m = 96 if is_h20 else 176
+            max_m = 64 if use_h20_two_cta else (96 if is_h20 else 176)
             if layer.is_group_input_scale:
                 max_m = min(max_m, 96 if layer.input_scale_group_size < block_k else 128)
             if block_n == 256:
@@ -556,23 +567,29 @@ def get_overlap_config(
                 max_m = 176
             if can_overlap_packed:
                 max_m = 160 if block_n == 128 else (96 if has_short_k_moe else 48)
-            if can_widen_unpacked:
+            if can_widen_unpacked and not use_h20_two_cta:
                 max_m = 176 if block_n == 128 else 128
                 if gemm_type == GemmType.INDEXED:
                     max_m = min(max_m, 160)
             if is_h20 and gemm_type == GemmType.INDEXED and layer.a_dtype.is_integer_type:
                 max_m = 32
+            if use_h20_two_cta and is_masked:
+                max_masked_m = max(16, math.ceil(shape_m / layer.num_experts / 8) * 8)
+                if layer.a_dtype.is_integer_type and max_masked_m > 32 and max_masked_m % 16:
+                    max_masked_m = math.ceil(max_masked_m / 16) * 16
+                max_m = min(max_m, max_masked_m)
         for block_m in range(16, max_m + 1, 8):
             if layer.a_dtype.is_integer_type and block_m > 32 and block_m % 16:
                 continue
             use_indexed_overlap = gemm_type == GemmType.INDEXED and block_m <= 32
             use_indexed_overlap &= is_unpacked_a8 or can_overlap_packed
+            config_stages = 3 if use_h20_two_cta and block_n == 256 else num_stages
             config = {
                 "mma_type": MmaType.WGMMA.value,
                 "block_shape": (block_m, block_n, block_k),
                 "warp_shape": (block_m, warp_n, block_k),
-                "num_stages": num_stages,
-                "num_ctas_per_sm": 2 if use_indexed_overlap else 1,
+                "num_stages": config_stages,
+                "num_ctas_per_sm": 2 if use_indexed_overlap or use_h20_two_cta else 1,
                 "use_warp_spec": True,
                 "use_tma": True,
                 "use_stream_k": False,
@@ -594,7 +611,7 @@ def get_overlap_config(
                 layer,
                 config["block_shape"],
                 gemm_type,
-                num_stages,
+                config_stages,
                 warp_shape=config["warp_shape"],
                 smem_reuse_mode="none",
                 use_tma=True,
@@ -608,10 +625,19 @@ def get_overlap_config(
                 ((rows + block_m - 1) // block_m).sum(axis=1) * (layer.shape_n // block_n)
                 for rows in distributions
             ]
+            resident_ctas = config["num_ctas_per_sm"]
             has_short_grid = is_dense and tiles[0].mean() < num_sms * 2 / 3
+            raw_dense_waves = tiles[0].mean() / (num_sms * resident_ctas)
+            wave_limit = 0.95 if use_h20_two_cta else 0.85
+            has_dense_wave_tail = (
+                is_dense and raw_dense_waves > 0 and raw_dense_waves / math.ceil(raw_dense_waves) < wave_limit
+            )
+            use_h20_dense_stream_k = is_h20 and is_dense and layer.shape_k >= 2048 and has_dense_wave_tail
             # A few K iterations leave Stream-K fixups nothing to amortize.
             use_moe_stream_k = not is_dense and not has_short_k_moe
-            config["use_stream_k"] = bool(use_moe_stream_k or (has_short_grid and layer.shape_k >= 2048))
+            config["use_stream_k"] = bool(
+                use_moe_stream_k or (has_short_grid and layer.shape_k >= 2048) or use_h20_dense_stream_k
+            )
             wide_efficiency = 1.1 if block_n == 256 else 1.0
             can_widen_indexed = can_widen_unpacked or has_short_k_moe
             if gemm_type == GemmType.INDEXED and can_widen_indexed and block_n == 256:
@@ -620,11 +646,11 @@ def get_overlap_config(
             has_weight_conversion_cost = layer.shape_k > 4096 or has_grouped_weight_conversion
             weight_cost = 64 if not is_h20 and has_weight_conversion_cost else 32
             tile_cost = (block_m + weight_cost) * block_n / 128 / wide_efficiency
-            resident_ctas = config["num_ctas_per_sm"]
             waves = [np.ceil(count / (num_sms * resident_ctas)).mean() * resident_ctas for count in tiles]
             if is_dense and config["use_stream_k"]:
-                waves = [max(0.65, count.mean() / num_sms) for count in tiles]
-                tile_cost *= 1.15
+                min_wave = 0.4 if use_h20_two_cta else 0.65
+                waves = [max(min_wave, count.mean() / num_sms) for count in tiles]
+                tile_cost *= 1.05 if use_h20_two_cta and not has_short_grid else 1.15
             configs.append(config)
             costs.append([wave * tile_cost for wave in waves])
     if not configs:
@@ -1359,8 +1385,6 @@ def get_packed_wna8_config(
     """Select packed weight tiles from routing work and SM90 resources."""
     if not layer_config.use_packed_k_layout:
         return None
-    if is_h20 and gemm_type == GemmType.DENSE and not layer_config.use_fused_e8m0_scale:
-        return None
     if use_f16_accum or use_batch_invariant:
         return None
     if layer_config.shape_n % 128 or layer_config.shape_k % 128:
@@ -1373,19 +1397,33 @@ def get_packed_wna8_config(
         alignment = 16 if layer_config.a_dtype.is_integer_type else 8
         block_m = math.ceil(block_m / alignment) * alignment
         tiles = math.ceil(shape_m / block_m) * (layer_config.shape_n // 128)
-        can_split_k = not is_h20 and shape_m >= 32 and layer_config.shape_k >= 2048
-        if can_split_k and tiles < current_device.sm_count * 2 / 3:
-            return {
+        can_split_k = shape_m >= 32 and layer_config.shape_k >= 2048
+        split_k_tile_limit = current_device.sm_count if is_h20 else current_device.sm_count * 2 / 3
+        if can_split_k and tiles < split_k_tile_limit:
+            use_two_cta_small_m = is_h20 and block_m <= 32
+            config = {
                 "mma_type": MmaType.WGMMA.value,
                 "block_shape": (block_m, 128, 128),
-                "warp_shape": (block_m, 16, 128),
+                "warp_shape": (block_m, 32 if use_two_cta_small_m else 16, 128),
                 "num_stages": 4,
-                "num_ctas_per_sm": 1,
+                "num_ctas_per_sm": 2 if use_two_cta_small_m else 1,
                 "use_tma": True,
                 "use_warp_spec": True,
                 "use_stream_k": True,
                 "wgmma_split_issue_wait": True,
             }
+            if is_h20:
+                config["wgmma_use_late_as"] = layer_config.is_group_input_scale
+                fitted = fit_sm90_tile(
+                    layer_config,
+                    config,
+                    gemm_type=gemm_type,
+                    use_m_major_input_scale=use_m_major_input_scale,
+                )
+                if fitted == config:
+                    return config
+            else:
+                return config
         if shape_m <= 64:
             return None
 
@@ -1507,7 +1545,15 @@ def get_packed_wna8_config(
             return None
         if is_h20 and block_m == 8 and block_n == 256:
             return None
-        if gemm_type == GemmType.DENSE or not layer_config.use_fused_e8m0_scale:
+        if is_h20 and gemm_type == GemmType.DENSE and layer_config.shape_k >= 2048:
+            m_tiles = math.ceil(shape_m / block_m)
+            dense_tiles = m_tiles * (layer_config.shape_n // block_n)
+            raw_dense_waves = dense_tiles / (num_sms * best_config["num_ctas_per_sm"])
+            if raw_dense_waves / math.ceil(raw_dense_waves) < 0.85:
+                best_config["use_stream_k"] = True
+        needs_min_grid = gemm_type == GemmType.DENSE or not layer_config.use_fused_e8m0_scale
+        has_h20_dense_stream_k = is_h20 and gemm_type == GemmType.DENSE and best_config["use_stream_k"]
+        if needs_min_grid and not has_h20_dense_stream_k:
             m_tiles = ((counts + block_m - 1) // block_m).sum(axis=1)
             tiles = m_tiles * (layer_config.shape_n // block_n)
             resident_ctas = 1 if layer_config.use_fused_e8m0_scale else best_config["num_ctas_per_sm"]
