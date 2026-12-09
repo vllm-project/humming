@@ -81,6 +81,16 @@ class Sm75Sm8xMmaStrategy(BaseMmaStrategy):
 
         if layer.b_dtype.num_bits > a_dtype.num_bits:
             return False
+        if layer.b_dtype in (dtypes.float4e0m3, dtypes.float8e3m4):
+            return False
+        if a_dtype.is_floating_point_type and layer.b_dtype.is_integer_type and layer.b_dtype.num_bits == 8:
+            return False
+        if (
+            a_dtype.is_integer_type
+            and layer.b_dtype.is_floating_point_type
+            and not layer.use_fused_e8m0_scale
+        ):
+            return False
         if layer.has_zero_point and layer.is_fp_zero_point:
             return False
 

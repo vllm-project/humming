@@ -463,12 +463,18 @@ class BaseMmaStrategy(Strategy):
         return finalized
 
     @staticmethod
-    def _tile_base_key(config: dict[str, Any]) -> tuple:
+    def _normalize_mma_type(raw: Any) -> str:
+        if isinstance(raw, MmaType):
+            return raw.value
+        return str(raw)
+
+    @classmethod
+    def _tile_base_key(cls, config: dict[str, Any]) -> tuple:
         num_stages = config["num_stages"]
         producer_unroll = config.get("producer_stage_unroll")
         consumer_unroll = config.get("consumer_stage_unroll")
         return (
-            config.get("mma_type", "mma"),
+            cls._normalize_mma_type(config.get("mma_type", "mma")),
             config["block_shape"],
             config["warp_shape"],
             config["num_ctas_per_sm"],
@@ -512,7 +518,7 @@ class BaseMmaStrategy(Strategy):
         wm, wn, wk = template["warp_shape"]
         ctas = template["num_ctas_per_sm"]
         stages = template["num_stages"]
-        mma_type = template.get("mma_type", "mma")
+        mma_type = cls._normalize_mma_type(template.get("mma_type", "mma"))
         use_ws = bool(template.get("use_warp_spec", False))
         use_tma = bool(template.get("use_tma", False))
         use_tma_c = bool(template.get("use_tma_c", False))
@@ -685,9 +691,12 @@ class BaseMmaStrategy(Strategy):
             tuning = TuningConfig(**dict(config_items))
         except Exception:
             return False
+        num_threads = tuning.num_threads
+        if tuning.mma_type == MmaType.UMMA:
+            dequant_threads = 0 if layer.use_raw_weight else 128 * tuning.umma_num_dequant_warpgroups
+            num_threads = 256 + dequant_threads
         exceeds_threads = (
-            tuning.num_threads > 1024
-            or tuning.num_threads * tuning.num_ctas_per_sm > device.max_threads_per_sm
+            num_threads > 1024 or num_threads * tuning.num_ctas_per_sm > device.max_threads_per_sm
         )
         if exceeds_threads:
             return False
@@ -1067,7 +1076,9 @@ class BaseMmaStrategy(Strategy):
         min_block_k = 512 // layer.a_dtype.num_bits
         if min_group < min_block_k:
             return block_k == min_block_k
-        return block_k <= min_group
+        if min_group <= 4 * min_block_k:
+            return block_k >= min_group and block_k % min_group == 0
+        return block_k == min_block_k
 
     @staticmethod
     def _device_hw_specs(

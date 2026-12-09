@@ -4,6 +4,7 @@ from typing import Any, ClassVar
 
 from humming import dtypes
 from humming.config import GemmType, MmaType
+from humming.config.mma import supports_undocumented_fp_dtypes
 from humming.tune import can_load_row_major_input_scale_with_tma
 from humming.tune.candidate import TuningProblem
 from humming.tune.experimental.strategies.base import BaseMmaStrategy, _ProblemEvalContext, _TileStatic
@@ -31,6 +32,11 @@ class Sm10xUmmaStrategy(BaseMmaStrategy):
         if b_dtype.num_bits > 8 or b_dtype.num_bits > a_dtype.num_bits:
             return False
         if layer.has_zero_point and layer.is_fp_zero_point and a_dtype.num_bits != 16:
+            return False
+        if layer.is_block_weight_scale and layer.has_zero_point:
+            return False
+        has_undoc_fp = dtypes.float8e3m4 in (a_dtype, b_dtype) or dtypes.float4e0m3 in (a_dtype, b_dtype)
+        if has_undoc_fp and not supports_undocumented_fp_dtypes(problem.device.sm_version):
             return False
         if layer.shape_n % 128 != 0 or layer.shape_k % (512 // a_dtype.num_bits) != 0:
             return False
@@ -121,10 +127,15 @@ class Sm10xUmmaStrategy(BaseMmaStrategy):
         if self._uses_forbidden_indexed_tma(problem, config):
             return False
         if config.get("umma_split_async_loads", False):
+            use_tma = bool(config.get("use_tma", False))
             has_valid_split_async = (
                 layer.supports_umma_split_async_loads
-                and not config.get("use_tma_a", config.get("use_tma", False))
-                and bool(config.get("use_tma", False))
+                and not layer.is_block_weight_scale
+                and use_tma
+                and not config.get("use_tma_a", use_tma)
+                and bool(config.get("use_tma_b", use_tma))
+                and (not layer.is_group_weight_scale or bool(config.get("use_tma_bs", use_tma)))
+                and (not layer.has_zero_point or bool(config.get("use_tma_bzp", use_tma)))
                 and not (layer.has_zero_point and layer.is_fp_zero_point and bn > 256)
             )
             if not has_valid_split_async:
@@ -788,7 +799,11 @@ class Sm10xUmmaStrategy(BaseMmaStrategy):
                     tma_a_cfg = validate(config | tma_a_patch)
                     if tma_a_cfg is not None:
                         yield tma_a_cfg
-            if not config.get("use_tma_a", True) and layer.supports_umma_split_async_loads:
+            if (
+                not config.get("use_tma_a", True)
+                and layer.supports_umma_split_async_loads
+                and not layer.is_block_weight_scale
+            ):
                 alt_split = not bool(config.get("umma_split_async_loads", False))
                 split_cfg = validate(config | {"umma_split_async_loads": alt_split})
                 if split_cfg is not None:

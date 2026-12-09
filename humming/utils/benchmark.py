@@ -193,9 +193,13 @@ class CuptiSession:
         lib_path = find_cupti_library_path()
         ext = get_cupti_profiler_extension()
         ext.start(lib_path)
-        self._ext = ext
-        self._active = True
-        return self
+        try:
+            self._ext = ext
+            self._active = True
+            return self
+        except BaseException:
+            ext.stop()
+            raise
 
     def __exit__(self, exc_type, exc, tb) -> None:
         del exc_type, exc, tb

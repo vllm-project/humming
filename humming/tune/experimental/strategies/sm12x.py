@@ -4,6 +4,7 @@ from typing import Any, ClassVar
 
 from humming import dtypes
 from humming.config import GemmType
+from humming.config.mma import get_mxmma_scale_config, supports_undocumented_fp_dtypes
 from humming.tune.candidate import TuningProblem
 from humming.tune.experimental.strategies.base import BaseMmaStrategy, _ProblemEvalContext
 from humming.utils.math import round_up
@@ -42,13 +43,22 @@ class Sm12xMmaStrategy(BaseMmaStrategy):
 
         if a_dtype.num_bits not in (4, 8) or b_dtype.num_bits > a_dtype.num_bits:
             return False
+        if layer.has_zero_point and layer.is_fp_zero_point:
+            return False
         if layer.mxmma_supported:
+            has_undoc_fp = dtypes.float8e3m4 in (a_dtype, b_dtype) or dtypes.float4e0m3 in (a_dtype, b_dtype)
+            if has_undoc_fp and not supports_undocumented_fp_dtypes(problem.device.sm_version):
+                return False
+            if b_dtype.num_bits == 8 and a_dtype.is_floating_point_type and b_dtype.is_integer_type:
+                return False
+            if dtypes.float4e0m3 in (a_dtype, b_dtype):
+                scale_vectors, _ = get_mxmma_scale_config(layer)
+                if scale_vectors != 4:
+                    return False
             return True
 
         supported_non_mx_a = (dtypes.int8, dtypes.int4, dtypes.float8e4m3, dtypes.float8e5m2)
         if a_dtype not in supported_non_mx_a:
-            return False
-        if layer.has_zero_point and layer.is_fp_zero_point:
             return False
 
         min_group_size = 256 // a_dtype.num_bits
@@ -103,9 +113,8 @@ class Sm12xMmaStrategy(BaseMmaStrategy):
         return "mxmma" if problem.layer_config.mxmma_supported else "mma"
 
     def _disallows_stream_k(self, problem: TuningProblem, config: dict[str, Any]) -> bool:
-        return problem.use_batch_invariant or (
-            config.get("mma_type") == "mxmma" and problem.layer_config.has_zero_point
-        )
+        mma_type = self._normalize_mma_type(config.get("mma_type", "mma"))
+        return problem.use_batch_invariant or (mma_type == "mxmma" and problem.layer_config.has_zero_point)
 
     def is_applicable(self, problem: TuningProblem) -> bool:
         return (
@@ -209,7 +218,13 @@ class Sm12xMmaStrategy(BaseMmaStrategy):
         use_tma = mode in ("tma", "warp_spec")
         math_warps = (bm // wm) * (bn // wn) * (bk // wk)
         allow_16_warps = not use_warp_spec and self._is_moe(problem) and layer.a_dtype == dtypes.int4
-        valid_math_warps: tuple[int, ...] = (4, 8, 16) if allow_16_warps else (4, 8)
+        allow_2_warps = not use_warp_spec and bm == 8 and bn == 64 and problem.use_batch_invariant
+        if allow_16_warps:
+            valid_math_warps: tuple[int, ...] = (4, 8, 16)
+        elif allow_2_warps:
+            valid_math_warps = (2, 4, 8)
+        else:
+            valid_math_warps = (4, 8)
         if math_warps not in valid_math_warps or (use_warp_spec and wk != bk):
             tile_cache[cache_key] = None
             return None
@@ -723,7 +738,7 @@ class Sm12xMmaStrategy(BaseMmaStrategy):
                         "num_stages": next_stages,
                         "raster_group_m": None,
                     }
-                    if is_warp_spec and next_ctas >= 2 and config.get("producer_registers", 24) > 24:
+                    if is_warp_spec and next_ctas >= 2 and (config.get("producer_registers") or 24) > 24:
                         cta_base["producer_registers"] = 24
                     cta_cfg = validate(self._apply_schedule(problem, cta_base, next_sk))
                     if cta_cfg is not None:

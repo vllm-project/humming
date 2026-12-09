@@ -139,8 +139,13 @@ def _make_synthetic_quantized_inputs(
     if config.quant_mode.has_group_scale:
         gs_shape = config.get_group_scale_shape(num_rows)
         gs_dtype = config.group_scale_torch_dtype
-        if gs_dtype == torch.uint8:
-            # E8M0 0x7f represents 1.0.
+        if gs_dtype == torch.int32 and config.group_scale_dtype == dtypes.float8e8m0:
+            # Four packed E8M0 0x7f bytes represent 1.0.
+            group_scale = torch.full(gs_shape, 0x7F7F7F7F, dtype=torch.int32, device=device)
+        elif gs_dtype == torch.int32 and config.group_scale_dtype == dtypes.float8e4m3:
+            # Four packed E4M3 0x38 bytes represent 1.0.
+            group_scale = torch.full(gs_shape, 0x38383838, dtype=torch.int32, device=device)
+        elif gs_dtype == torch.uint8:
             group_scale = torch.full(gs_shape, 0x7F, dtype=torch.uint8, device=device)
         else:
             group_scale = torch.ones(gs_shape, dtype=gs_dtype, device=device)
@@ -214,14 +219,16 @@ def _prepare_synthetic_weights(
 
         tensors = {}
         for key, parts in collected.items():
-            is_shared_scalar = parts[0].ndim == 0 or (
-                parts[0].ndim == 1 and parts[0].shape[0] == 1 and num_experts > 1
-            )
+            is_shared_scalar = parts[0].ndim == 0
             if len(parts) == 1 or is_shared_scalar:
                 tensors[key] = parts[0]
             else:
                 tensors[key] = torch.cat(parts, dim=0).contiguous()
             parts.clear()
+
+    if layer.has_bias:
+        bias_shape = (num_experts, shape_n) if num_experts else (shape_n,)
+        tensors["bias"] = torch.zeros(bias_shape, dtype=param_dtype, device=device)
 
     layer, tensors = prepare_fp16_e8m0_scale(layer, tensors)
     kernel_tensors = transform_humming_tensors(layer, tensors)
@@ -268,11 +275,13 @@ def create_layer_benchmark(
         out_dtype = dtypes.torch_dtype_map[layer.c_dtype]
         is_moe = compute_config.gemm_type != GemmType.DENSE
 
-        locks = torch.zeros((4096,), dtype=torch.int32, device=torch_device)
+        num_locks = max(4096, DeviceInfo(device_index).sm_count * 64)
+        locks = torch.zeros((num_locks,), dtype=torch.int32, device=torch_device)
         shared_out_holder = [torch.empty((max(max_m, 1024), eff_n), device=torch_device, dtype=out_dtype)]
         input_pool_holder: list[tuple[int, torch.Tensor, torch.Tensor | None, torch.Tensor | None] | None] = [
             None
         ]
+        max_runtime_cache_entries = 16
         dense_cache: dict[int, tuple[dict[str, Any], torch.Tensor]] = {}
         moe_cache: dict[tuple[int, float], dict[str, Any]] = {}
         distributions = get_moe_distributions(expert_probability_cv) if is_moe else ()
@@ -285,8 +294,6 @@ def create_layer_benchmark(
         def get_inputs(
             rows: int, use_m_major: bool
         ) -> tuple[torch.Tensor, torch.Tensor | None, torch.Tensor | None]:
-            if use_m_major:
-                return _make_synthetic_quantized_inputs(layer, rows, True, torch_device)
             pool = input_pool_holder[0]
             if pool is None or rows > pool[0]:
                 alloc_rows = max(rows, max_m)
@@ -297,6 +304,9 @@ def create_layer_benchmark(
                 input_pool_holder[0] = pool
             alloc_rows, inp_p, asc_p, asc2_p = pool
             inp = inp_p[:rows]
+            if use_m_major:
+                _, asc, asc2 = _make_synthetic_quantized_inputs(layer, rows, True, torch_device)
+                return inp, asc, asc2
             asc = (
                 asc_p[:rows]
                 if (asc_p is not None and asc_p.ndim >= 2 and asc_p.shape[0] == alloc_rows)
@@ -316,6 +326,8 @@ def create_layer_benchmark(
             inp, asc, asc2 = get_inputs(shape_m, compute_config.use_m_major_input_scale)
             tensors = {"inputs": inp, "input_scale": asc, "input_scale_2": asc2}
             out = get_shared_out(shape_m)
+            if len(dense_cache) >= max_runtime_cache_entries:
+                dense_cache.pop(next(iter(dense_cache)))
             dense_cache[shape_m] = (tensors, out)
             return tensors, out
 
@@ -382,6 +394,8 @@ def create_layer_benchmark(
                     "valid_shape_m": total_routed,
                 }
 
+            if len(moe_cache) >= max_runtime_cache_entries:
+                moe_cache.pop(next(iter(moe_cache)))
             moe_cache[cache_key] = runtime
             return runtime
 
@@ -506,9 +520,13 @@ def get_tuned_config(
     cache: bool | str | os.PathLike[str] = True,
 ) -> dict[str, Any] | list[tuple[int, int, dict[str, Any]]]:
     """Autotune a single shape_m or full M-range, mirroring get_heuristics_config."""
+    candidate_scale = max(1, (num_candidates + 3) // 4)
+    refine_scale = 1 + max(0, refine_level - 1)
+    max_measurements = 4096 * candidate_scale * refine_scale
     options = SearchOptions(
         candidates_per_strategy=num_candidates,
         refine_level=refine_level,
+        max_measurements=max_measurements,
     )
     device_index = get_device_index(device)
     with torch.cuda.device(device_index):
@@ -543,13 +561,19 @@ def get_tuned_config(
 
         # Fast path: return cached results without allocating GPU weights or buffers.
         tuning_cache = _resolve_tuning_cache(cache)
+        search_key = {
+            "candidates_per_strategy": options.candidates_per_strategy,
+            "refine_level": options.refine_level,
+            "adaptive_step": options.adaptive_step,
+            "min_step": options.min_step,
+        }
         if tuning_cache is not None:
             if isinstance(shape_m, int):
-                cached_point = tuning_cache.load_point(problem, shape_m)
+                cached_point = tuning_cache.load_point(problem, shape_m, search_key=search_key)
                 if cached_point is not None:
                     return cached_point["config"]
             else:
-                cached_intervals = tuning_cache.load_range(problem, min_m, max_m)
+                cached_intervals = tuning_cache.load_range(problem, min_m, max_m, search_key=search_key)
                 if cached_intervals is not None:
                     return _extend_final_interval(cached_intervals)
 

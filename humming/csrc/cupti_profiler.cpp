@@ -90,9 +90,9 @@ struct KernelSpan {
 
 CuptiApi g_api;
 CUpti_SubscriberHandle g_subscriber = nullptr;
-bool g_callbacks_registered = false;
 bool g_active = false;
 
+std::mutex g_session_mutex;
 std::mutex g_mutex;
 std::unordered_map<uint32_t, uint64_t> g_corr_to_tag;
 std::vector<KernelSpan> g_kernel_spans;
@@ -128,8 +128,9 @@ void *open_dynamic_library(const char *path, std::string &error) {
 #else
   void *handle = dlopen(path, RTLD_NOW | RTLD_LOCAL);
   if (handle == nullptr) {
+    const char *dl_err = dlerror();
     error = std::string("failed to load libcupti from ") + path + ": " +
-            (dlerror() ? dlerror() : "unknown");
+            (dl_err ? dl_err : "unknown");
     return nullptr;
   }
   return handle;
@@ -160,8 +161,9 @@ bool load_symbol(void *handle, const char *name, Fn &out, std::string &error) {
 #else
   void *sym = dlsym(handle, name);
   if (sym == nullptr) {
+    const char *dl_err = dlerror();
     error = std::string("failed to resolve CUPTI symbol ") + name + ": " +
-            (dlerror() ? dlerror() : "unknown");
+            (dl_err ? dl_err : "unknown");
     return false;
   }
   out = reinterpret_cast<Fn>(sym);
@@ -226,32 +228,35 @@ void CUPTIAPI buffer_completed(
     return;
   }
   if (valid_size > 0 && g_api.activity_get_next_record != nullptr) {
-    std::vector<std::pair<uint32_t, uint64_t>> local_corr;
-    std::vector<KernelSpan> local_kernels;
-    CuptiActivityHeader *record = nullptr;
-    while (g_api.activity_get_next_record(buffer, valid_size, &record) == kCuptiSuccess) {
-      if (record->kind == kActivityKindExternalCorrelation) {
-        auto ext_kind = read_unaligned<uint32_t>(record, kExtCorrKindOffset);
-        if (ext_kind == kExternalCorrCustom0) {
-          auto ext_id = read_unaligned<uint64_t>(record, kExtCorrExternalIdOffset);
-          auto corr_id = read_unaligned<uint32_t>(record, kExtCorrCorrelationIdOffset);
-          local_corr.emplace_back(corr_id, ext_id);
-        }
-      } else if (record->kind == kActivityKindConcurrentKernel || record->kind == kActivityKindKernel) {
-        auto start_ns = read_unaligned<uint64_t>(record, kKernelStartOffset);
-        auto end_ns = read_unaligned<uint64_t>(record, kKernelEndOffset);
-        auto corr_id = read_unaligned<uint32_t>(record, kKernelCorrelationIdOffset);
-        if (end_ns > start_ns) {
-          local_kernels.push_back(KernelSpan{corr_id, start_ns, end_ns});
+    try {
+      std::vector<std::pair<uint32_t, uint64_t>> local_corr;
+      std::vector<KernelSpan> local_kernels;
+      CuptiActivityHeader *record = nullptr;
+      while (g_api.activity_get_next_record(buffer, valid_size, &record) == kCuptiSuccess) {
+        if (record->kind == kActivityKindExternalCorrelation) {
+          auto ext_kind = read_unaligned<uint32_t>(record, kExtCorrKindOffset);
+          if (ext_kind == kExternalCorrCustom0) {
+            auto ext_id = read_unaligned<uint64_t>(record, kExtCorrExternalIdOffset);
+            auto corr_id = read_unaligned<uint32_t>(record, kExtCorrCorrelationIdOffset);
+            local_corr.emplace_back(corr_id, ext_id);
+          }
+        } else if (record->kind == kActivityKindConcurrentKernel || record->kind == kActivityKindKernel) {
+          auto start_ns = read_unaligned<uint64_t>(record, kKernelStartOffset);
+          auto end_ns = read_unaligned<uint64_t>(record, kKernelEndOffset);
+          auto corr_id = read_unaligned<uint32_t>(record, kKernelCorrelationIdOffset);
+          if (end_ns > start_ns) {
+            local_kernels.push_back(KernelSpan{corr_id, start_ns, end_ns});
+          }
         }
       }
-    }
-    if (!local_corr.empty() || !local_kernels.empty()) {
-      std::lock_guard<std::mutex> lock(g_mutex);
-      for (const auto &item : local_corr) {
-        g_corr_to_tag[item.first] = item.second;
+      if (!local_corr.empty() || !local_kernels.empty()) {
+        std::lock_guard<std::mutex> lock(g_mutex);
+        for (const auto &item : local_corr) {
+          g_corr_to_tag[item.first] = item.second;
+        }
+        g_kernel_spans.insert(g_kernel_spans.end(), local_kernels.begin(), local_kernels.end());
       }
-      g_kernel_spans.insert(g_kernel_spans.end(), local_kernels.begin(), local_kernels.end());
+    } catch (...) {
     }
   }
 #ifdef _WIN32
@@ -288,6 +293,7 @@ PyObject *py_start(PyObject * /*self*/, PyObject *args) {
   if (!PyArg_ParseTuple(args, "s", &lib_path)) {
     return nullptr;
   }
+  std::lock_guard<std::mutex> session_lock(g_session_mutex);
   if (g_active) {
     PyErr_SetString(PyExc_RuntimeError, "CUPTI profiler session is already active");
     return nullptr;
@@ -311,16 +317,13 @@ PyObject *py_start(PyObject * /*self*/, PyObject *args) {
     return nullptr;
   }
 
-  if (!g_callbacks_registered) {
-    rc = g_api.register_callbacks(buffer_requested, buffer_completed);
-    if (rc != kCuptiSuccess) {
-      g_api.unsubscribe(g_subscriber);
-      g_subscriber = nullptr;
-      PyErr_SetString(
-          PyExc_RuntimeError, format_cupti_error("cuptiActivityRegisterCallbacks", rc).c_str());
-      return nullptr;
-    }
-    g_callbacks_registered = true;
+  rc = g_api.register_callbacks(buffer_requested, buffer_completed);
+  if (rc != kCuptiSuccess) {
+    g_api.unsubscribe(g_subscriber);
+    g_subscriber = nullptr;
+    PyErr_SetString(
+        PyExc_RuntimeError, format_cupti_error("cuptiActivityRegisterCallbacks", rc).c_str());
+    return nullptr;
   }
 
   {
@@ -355,7 +358,12 @@ PyObject *py_start(PyObject * /*self*/, PyObject *args) {
 }
 
 PyObject *py_stop(PyObject * /*self*/, PyObject * /*args*/) {
-  cleanup_session_locked();
+  Py_BEGIN_ALLOW_THREADS
+  {
+    std::lock_guard<std::mutex> session_lock(g_session_mutex);
+    cleanup_session_locked();
+  }
+  Py_END_ALLOW_THREADS
   Py_RETURN_NONE;
 }
 
@@ -395,15 +403,22 @@ PyObject *py_pop_tag(PyObject * /*self*/, PyObject * /*args*/) {
 }
 
 PyObject *py_flush(PyObject * /*self*/, PyObject * /*args*/) {
-  if (!g_active) {
+  CUptiResult rc = kCuptiSuccess;
+  bool was_active = false;
+  Py_BEGIN_ALLOW_THREADS
+  {
+    std::lock_guard<std::mutex> session_lock(g_session_mutex);
+    was_active = g_active;
+    if (was_active) {
+      rc = g_api.activity_flush_all(kFlushForced);
+    }
+  }
+  Py_END_ALLOW_THREADS
+  if (!was_active) {
     PyErr_SetString(PyExc_RuntimeError, "CUPTI profiler session is not active");
     return nullptr;
   }
-
-  CUptiResult rc = kCuptiSuccess;
-  Py_BEGIN_ALLOW_THREADS
-      rc = g_api.activity_flush_all(kFlushForced);
-  Py_END_ALLOW_THREADS if (rc != kCuptiSuccess) {
+  if (rc != kCuptiSuccess) {
     PyErr_SetString(PyExc_RuntimeError, format_cupti_error("cuptiActivityFlushAll", rc).c_str());
     return nullptr;
   }

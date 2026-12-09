@@ -540,7 +540,8 @@ def _analyze_resources(
     if execution.num_threads > 0:
         residency_limits.append(problem.device.max_threads_per_sm // execution.num_threads)
     if smem_size > 0:
-        residency_limits.append(problem.device.resident_smem_size // smem_size)
+        smem_per_cta = smem_size + problem.device.reserved_smem_per_block
+        residency_limits.append(problem.device.resident_smem_size // smem_per_cta)
     thread_smem_cta_limit = min(residency_limits, default=0)
     if thread_smem_cta_limit < schedule.num_ctas_per_sm:
         residency_violations.append(
@@ -604,7 +605,11 @@ def fit_pipeline_stages(
     while candidate.num_stages > 3:
         analysis = analyze_candidate(problem, candidate)
         fits_block = analysis.smem_size <= problem.device.max_smem_size
-        fits_residency = analysis.smem_size * candidate.num_ctas_per_sm <= problem.device.resident_smem_size
+        smem_per_cta = analysis.smem_size + problem.device.reserved_smem_per_block
+        fits_residency = (
+            candidate.num_ctas_per_sm == 1
+            or smem_per_cta * candidate.num_ctas_per_sm <= problem.device.resident_smem_size
+        )
         if fits_block and fits_residency:
             break
         candidate = candidate.with_updates(num_stages=candidate.num_stages - 1)

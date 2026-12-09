@@ -535,7 +535,7 @@ class Sm100UmmaHeuristics(DeviceHeuristics):
         if config["use_stream_k"]:
             block_k = block_shape[2]
             k_iters = shape_k // block_k
-            resident_ctas = num_sms // cta_group_size
+            resident_ctas = max(1, num_sms // cta_group_size)
             output_tiles = math.ceil(shape_m / block_m) * (shape_n // (128 * cta_group_size))
             data_parallel_work = math.ceil(output_tiles / resident_ctas) * k_iters
             stream_k_work = cls._get_stream_k_work(
@@ -581,8 +581,15 @@ class Sm100UmmaHeuristics(DeviceHeuristics):
             block_m = round_up(math.ceil(shape_m / (m_blocks * m_splits)), 16)
             if m_splits > 1 and (not can_split_m or block_m < min_split_m):
                 break
-            cta_group_size = 2 if block_m >= 96 and shape_n % 256 == 0 else 1
-            resident_ctas = num_sms // cta_group_size
+            cta_group_size = (
+                2
+                if block_m >= 96
+                and shape_n % 256 == 0
+                and not layer_config.is_block_weight_scale
+                and num_sms >= 2
+                else 1
+            )
+            resident_ctas = max(1, num_sms // cta_group_size)
             output_tiles = math.ceil(shape_m / block_m) * (shape_n // (128 * cta_group_size))
             if m_splits > 1 and output_tiles > resident_ctas:
                 break
@@ -624,7 +631,7 @@ class Sm100UmmaHeuristics(DeviceHeuristics):
             return config
         block_m, block_n, _ = config["block_shape"]
         cta_group_size = config.get("umma_cta_group_size", 1)
-        resident_ctas = (current_device.sm_count // cta_group_size) * config["num_ctas_per_sm"]
+        resident_ctas = max(1, (current_device.sm_count // cta_group_size) * config["num_ctas_per_sm"])
         output_tiles = math.ceil(shape_m / block_m) * (layer_config.shape_n // (block_n * cta_group_size))
         num_waves = math.ceil(output_tiles / resident_ctas)
         last_wave_tiles = output_tiles % resident_ctas or resident_ctas
@@ -1135,8 +1142,8 @@ class Sm100Heuristics(Sm100MmaHeuristics):
                 layer_config.a_dtype.num_bits != layer_config.b_dtype.num_bits
             )
             requires_umma |= has_mixed_raw_weights
-            if use_f16_accum and has_mixed_raw_weights:
-                raise ValueError("native mixed weight layout requires UMMA with FP32 accumulation")
+            if use_f16_accum and requires_umma:
+                raise ValueError("requested layer configuration requires UMMA with FP32 accumulation")
             keep_umma = requires_umma or prefer_umma or not cls._should_use_mma(layer_config, shape_m)
             if not use_f16_accum and keep_umma:
                 return Sm100UmmaHeuristics.get_config(

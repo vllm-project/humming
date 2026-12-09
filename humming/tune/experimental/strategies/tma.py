@@ -870,7 +870,7 @@ class TmaMmaStrategy(BaseMmaStrategy):
                             "num_ctas_per_sm": next_ctas,
                             "num_stages": next_stages,
                         }
-                        if next_ctas >= 2 and config.get("producer_registers", 24) > 24:
+                        if next_ctas >= 2 and (config.get("producer_registers") or 24) > 24:
                             cta_patch["producer_registers"] = 24
                         resized = validate(
                             self._apply_schedule(

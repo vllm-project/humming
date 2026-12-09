@@ -189,6 +189,8 @@ class Sm90WgmmaStrategy(BaseMmaStrategy):
         if layer.use_packed_k_layout and wk != 128:
             return False
         if problem.use_batch_invariant:
+            if config.get("use_stream_k", False):
+                return False
             if wk != bk or not self._is_bi_partial_accum_depth_valid(problem, bk):
                 return False
         if not self._is_depth_aligned_to_scales(problem, bk):
@@ -497,18 +499,18 @@ class Sm90WgmmaStrategy(BaseMmaStrategy):
         needs_a8_bk64 = (
             layer.shape_k < 1024
             or layer.shape_k % 128 != 0
-            or eff_m >= 128
+            or (not is_batch_invariant and eff_m >= 128)
             or layer.input_scale_group_size in (32, 64)
             or (not layer.use_fused_e8m0_scale and layer.weight_scale_group_size in (32, 64))
         )
         if a_bits == 16:
             raw_bks: tuple[int, ...] = (64, 128, 256) if layer.shape_k % 64 == 0 else (32, 64, 128, 256)
         elif layer.use_packed_k_layout:
-            raw_bks = (128, 256, 512) if eff_m <= 48 else (128, 256)
+            raw_bks = (128, 256, 512) if (not is_batch_invariant and eff_m <= 48) else (128, 256)
         elif needs_a8_bk64:
-            raw_bks = (64, 128, 256, 512) if eff_m <= 48 else (64, 128, 256)
+            raw_bks = (64, 128, 256, 512) if (not is_batch_invariant and eff_m <= 48) else (64, 128, 256)
         else:
-            raw_bks = (128, 256, 512) if eff_m <= 48 else (128, 256)
+            raw_bks = (128, 256, 512) if (not is_batch_invariant and eff_m <= 48) else (128, 256)
 
         return [
             bk
@@ -640,6 +642,7 @@ class Sm90WgmmaStrategy(BaseMmaStrategy):
                     is_small_large_m_bk64 = (
                         a_bits == 8
                         and bk == 64
+                        and len(bks) > 1
                         and eff_m >= 128
                         and bm * bn < 128 * 128
                         and layer.shape_k >= 1024
@@ -888,7 +891,7 @@ class Sm90WgmmaStrategy(BaseMmaStrategy):
                             "num_ctas_per_sm": next_cta,
                             "num_stages": next_stages,
                         }
-                        if next_cta >= 2 and config.get("producer_registers", 24) > 24:
+                        if next_cta >= 2 and (config.get("producer_registers") or 24) > 24:
                             cta_patch["producer_registers"] = 24
                         resized = validate(
                             self._apply_schedule(

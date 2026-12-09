@@ -151,7 +151,7 @@ void load_nvrtc(const std::string &configured_path) {
   auto lib_dir = std::filesystem::canonical(configured_path, ec).parent_path();
   if (!ec && nvrtcVersion(&major, &minor) == NVRTC_SUCCESS) {
     auto builtins = lib_dir / ("libnvrtc-builtins.so." + std::to_string(major) + "." + std::to_string(minor));
-    if (std::filesystem::exists(builtins)) dlopen(builtins.c_str(), RTLD_NOW | RTLD_LOCAL);
+    if (std::filesystem::exists(builtins, ec) && !ec) dlopen(builtins.c_str(), RTLD_NOW | RTLD_LOCAL);
   }
 #endif
 }

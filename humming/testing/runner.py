@@ -484,10 +484,11 @@ class KernelTestRunner:
             dtype=dtypes.torch_dtype_map[self.layer_config.c_dtype],
             device=inputs.device,
         )
+        num_locks = max(4096, current_device.sm_count * 64)
         return ops.launch_kernel(
             configs=kernel_config,
             outputs=outputs,
-            locks=torch.zeros((2048,), dtype=torch.int32, device=inputs.device),
+            locks=torch.zeros((num_locks,), dtype=torch.int32, device=inputs.device),
             top_k=self.test_case.top_k,
             **launch_tensors,
             **self.kernel_tensors,

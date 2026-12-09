@@ -16,6 +16,7 @@ import humming.utils.jit as jit_utils
 from humming.config import ComputeConfig, LayerConfig
 from humming.jit.compiler import Compiler
 from humming.tune.candidate import DeviceProfile, TuningProblem
+from humming.utils.cubin import is_cubin_patch_enabled
 
 __all__ = [
     "TUNE_CACHE_DIR_ENV",
@@ -28,7 +29,7 @@ __all__ = [
 
 TUNE_CACHE_DIR_ENV = "HUMMING_TUNE_CACHE_DIR"
 TUNE_CACHE_IGNORE_CUDA_HASH_ENV = "HUMMING_TUNE_CACHE_IGNORE_CUDA_HASH"
-_CACHE_SCHEMA_VERSION = 1
+_CACHE_SCHEMA_VERSION = 2
 
 _CUDA_CODE_ID_LOCK = threading.Lock()
 _CUDA_CODE_ID_CACHE: dict[str, tuple[tuple[tuple[str, int, int], ...], str]] = {}
@@ -109,7 +110,11 @@ def _restore_tuning_config(raw: Mapping[str, Any]) -> dict[str, Any]:
 
 
 def serialize_layer_config(layer_config: LayerConfig) -> dict[str, Any]:
-    return _to_json_compatible(layer_config.to_dict())
+    data = _to_json_compatible(layer_config.to_dict())
+    data["use_ldmatrix_dequant"] = bool(layer_config.use_ldmatrix_dequant)
+    data["use_native_dequant"] = bool(layer_config.use_native_dequant)
+    data["use_cubin_patch"] = bool(is_cubin_patch_enabled())
+    return data
 
 
 def serialize_compute_config(problem: TuningProblem) -> dict[str, Any]:
@@ -176,12 +181,20 @@ class TuningCache:
     def get_cuda_code_id(self) -> str:
         return get_cuda_code_id(self._cuda_include_dir)
 
-    def _build_metadata(self, problem: TuningProblem) -> dict[str, Any]:
-        return {
+    def _build_metadata(
+        self,
+        problem: TuningProblem,
+        *,
+        search_key: Mapping[str, Any] | None = None,
+    ) -> dict[str, Any]:
+        metadata: dict[str, Any] = {
             "layer_config": serialize_layer_config(problem.layer_config),
             "compute_config": serialize_compute_config(problem),
             "device": serialize_device_info(problem.device),
         }
+        if search_key is not None:
+            metadata["search"] = _to_json_compatible(dict(search_key))
+        return metadata
 
     def _entry_path(
         self,
@@ -189,8 +202,9 @@ class TuningCache:
         *,
         kind: str,
         bounds: dict[str, Any],
+        search_key: Mapping[str, Any] | None = None,
     ) -> tuple[Path, dict[str, Any]]:
-        metadata = self._build_metadata(problem)
+        metadata = self._build_metadata(problem, search_key=search_key)
         key_payload = {
             "version": _CACHE_SCHEMA_VERSION,
             "kind": kind,
@@ -262,9 +276,10 @@ class TuningCache:
         max_m: int,
         *,
         anchors: Iterable[int] = (),
+        search_key: Mapping[str, Any] | None = None,
     ) -> list[tuple[int, int, dict[str, Any]]] | None:
         bounds = {"min_m": int(min_m), "max_m": int(max_m), "anchors": sorted({int(a) for a in anchors})}
-        path, metadata = self._entry_path(problem, kind="range", bounds=bounds)
+        path, metadata = self._entry_path(problem, kind="range", bounds=bounds, search_key=search_key)
         payload = self._read_entry(
             path, expected_kind="range", expected_metadata=metadata, expected_bounds=bounds
         )
@@ -291,9 +306,10 @@ class TuningCache:
         intervals: list[tuple[int, int, dict[str, Any]]],
         *,
         anchors: Iterable[int] = (),
+        search_key: Mapping[str, Any] | None = None,
     ) -> Path:
         bounds = {"min_m": int(min_m), "max_m": int(max_m), "anchors": sorted({int(a) for a in anchors})}
-        path, metadata = self._entry_path(problem, kind="range", bounds=bounds)
+        path, metadata = self._entry_path(problem, kind="range", bounds=bounds, search_key=search_key)
         payload = {
             "version": _CACHE_SCHEMA_VERSION,
             "kind": "range",
@@ -312,9 +328,15 @@ class TuningCache:
         self._write_entry(path, payload)
         return path
 
-    def load_point(self, problem: TuningProblem, shape_m: int) -> dict[str, Any] | None:
+    def load_point(
+        self,
+        problem: TuningProblem,
+        shape_m: int,
+        *,
+        search_key: Mapping[str, Any] | None = None,
+    ) -> dict[str, Any] | None:
         bounds = {"shape_m": int(shape_m)}
-        path, metadata = self._entry_path(problem, kind="point", bounds=bounds)
+        path, metadata = self._entry_path(problem, kind="point", bounds=bounds, search_key=search_key)
         payload = self._read_entry(
             path, expected_kind="point", expected_metadata=metadata, expected_bounds=bounds
         )
@@ -343,9 +365,10 @@ class TuningCache:
         config: dict[str, Any],
         *,
         finalists: Iterable[dict[str, Any]] = (),
+        search_key: Mapping[str, Any] | None = None,
     ) -> Path:
         bounds = {"shape_m": int(shape_m)}
-        path, metadata = self._entry_path(problem, kind="point", bounds=bounds)
+        path, metadata = self._entry_path(problem, kind="point", bounds=bounds, search_key=search_key)
         payload = {
             "version": _CACHE_SCHEMA_VERSION,
             "kind": "point",

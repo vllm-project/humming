@@ -142,6 +142,7 @@ class CuptiBenchmark:
             raise ValueError(f"eviction buffer must be at least {minimum_bytes} bytes")
         count = ((eviction_bytes or minimum_bytes) + 3) // 4
         self.eviction_buffer = torch.empty(count, dtype=torch.int32, device="cuda")
+        self.device = self.eviction_buffer.device
         self.prepare = prepare
         self.prepare_many = prepare_many
         self.check = check
@@ -184,9 +185,12 @@ class CuptiBenchmark:
         }
         return json.dumps(compile_config, sort_keys=True, separators=(",", ":"))
 
-    def _compile_requests(self, requests: list[tuple[TuningProblem, list[dict]]]) -> None:
+    def _compile_requests(
+        self, requests: list[tuple[TuningProblem, list[dict]]]
+    ) -> dict[tuple[tuple, str], CandidateRejected]:
+        compile_errors: dict[tuple[tuple, str], CandidateRejected] = {}
         if self.prepare_many is None:
-            return
+            return compile_errors
         grouped_problems: dict[tuple, TuningProblem] = {}
         grouped_configs: dict[tuple, list[dict]] = defaultdict(list)
         seen_configs: dict[tuple, set[str]] = defaultdict(set)
@@ -207,7 +211,12 @@ class CuptiBenchmark:
                     key=lambda config: HummingKernel.estimate_compile_cost(layer_dict | config),
                     reverse=True,
                 )
-                self.prepare_many(problem, ordered_configs)
+                try:
+                    self.prepare_many(problem, ordered_configs)
+                except CandidateRejected as error:
+                    for config in ordered_configs:
+                        compile_errors[(group_key, self._compile_config_signature(config))] = error
+        return compile_errors
 
     @staticmethod
     def _order_compile_keys_for_overlap(
@@ -334,7 +343,7 @@ class CuptiBenchmark:
                 if self.sleep_cycles:
                     torch.cuda._sleep(self.sleep_cycles)
                 run()
-        torch.cuda.synchronize()
+        torch.cuda.synchronize(self.device)
         session.flush()
 
         next_tag_id = 1
@@ -365,7 +374,7 @@ class CuptiBenchmark:
                             run()
                         finally:
                             session.pop_tag()
-        torch.cuda.synchronize()
+        torch.cuda.synchronize(self.device)
         measured = session.flush()
 
         scenario_timings: dict[tuple[int, int, int], list[float]] = {}
@@ -513,7 +522,7 @@ class CuptiBenchmark:
         ordered_keys = self._order_compile_keys_for_overlap(compile_items, request_dependencies, max_workers)
 
         prepare_many = self.prepare_many
-        device_index = torch.cuda.current_device()
+        device_index = self.device.index
 
         def compile_one(compile_key: tuple[tuple, str]) -> None:
             problem_rep, config_rep, _ = compile_items[compile_key]
@@ -625,16 +634,18 @@ class CuptiBenchmark:
         self.last_scenario_medians_ms = {}
         self.last_estimated_clocks_mhz = {}
 
-        with CuptiSession() as session:
+        with torch.cuda.device(self.device), CuptiSession() as session:
             can_overlap = self.overlap_compile and self.prepare_many is not None and len(requests) > 1
             if can_overlap and self._measure_with_overlapped_compile(requests, all_results, session):
                 return all_results
 
-            self._compile_requests(requests)
+            compile_errors = self._compile_requests(requests)
 
             prepared_requests: list[tuple[int, list[tuple[int, tuple[WeightedScenario, ...]]]]] = []
             for request_index, (problem, configs) in enumerate(requests):
-                jobs = self._prepare_request_jobs(request_index, problem, configs, all_results)
+                jobs = self._prepare_request_jobs(
+                    request_index, problem, configs, all_results, compile_errors=compile_errors
+                )
                 if jobs:
                     prepared_requests.append((request_index, jobs))
 

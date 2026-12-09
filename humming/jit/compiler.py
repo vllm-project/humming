@@ -226,7 +226,7 @@ def _find_ptx_global_delimiters(stmt: str) -> tuple[int, int]:
         and stmt.rstrip().endswith(";")
     )
     if is_simple_single_line:
-        return stmt.find("="), stmt.rfind(";")
+        return stmt.find("="), stmt.find(";")
 
     decl_depth = 0
     eq_pos = -1
