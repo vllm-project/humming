@@ -106,10 +106,10 @@ class Sm90WgmmaStrategy(BaseMmaStrategy):
             if not has_valid_packed_groups:
                 return False
 
-        has_invalid_a8_group = (bool(layer.input_scale_group_size) and layer.input_scale_group_size < 64) or (
+        has_invalid_a8_group = (bool(layer.input_scale_group_size) and layer.input_scale_group_size < 32) or (
             not layer.use_fused_e8m0_scale
             and bool(layer.weight_scale_group_size)
-            and layer.weight_scale_group_size < 64
+            and layer.weight_scale_group_size < 32
         )
         if has_invalid_a8_group:
             return False
