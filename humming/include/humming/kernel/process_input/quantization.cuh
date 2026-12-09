@@ -45,15 +45,28 @@ using ScaleStorage = typename std::conditional<
     typename std::conditional<std::is_same<ScaleType, M3BFloat16>::value, uint16_t, uint8_t>::type>::type;
 
 
+#if __CUDA_ARCH__ >= 890
+CUDA_INLINE float decode_fp8_e4m3(uint8_t encoded) {
+  uint32_t packed_f16;
+  asm("cvt.rn.f16x2.e4m3x2 %0, %1;" : "=r"(packed_f16) : "h"(static_cast<uint16_t>(encoded)));
+  return __half2float(__ushort_as_half(static_cast<uint16_t>(packed_f16)));
+}
+#endif
+
+
 template <class ScaleType>
 CUDA_INLINE float decode_scale(ScaleStorage<ScaleType> encoded) {
   static_assert(supported_scale_type<ScaleType>);
   if constexpr (std::is_same<ScaleType, Float32>::value) {
     return encoded;
   } else if constexpr (std::is_same<ScaleType, Float8E4M3>::value) {
+#if __CUDA_ARCH__ >= 890
+    return decode_fp8_e4m3(encoded);
+#else
     __nv_fp8_e4m3 value;
     value.__x = encoded;
     return static_cast<float>(value);
+#endif
   } else if constexpr (std::is_same<ScaleType, M3BFloat16>::value) {
     return __uint_as_float(static_cast<uint32_t>(encoded) << 16);
   } else {
@@ -68,9 +81,17 @@ CUDA_INLINE ScaleStorage<ScaleType> encode_scale(float value) {
   if constexpr (std::is_same<ScaleType, Float32>::value) {
     return value;
   } else if constexpr (std::is_same<ScaleType, Float8E4M3>::value) {
+#if __CUDA_ARCH__ >= 890
+    uint16_t packed_e4m3;
+    asm("cvt.rn.satfinite.e4m3x2.f32 %0, %1, %1;" : "=h"(packed_e4m3) : "f"(value));
+    uint8_t encoded = static_cast<uint8_t>(packed_e4m3);
+    if (decode_fp8_e4m3(encoded) < value && encoded < 0x7Eu) ++encoded;
+    return encoded;
+#else
     auto encoded = static_cast<__nv_fp8_e4m3>(value);
     if (static_cast<float>(encoded) < value && encoded.__x < 0x7Eu) ++encoded.__x;
     return encoded.__x;
+#endif
   } else if constexpr (std::is_same<ScaleType, M3BFloat16>::value) {
     uint32_t bits = __float_as_uint(value);
     bits = (bits + 0x000FFFFFu) & 0xFFF00000u;
@@ -114,6 +135,13 @@ CUDA_INLINE float token_scale_from_m3(ScaleStorage<M3BFloat16> scale) {
   if ((scale & 0x7Fu) > 0x60u) exponent += 0x80;
   exponent = max(0x80, min(0x7F00, exponent));
   return __uint_as_float(static_cast<uint32_t>(exponent) << 16);
+}
+
+
+// Exact reciprocal for a positive normal power-of-two float (2^-126..2^127).
+CUDA_INLINE float reciprocal_power_of_two(float scale) {
+  uint32_t bits = __float_as_uint(scale);
+  return __uint_as_float(bits == 0x7F000000u ? 0x00400000u : (0x7F000000u - bits));
 }
 
 
@@ -261,7 +289,7 @@ CUDA_INLINE float token_group_scale_max(float group_scale, float *shared) {
   static_assert(kGroupSize % kValuesPerLane == 0);
   static_assert(kGroupLanes >= 1 && (kGroupLanes & (kGroupLanes - 1)) == 0);
   static_assert(kThreadsPerToken >= 32 && kThreadsPerToken % 32 == 0);
-  static_assert(kWarpsPerToken >= 1 && (kWarpsPerToken & (kWarpsPerToken - 1)) == 0);
+  static_assert(kWarpsPerToken >= 1 && kWarpsPerToken <= 32);
   static_assert(kNumWarps % kWarpsPerToken == 0);
 
   if constexpr (kGroupLanes < 32) {
@@ -282,14 +310,8 @@ CUDA_INLINE float token_group_scale_max(float group_scale, float *shared) {
     uint32_t first_warp = token * kWarpsPerToken;
     if (lane == 0) shared[warp] = group_scale;
     sync_slice_threads<kThreadsPerToken, kNumWarps, kWarpOffset>();
-    group_scale = shared[first_warp + lane % kWarpsPerToken];
-#if __CUDA_ARCH__ >= 800
+    group_scale = lane < kWarpsPerToken ? shared[first_warp + lane] : 0.f;
     group_scale = warp_max(group_scale);
-#else
-    PRAGMA_UNROLL
-    for (uint32_t step = 1; step < kWarpsPerToken; step <<= 1)
-      group_scale = fmaxf(group_scale, __shfl_xor_sync(0xFFFFFFFFu, group_scale, step, kWarpsPerToken));
-#endif
   }
   return group_scale;
 }
