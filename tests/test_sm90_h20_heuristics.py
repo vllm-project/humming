@@ -1,8 +1,9 @@
 import pytest
 
 from humming import dtypes
-from humming.config import GemmType, LayerConfig
+from humming.config import GemmType, LayerConfig, TuningConfig
 from humming.device import DeviceInfo
+from humming.tune.candidate import get_register_budget_error
 from humming.tune.sm90_h20 import Sm90H20Heuristics
 
 
@@ -168,3 +169,80 @@ def test_packed_mxfp4_indexed_w13_matches_w2_small_m_progression():
 
     large_w13 = Sm90H20Heuristics.get_config(w13, 10240, gemm_type=GemmType.INDEXED)
     assert large_w13["block_shape"][0] == 40
+
+
+def _fp8_block_scaled_layer(shape_n: int, shape_k: int, num_experts: int = 0) -> LayerConfig:
+    return LayerConfig(
+        shape_n=shape_n,
+        shape_k=shape_k,
+        num_experts=num_experts,
+        a_dtype=dtypes.float8e4m3,
+        b_dtype=dtypes.float8e4m3,
+        c_dtype=dtypes.bfloat16,
+        bs_dtype=dtypes.float32,
+        weight_scale_group_size=128,
+        weight_scale_group_size_n=128,
+        input_scale_group_size=128,
+        sm_version=90,
+    )
+
+
+def test_fp8_block_scaled_dense_balances_stream_k_and_clean_waves():
+    wide = _fp8_block_scaled_layer(6144, 6144)
+    small_m1 = Sm90H20Heuristics.get_config(wide, 1)
+    small_m16 = Sm90H20Heuristics.get_config(wide, 16)
+    small_m24 = Sm90H20Heuristics.get_config(wide, 24)
+    for config, expected_m in ((small_m1, 8), (small_m16, 16), (small_m24, 24)):
+        assert config["block_shape"] == (expected_m, 128, 128)
+        assert config["warp_shape"] == (expected_m, 32, 128)
+        assert config["num_ctas_per_sm"] == 2
+        assert config["use_stream_k"] is True
+
+    tail_m32 = Sm90H20Heuristics.get_config(wide, 32)
+    tail_m64 = Sm90H20Heuristics.get_config(wide, 64)
+    tail_m128 = Sm90H20Heuristics.get_config(wide, 128)
+    assert tail_m32["block_shape"] == (32, 128, 128)
+    assert tail_m32["num_ctas_per_sm"] == 2
+    assert tail_m32["use_stream_k"] is True
+    assert tail_m64["block_shape"] == (64, 128, 128)
+    assert tail_m64["use_stream_k"] is True
+    assert tail_m128["block_shape"] == (128, 128, 128)
+    assert tail_m128["use_stream_k"] is True
+
+    # Narrow-N shapes keep TMA+WS overlap even at large M.
+    narrow = _fp8_block_scaled_layer(2048, 6144)
+    narrow_large = Sm90H20Heuristics.get_config(narrow, 512)
+    assert narrow_large["use_warp_spec"] is True
+    assert narrow_large["use_stream_k"] is True
+
+    for layer, config in (
+        (wide, small_m1),
+        (wide, small_m16),
+        (wide, small_m24),
+        (wide, tail_m32),
+        (wide, tail_m64),
+        (wide, tail_m128),
+        (narrow, narrow_large),
+    ):
+        tuning_values = {k: v for k, v in config.items() if k in TuningConfig.get_field_names()}
+        assert get_register_budget_error(layer, TuningConfig(**tuning_values), registers_per_sm=65536) is None
+
+
+def test_fp8_block_scaled_grouped_masked_avoids_overpadded_tiles():
+    layer = _fp8_block_scaled_layer(4096, 6144, num_experts=32)
+    m16 = Sm90H20Heuristics.get_config(layer, 32 * 16, gemm_type=GemmType.GROUPED_MASKED)
+    m32 = Sm90H20Heuristics.get_config(layer, 32 * 32, gemm_type=GemmType.GROUPED_MASKED)
+    m48 = Sm90H20Heuristics.get_config(layer, 32 * 48, gemm_type=GemmType.GROUPED_MASKED)
+    m64 = Sm90H20Heuristics.get_config(layer, 32 * 64, gemm_type=GemmType.GROUPED_MASKED)
+
+    assert m16["block_shape"] == (16, 128, 128)
+    assert m16["num_ctas_per_sm"] == 3
+    assert m32["block_shape"] == (32, 128, 128)
+    assert m32["num_ctas_per_sm"] == 2
+    assert m32["use_warp_spec"] is True
+    assert m48["block_shape"] == (48, 128, 128)
+    assert m64["block_shape"] == (32, 128, 128)
+    assert m64["num_ctas_per_sm"] == 2
+    for config in (m16, m32, m48, m64):
+        tuning_values = {k: v for k, v in config.items() if k in TuningConfig.get_field_names()}
+        assert get_register_budget_error(layer, TuningConfig(**tuning_values), registers_per_sm=65536) is None

@@ -292,6 +292,17 @@ def get_sm90_specialized_config(
     )
     if short_config is not None:
         return finalize_config(short_config)
+    block_scaled_dense_config = get_block_scaled_dense_config(
+        layer_config,
+        shape_m,
+        gemm_type,
+        use_f16_accum,
+        use_batch_invariant,
+        is_h20=is_h20,
+        use_m_major_input_scale=use_m_major_input_scale,
+    )
+    if block_scaled_dense_config is not None:
+        return finalize_config(block_scaled_dense_config)
     block_scaled_config = get_block_scaled_moe_config(
         layer_config,
         shape_m,
@@ -299,6 +310,7 @@ def get_sm90_specialized_config(
         use_f16_accum,
         use_batch_invariant,
         is_h20=is_h20,
+        use_m_major_input_scale=use_m_major_input_scale,
         expert_probability_cv=expert_probability_cv,
     )
     if block_scaled_config is not None:
@@ -722,6 +734,131 @@ def get_short_k_config(
     return config if smem_size * config["num_ctas_per_sm"] <= 227 * 1024 else None
 
 
+def get_block_scaled_dense_config(
+    layer_config: LayerConfig,
+    shape_m: int,
+    gemm_type: GemmType,
+    use_f16_accum: bool,
+    use_batch_invariant: bool,
+    *,
+    is_h20: bool = False,
+    use_m_major_input_scale: bool = False,
+) -> dict | None:
+    """Select H20 FP8 block-scaled dense tiles balancing wave fill and Stream-K."""
+    fp8_dtypes = (dtypes.float8e4m3, dtypes.float8e5m2)
+    has_fp8_operands = layer_config.a_dtype in fp8_dtypes and layer_config.b_dtype == layer_config.a_dtype
+    is_h20_dense = is_h20 and gemm_type == GemmType.DENSE
+    if not (is_h20_dense and has_fp8_operands and layer_config.is_block_weight_scale):
+        return None
+    if use_f16_accum or use_batch_invariant or layer_config.num_experts:
+        return None
+    if layer_config.shape_n % 128 or layer_config.shape_k % 128 or layer_config.shape_k < 1024:
+        return None
+    if get_problem_rejection_reasons(layer_config, MmaType.WGMMA):
+        return None
+
+    def fits_resources(config: dict) -> bool:
+        fitted = fit_sm90_tile(
+            layer_config,
+            config,
+            gemm_type=gemm_type,
+            use_m_major_input_scale=use_m_major_input_scale,
+        )
+        if fitted != config:
+            return False
+        smem_size = estimate_smem_size_layer(
+            layer_config,
+            config["block_shape"],
+            gemm_type,
+            config["num_stages"],
+            warp_shape=config["warp_shape"],
+            smem_reuse_mode=config["smem_reuse_mode"],
+            use_tma=config["use_tma"],
+            use_warp_spec=config["use_warp_spec"],
+            mma_type=MmaType.WGMMA,
+            use_m_major_input_scale=use_m_major_input_scale,
+        )
+        return smem_size * config["num_ctas_per_sm"] <= 227 * 1024
+
+    if shape_m <= 24:
+        block_m = max(8, math.ceil(shape_m / 8) * 8)
+        small_config = {
+            "mma_type": MmaType.WGMMA.value,
+            "block_shape": (block_m, 128, 128),
+            "warp_shape": (block_m, 32, 128),
+            "num_stages": 4,
+            "num_ctas_per_sm": 2,
+            "use_tma": False,
+            "use_warp_spec": False,
+            "use_stream_k": True,
+            "smem_reuse_mode": "all_stages",
+            "raster_group_m": 1,
+        }
+        return small_config if fits_resources(small_config) else None
+
+    num_sms = current_device.sm_count
+    num_n_tiles = layer_config.shape_n // 128
+    can_use_stream_k = layer_config.shape_k // 128 >= 12
+    best_score = math.inf
+    best_config = None
+
+    def build_warp_specialized_config(
+        block_m: int,
+        warp_n: int,
+        num_ctas_per_sm: int,
+        use_stream_k: bool,
+    ) -> dict:
+        return {
+            "mma_type": MmaType.WGMMA.value,
+            "block_shape": (block_m, 128, 128),
+            "warp_shape": (block_m, warp_n, 128),
+            "num_stages": 4,
+            "num_ctas_per_sm": num_ctas_per_sm,
+            "use_tma": True,
+            "use_tma_c": True,
+            "use_warp_spec": True,
+            "use_stream_k": use_stream_k,
+            "smem_reuse_mode": "none",
+            "producer_stage_unroll": 1,
+            "raster_group_m": 1,
+        }
+
+    # Compare clean data-parallel waves against Stream-K tiles that eliminate
+    # short tail waves and narrow-N SM underutilization.
+    for block_m in (32, 48, 64):
+        if block_m > max(shape_m, 32):
+            continue
+        data_parallel_config = build_warp_specialized_config(block_m, 16, 1, False)
+        if not fits_resources(data_parallel_config):
+            continue
+        tiles = math.ceil(shape_m / block_m) * num_n_tiles
+        waves = math.ceil(tiles / num_sms)
+        score = waves * (block_m + 6)
+        if score < best_score:
+            best_score = score
+            best_config = data_parallel_config
+
+    if can_use_stream_k:
+        stream_k_specs = [(32, 32, 2)]
+        if shape_m >= 64:
+            stream_k_specs.append((64, 16, 1))
+        if shape_m >= 128:
+            stream_k_specs.append((128, 16, 1))
+        for block_m, warp_n, num_ctas_per_sm in stream_k_specs:
+            stream_k_config = build_warp_specialized_config(block_m, warp_n, num_ctas_per_sm, True)
+            if not fits_resources(stream_k_config):
+                continue
+            tiles = math.ceil(shape_m / block_m) * num_n_tiles
+            if tiles >= 16 * num_sms * num_ctas_per_sm:
+                continue
+            score = max(tiles / num_sms, 0.25) * (block_m + 6) * 1.16
+            if score < best_score:
+                best_score = score
+                best_config = stream_k_config
+
+    return best_config
+
+
 def get_block_scaled_moe_config(
     layer_config: LayerConfig,
     shape_m: int,
@@ -730,6 +867,7 @@ def get_block_scaled_moe_config(
     use_batch_invariant: bool,
     *,
     is_h20: bool = False,
+    use_m_major_input_scale: bool = False,
     expert_probability_cv: float = DeviceHeuristics.expert_probability_cv,
 ) -> dict | None:
     fp8_dtypes = (dtypes.float8e4m3, dtypes.float8e5m2)
@@ -786,6 +924,87 @@ def get_block_scaled_moe_config(
         block_m, block_n, warp_n = 80, 128, 16
         stages, resident_ctas = 3, 2
         use_warp_spec = False
+
+    if is_h20 and gemm_type == GemmType.GROUPED_MASKED:
+        max_masked_m = max(1, math.ceil(shape_m / layer_config.num_experts))
+        if max_masked_m <= 16:
+            masked_small = {
+                "mma_type": MmaType.WGMMA.value,
+                "block_shape": (16, 128, 128),
+                "warp_shape": (16, 32, 128),
+                "num_stages": 3,
+                "num_ctas_per_sm": 3,
+                "use_stream_k": True,
+                "use_warp_spec": False,
+                "use_tma": False,
+                "use_tma_c": False,
+                "smem_reuse_mode": "all_stages",
+                "wgmma_split_issue_wait": True,
+                "raster_group_m": 1,
+            }
+            smem_size = estimate_smem_size_layer(
+                layer_config,
+                masked_small["block_shape"],
+                gemm_type,
+                3,
+                warp_shape=masked_small["warp_shape"],
+                smem_reuse_mode="all_stages",
+                use_tma=False,
+                use_warp_spec=False,
+                mma_type=MmaType.WGMMA,
+                use_m_major_input_scale=use_m_major_input_scale,
+            )
+            fitted_small = fit_sm90_tile(
+                layer_config,
+                masked_small,
+                gemm_type=gemm_type,
+                use_m_major_input_scale=use_m_major_input_scale,
+            )
+            if fitted_small == masked_small and smem_size * 3 <= 227 * 1024:
+                return masked_small
+        elif max_masked_m <= 64 and not short_k and not has_long_narrow_reduction:
+            block_m = min(
+                (24, 32, 48),
+                key=lambda candidate: (math.ceil(max_masked_m / candidate) * candidate, -candidate),
+            )
+            if block_m < 48:
+                raster_group_m = get_moe_raster_group_m(shape_m, layer_config.num_experts, block_m)
+                for num_stages in (4, 3):
+                    masked_warp_specialized = {
+                        "mma_type": MmaType.WGMMA.value,
+                        "block_shape": (block_m, 128, 128),
+                        "warp_shape": (block_m, 16, 128),
+                        "num_stages": num_stages,
+                        "num_ctas_per_sm": 2,
+                        "use_stream_k": True,
+                        "use_warp_spec": True,
+                        "use_tma": True,
+                        "use_tma_c": True,
+                        "smem_reuse_mode": "none",
+                        "wgmma_split_issue_wait": False,
+                        "raster_group_m": raster_group_m,
+                    }
+                    smem_size = estimate_smem_size_layer(
+                        layer_config,
+                        masked_warp_specialized["block_shape"],
+                        gemm_type,
+                        num_stages,
+                        warp_shape=masked_warp_specialized["warp_shape"],
+                        smem_reuse_mode="none",
+                        use_tma=True,
+                        use_warp_spec=True,
+                        raster_group_m=raster_group_m,
+                        mma_type=MmaType.WGMMA,
+                        use_m_major_input_scale=use_m_major_input_scale,
+                    )
+                    fitted_masked = fit_sm90_tile(
+                        layer_config,
+                        masked_warp_specialized,
+                        gemm_type=gemm_type,
+                        use_m_major_input_scale=use_m_major_input_scale,
+                    )
+                    if fitted_masked == masked_warp_specialized and smem_size * 2 <= 227 * 1024:
+                        return masked_warp_specialized
 
     # Account for per-expert padding and incomplete waves before using larger tiles.
     counts = DeviceHeuristics.get_expert_rows(layer_config, shape_m, gemm_type, expert_probability_cv)
