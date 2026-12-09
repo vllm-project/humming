@@ -386,7 +386,7 @@ class Sm10xUmmaStrategy(BaseMmaStrategy):
             is_native_fp8_w = layer.use_native_dequant and b_bits == 8
             is_w3_a4_half_k = a_bits == 4 and b_bits == 3 and bk <= 128
             if not is_raw_weight:
-                if active_ctas == 1 and cta_group == 1 and bm <= 128 and not is_native_fp8_w:
+                if active_ctas == 1 and cta_group == 1 and not is_native_fp8_w:
                     iter_mult *= 1.16
                 if cta_group == 2 and not is_native_fp8_w:
                     iter_mult *= 1.14
@@ -586,7 +586,7 @@ class Sm10xUmmaStrategy(BaseMmaStrategy):
                 return (cfg["block_shape"][1], eval_ctx.effective_ctas(cfg, ts))
             return (cfg.get("umma_cta_group_size", 1), cfg["num_ctas_per_sm"] >= 2)
 
-        axis_ratio_limit = 1.25 if is_moe else 1.45
+        axis_ratio_limit = 1.40 if is_moe else 1.45
         selected = self._select_diverse_top_k(
             scored,
             regime_key_fn=get_regime_key,

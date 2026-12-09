@@ -300,16 +300,22 @@ class Sm12xMmaStrategy(BaseMmaStrategy):
         active_ctas = ctas if use_sk else min(ctas, max(1, (tiles + device.num_sms - 1) // device.num_sms))
         total_warps = math_warps * active_ctas
 
-        warp_eff = 1.0 if total_warps >= 8 else (1.36 if total_warps >= 4 else 1.70)
-        mem_warp_eff = 1.0 if total_warps >= 8 else (1.12 if total_warps >= 4 else 1.45)
+        is_bw_starved = (
+            device.memory_bandwidth_gbps > 0.0 and (device.memory_bandwidth_gbps / device.num_sms) < 7.0
+        )
+        warp_eff = (
+            1.0 if total_warps >= 8 else ((1.10 if is_bw_starved else 1.36) if total_warps >= 4 else 1.70)
+        )
+        mem_warp_eff = (
+            1.0
+            if (total_warps >= 8 or (is_bw_starved and total_warps >= 4))
+            else (1.12 if total_warps >= 4 else 1.45)
+        )
         alu_warp_eff = min(1.0, total_warps / 4.0)
         accum_pressure = 1.15 if (wm * wn >= 4096 and wn >= 64 and not problem.use_f16_accum) else 1.0
         is_int4_a = layer.a_dtype == dtypes.int4
         is_int4_fast_ws = (
             is_moe and a_bits == 4 and bm == 8 and bn >= 128 and ctas >= 2 and self._moe_tpe(problem) <= 12.0
-        )
-        is_bw_starved = (
-            device.memory_bandwidth_gbps > 0.0 and (device.memory_bandwidth_gbps / device.num_sms) < 7.0
         )
         is_decode_ws = (
             use_ws
@@ -347,7 +353,7 @@ class Sm12xMmaStrategy(BaseMmaStrategy):
 
         extra_iter_clk = 0.0
         if k_ratio >= 4.0 and (bm >= 32 or has_partial):
-            extra_iter_clk += 110.0 * (k_ratio / 4.0)
+            extra_iter_clk += (45.0 if is_bw_starved else 110.0) * (k_ratio / 4.0)
         scale_group = max(layer.input_scale_group_size, layer.weight_scale_group_size)
         if scale_group > 0 and bk < scale_group:
             scale_penalty = 95.0 if has_partial else 55.0

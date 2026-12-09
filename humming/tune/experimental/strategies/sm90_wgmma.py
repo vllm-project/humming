@@ -245,9 +245,10 @@ class Sm90WgmmaStrategy(BaseMmaStrategy):
         # Guard against severe local-memory spills on dual-accumulator or register-sourced tiles.
         accum_div = 64 if problem.use_f16_accum else 32
         has_partial_a8 = self._has_partial_accum_a8(problem)
-        total_acc = ((bm * wn) // accum_div) * (2 if has_partial_a8 else 1)
+        accum_regs = (bm * wn) // accum_div
+        total_acc = (accum_regs * 3 // 2) if has_partial_a8 else accum_regs
         non_accum = (
-            (28 if (is_same_width and is_warp_spec) else (40 if is_same_width else 52))
+            (28 if (is_same_width and is_warp_spec) else (40 if (is_same_width or is_warp_spec) else 52))
             + (16 if not is_warp_spec else 0)
             + (12 if has_partial_a8 else 0)
         )
