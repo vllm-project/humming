@@ -251,6 +251,25 @@ class Sm90WgmmaStrategy(BaseMmaStrategy):
         )
         return total_acc + non_accum <= self._math_register_budget(problem, config)
 
+    def _ws_consumer_stage_unroll(
+        self,
+        problem: TuningProblem,
+        *,
+        bn: int,
+        bk: int,
+        num_stages: int,
+    ) -> int:
+        # When each K-stage already runs multiple partial-accum scale sub-iterations
+        # (e.g. gs=32/64 with bk=64/128) on wide tiles, unrolling 2 stages inflates
+        # live registers and slows the inner loop by 10-37%.
+        layer = problem.layer_config
+        group_sizes = [gs for gs in (layer.input_scale_group_size, layer.weight_scale_group_size) if gs > 0]
+        min_scale_group = min(group_sizes, default=0)
+        has_multi_scale_subiters = (
+            self._has_partial_accum_a8(problem) and min_scale_group > 0 and bk > min_scale_group and bn >= 128
+        )
+        return 1 if has_multi_scale_subiters else min(num_stages, 2)
+
     def _stage_unroll_for_config(
         self,
         problem: TuningProblem,
@@ -259,9 +278,11 @@ class Sm90WgmmaStrategy(BaseMmaStrategy):
         num_stages: int,
         use_stream_k: bool,
     ) -> tuple[int, int]:
-        del problem, use_stream_k
+        del use_stream_k
         if config.get("use_warp_spec", False):
-            return (1, min(num_stages, 2))
+            _, bn, bk = config["block_shape"]
+            consumer_unroll = self._ws_consumer_stage_unroll(problem, bn=bn, bk=bk, num_stages=num_stages)
+            return (1, consumer_unroll)
         return (num_stages, num_stages)
 
     def _make_tile(
@@ -331,7 +352,11 @@ class Sm90WgmmaStrategy(BaseMmaStrategy):
             for reuse_mode in reuse_order:
                 for num_stages in range(top_stages, 2, -1):
                     producer_unroll = 1 if use_warp_spec else num_stages
-                    consumer_unroll = min(num_stages, 2) if use_warp_spec else num_stages
+                    consumer_unroll = (
+                        self._ws_consumer_stage_unroll(problem, bn=bn, bk=bk, num_stages=num_stages)
+                        if use_warp_spec
+                        else num_stages
+                    )
                     candidate = {
                         "mma_type": "wgmma",
                         "block_shape": (bm, bn, bk),
@@ -393,9 +418,7 @@ class Sm90WgmmaStrategy(BaseMmaStrategy):
         total_wgs = num_wgs * active_ctas
 
         # Two active math warpgroups per SM saturate Hopper WGMMA; 1 WG underutilizes Tensor Cores.
-        # Half-width WGMMA (wn <= 16 -> m64n64) incurs extra issue/wait overhead vs m64n128 (wn >= 32).
         wg_eff = 1.0 if total_wgs >= 2 else (1.42 if bm <= 32 else 1.72)
-        wgmma_n_eff = 1.18 if (wn <= 16 and bm >= 96 and has_partial_a8) else 1.0
         ws_tc_scale = 0.90 if (use_ws and bm >= 32) else 1.0
         is_non_tma_a_ws = is_moe and use_ws and not config.get("use_tma_a", True) and bm <= 16
         is_tiny_moe_ws = is_moe and use_ws and bm <= 16
@@ -441,7 +464,7 @@ class Sm90WgmmaStrategy(BaseMmaStrategy):
             mma_type="wgmma",
             eff_bm_tc=eff_bm_tc,
             warps_m_dequant=1,
-            tc_warp_eff=wg_eff * wgmma_n_eff * ws_tc_scale,
+            tc_warp_eff=wg_eff * ws_tc_scale,
             alu_warp_eff=min(1.0, total_wgs * 0.65),
             mem_warp_eff=math.sqrt(wg_eff),
             load_eff=load_eff,
