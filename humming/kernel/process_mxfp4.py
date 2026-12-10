@@ -25,6 +25,7 @@ class ProcessMxfp4W4A8Kernel(KernelRuntime):
             ctypes.c_void_p,
             ctypes.c_void_p,
             ctypes.c_void_p,
+            ctypes.c_uint64,
             ctypes.c_uint32,
         )
         self.prepare()
@@ -39,11 +40,16 @@ class ProcessMxfp4W4A8Kernel(KernelRuntime):
         assert outputs.dtype == torch.int32
         assert delta_scale_offsets.dtype == torch.uint8
         assert inputs.nelement() == outputs.nelement()
-        assert inputs.nelement() == delta_scale_offsets.nelement() * 4
+        assert inputs.nelement() % 4 == 0
+        num_groups = inputs.nelement() // 4
+        assert delta_scale_offsets.nelement() > 0
+        assert num_groups % delta_scale_offsets.nelement() == 0
+        repeat_count = num_groups // delta_scale_offsets.nelement()
+        assert repeat_count > 0 and (repeat_count & (repeat_count - 1)) == 0
+        repeat_shift = repeat_count.bit_length() - 1
 
         func = self.load_cubin()
         device = inputs.device
-        num_groups = delta_scale_offsets.nelement()
         config = cbd.CUlaunchConfig()
         config.gridDimX = math.ceil(num_groups / 128)
         config.gridDimY = 1
@@ -58,6 +64,7 @@ class ProcessMxfp4W4A8Kernel(KernelRuntime):
             outputs.data_ptr(),
             delta_scale_offsets.data_ptr(),
             num_groups,
+            repeat_shift,
         )
 
         cbd.cuLaunchKernelEx(config, func, (arg_values, self.arg_types), 0)

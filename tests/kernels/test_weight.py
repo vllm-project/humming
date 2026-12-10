@@ -242,3 +242,65 @@ def test_repack_weight_inplace_rejects_resize():
     with pytest.raises(AssertionError):
         ops.repack_weight(inputs, 4, 16, True, outputs=torch.empty_like(inputs), inplace=True)
     assert torch.all(inputs == 0)
+
+
+def _mxfp4_shift_nibble_ref(nibble: int, delta: int) -> int:
+    if nibble == 8:
+        nibble = 0
+    if delta == 0:
+        return nibble
+    e2m1_mag = (0.0, 0.5, 1.0, 1.5, 2.0, 3.0, 4.0, 6.0)
+    sign = (nibble >> 3) & 1
+    mag = e2m1_mag[nibble & 7] * (2.0 ** (-delta))
+    if mag < 0.25:
+        out_mag = 0
+    elif mag < 0.75:
+        out_mag = 1
+    elif mag <= 1.25:
+        out_mag = 2
+    elif mag < 1.75:
+        out_mag = 3
+    elif mag <= 2.5:
+        out_mag = 4
+    elif mag < 3.5:
+        out_mag = 5
+    elif mag <= 5.0:
+        out_mag = 6
+    else:
+        out_mag = 7
+    return (sign << 3) | out_mag
+
+
+@pytest.mark.skipif(not torch.cuda.is_available(), reason="CUDA is required")
+@pytest.mark.parametrize("repeat_count", [1, 2, 4])
+def test_process_mxfp4_w4a8_weight_bit_exact(repeat_count):
+    deltas = list(range(10)) + [32, 126]
+    num_delta = len(deltas)
+    num_groups = num_delta * repeat_count
+
+    # Pack all 16 E2M1 nibbles twice into each 32-nibble (4x int32) group.
+    words = []
+    expected_words = []
+    for group_idx in range(num_groups):
+        delta = deltas[group_idx // repeat_count]
+        for word_idx in range(4):
+            in_word = 0
+            out_word = 0
+            for lane in range(8):
+                nibble = (word_idx * 8 + lane + group_idx) & 0xF
+                in_word |= nibble << (lane * 4)
+                out_word |= _mxfp4_shift_nibble_ref(nibble, delta) << (lane * 4)
+            words.append(in_word - (1 << 32) if in_word >= (1 << 31) else in_word)
+            expected_words.append(out_word - (1 << 32) if out_word >= (1 << 31) else out_word)
+
+    inputs = torch.tensor(words, dtype=torch.int32, device="cuda").reshape(num_delta, repeat_count * 4)
+    expected = torch.tensor(expected_words, dtype=torch.int32, device="cuda").reshape_as(inputs)
+    delta_scale_offsets = torch.tensor(deltas, dtype=torch.uint8, device="cuda").reshape(num_delta, 1)
+
+    actual = ops.process_mxfp4_w4a8_weight(inputs, delta_scale_offsets)
+    torch.testing.assert_close(actual, expected, rtol=0, atol=0)
+
+    prealloc = torch.empty_like(inputs)
+    returned = ops.process_mxfp4_w4a8_weight(inputs, delta_scale_offsets, outputs=prealloc)
+    assert returned is prealloc
+    torch.testing.assert_close(prealloc, expected, rtol=0, atol=0)
