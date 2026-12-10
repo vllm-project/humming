@@ -384,3 +384,105 @@ def test_inplace_validation_guards(shape_m):
         assert outputs is empty_outputs
         assert group_scales is not None and group_scales.shape == (0, 2)
         assert token_scales is None
+
+
+@pytest.mark.parametrize("zero_invalid", [False, True])
+@pytest.mark.parametrize("fill_mode", ["all_zero", "sparse"])
+@pytest.mark.parametrize(
+    "quant_mode,group_scale_dtype,hadamard_block_size,activation_type",
+    [
+        ("dynamic_group", "float32", 1, "none"),
+        ("dynamic_group", "float32", 128, "none"),
+        ("dynamic_group", "float32", 1, "binary_split"),
+        ("dynamic_group_token", "float8e4m3", 1, "none"),
+    ],
+)
+def test_grouped_mask_sparse_early_exit(
+    zero_invalid,
+    fill_mode,
+    quant_mode,
+    group_scale_dtype,
+    hadamard_block_size,
+    activation_type,
+):
+    quant_mode = InputQuantizationMode(quant_mode)
+    activation_type = ActivationType(activation_type)
+    quant_dtype = "int8" if quant_mode == InputQuantizationMode.DynamicGroupToken else "float8e4m3"
+    skip_if_process_input_unsupported(quant_dtype, group_scale_dtype)
+    torch.manual_seed(2)
+
+    num_experts = 8
+    rows_per_expert = 16
+    hidden_size = 512
+    input_width = hidden_size * (2 if activation_type.is_binary else 1)
+    inputs = torch.randn(num_experts * rows_per_expert, input_width, device="cuda", dtype=torch.bfloat16)
+    if fill_mode == "all_zero":
+        expert_tokens = torch.zeros(num_experts, device="cuda", dtype=torch.int32)
+    else:
+        expert_tokens = torch.tensor([0, 3, 0, 0, 5, 0, 1, 0], device="cuda", dtype=torch.int32)
+    local_rows = torch.arange(rows_per_expert, device="cuda")
+    valid_rows = (local_rows[None, :] < expert_tokens[:, None]).flatten()
+
+    activation_impl = ACTIVATION_TYPE_IMPL_TEST_MAP[activation_type]["impl"]
+    options = dict(
+        quant_mode=quant_mode.value,
+        quant_dtype=quant_dtype,
+        quant_group_size=128,
+        group_scale_dtype=group_scale_dtype,
+        activation_type=activation_type.value,
+        hadamard_block_size=hadamard_block_size,
+        layout="grouped_mask",
+        expert_tokens=expert_tokens,
+        zero_invalid=zero_invalid,
+    )
+
+    expected = process_input_ref(inputs, **options)
+    actual = process_input(inputs, activation_impl=activation_impl, **options)
+
+    assert_process_input_close(
+        actual,
+        expected,
+        quant_mode=quant_mode,
+        quant_dtype=quant_dtype,
+        group_scale_dtype=group_scale_dtype,
+        quant_group_size=128,
+        valid_rows=valid_rows,
+        zero_invalid=zero_invalid,
+    )
+
+
+@pytest.mark.parametrize("zero_invalid", [False, True])
+def test_grouped_mask_staged_group_token_sparse_early_exit(zero_invalid):
+    """Exercise the two-stage finalize_group_token_scales_kernel early-exit path."""
+    skip_if_process_input_unsupported("int8", "float8e4m3")
+    torch.manual_seed(3)
+
+    num_experts = 4
+    rows_per_expert = 8
+    hidden_size = 18432
+    inputs = torch.randn(num_experts * rows_per_expert, hidden_size, device="cuda", dtype=torch.bfloat16)
+    expert_tokens = torch.tensor([0, 2, 0, 1], device="cuda", dtype=torch.int32)
+    local_rows = torch.arange(rows_per_expert, device="cuda")
+    valid_rows = (local_rows[None, :] < expert_tokens[:, None]).flatten()
+
+    options = dict(
+        quant_mode="dynamic_group_token",
+        quant_dtype="int8",
+        quant_group_size=16,
+        group_scale_dtype="float8e4m3",
+        layout="grouped_mask",
+        expert_tokens=expert_tokens,
+        zero_invalid=zero_invalid,
+    )
+    expected = process_input_ref(inputs, **options)
+    actual = process_input(inputs, **options)
+    assert_process_input_close(
+        actual,
+        expected,
+        quant_mode=InputQuantizationMode.DynamicGroupToken,
+        quant_dtype="int8",
+        group_scale_dtype="float8e4m3",
+        quant_group_size=16,
+        valid_rows=valid_rows,
+        zero_invalid=zero_invalid,
+    )
