@@ -1,0 +1,127 @@
+#pragma once
+
+#include <humming/memory/s2r_loader/loader_a.cuh>
+#include <humming/memory/s2r_loader/loader_as.cuh>
+#include <humming/memory/s2r_loader/loader_b.cuh>
+#include <humming/memory/s2r_loader/loader_bias.cuh>
+#include <humming/memory/s2r_loader/loader_bs.cuh>
+#include <humming/memory/s2r_loader/loader_bzp.cuh>
+#include <humming/utils/all.cuh>
+
+template <class Ctx, class MMA, class Epilogue>
+class S2RMemoryPipeline {
+private:
+  using MmaOpClass = typename Ctx::MmaOpClass;
+  using BlockShape = typename Ctx::BlockShape;
+  using WarpShape = typename Ctx::WarpShape;
+  using ElementA = typename Ctx::ElementA;
+
+  static constexpr bool kUseWgmma = Ctx::kUseWgmma;
+  static constexpr bool kUseMxmma = Ctx::kUseMxmma;
+  static constexpr uint32_t kPartMmaShapeK = Ctx::kPartMmaShapeK;
+  static constexpr uint32_t kNumStages = Ctx::TuningConfig::kNumStages;
+
+  static constexpr bool kHasInputScale = Ctx::kHasInputScale;
+  static constexpr bool kHasInputScale2 = Ctx::kHasInputScale2;
+  static constexpr bool kIsChannelInputScale = kHasInputScale && !Ctx::kIsGroupInputScale && !Ctx::kIsTensorInputScale;
+  static constexpr bool kIsChannelInputScale2 = !Ctx::kUseUmma && kHasInputScale2 && !Ctx::kIsTensorInputScale2;
+  static constexpr bool kIsGroupInputScale = kHasInputScale && Ctx::kIsGroupInputScale;
+  static constexpr bool kIsChannelWeightScale = Ctx::kIsChannelWeightScale;
+  static constexpr bool kIsChannelWeightScale2 = Ctx::kIsChannelWeightScale2;
+  static constexpr bool kIsGroupWeightScale = Ctx::kIsGroupWeightScale;
+  static constexpr bool kIsBlockWeightScale = Ctx::kIsBlockWeightScale;
+  static constexpr bool kIsGroupOrBlockWeightScale = kIsGroupWeightScale || kIsBlockWeightScale;
+
+  static constexpr bool kHasZeroPoint = Ctx::kHasZeroPoint;
+  static constexpr bool kHasBias = Ctx::kHasBias;
+
+  using LoaderA = S2RMemoryLoaderA<Ctx>;
+  using LoaderB = S2RMemoryLoaderB<Ctx>;
+  using LoaderAS = S2RMemoryLoaderAS<Ctx>;
+  using LoaderAS2 = S2RMemoryLoaderAS<Ctx, true>;
+  using LoaderBS = S2RMemoryLoaderBS<Ctx>;
+  using LoaderBZP = S2RMemoryLoaderBZP<Ctx>;
+  using LoaderBias = S2RMemoryLoaderBias<Ctx>;
+
+  CUDA_INLINE static uint32_t get_fragment_stage(uint32_t stage_id, uint32_t iter_id) {
+    if (iter_id < Ctx::kWarpIters) return stage_id;
+    return stage_id + 1 == kNumStages ? 0 : stage_id + 1;
+  }
+
+public:
+  Ctx &ctx;
+  MMA &mma;
+  Epilogue &epilogue;
+  LoaderA loader_a;
+  LoaderB loader_b;
+  LoaderAS loader_as;
+  LoaderAS2 loader_as2;
+  LoaderBS loader_bs;
+  LoaderBZP loader_bzp;
+  LoaderBias loader_bias;
+
+  CUDA_INLINE
+  S2RMemoryPipeline(Ctx &ctx, MMA &mma, Epilogue &epilogue)
+      : ctx(ctx), mma(mma), epilogue(epilogue),
+        loader_a(ctx), loader_b(ctx), loader_as(ctx), loader_as2(ctx),
+        loader_bs(ctx), loader_bzp(ctx), loader_bias(ctx) {
+  }
+
+  CUDA_INLINE void seek(uint32_t m_offset) {
+    if constexpr (kHasInputScale) loader_as.seek(m_offset);
+    if constexpr (Ctx::kWgmmaUseLateAS) mma.m_scale_offset = Ctx::kIsGroupedGemm ? m_offset % 4 : 0;
+    if constexpr (kHasInputScale2) loader_as2.seek(m_offset);
+  }
+
+  template <bool kIsFirst = false>
+  CUDA_INLINE void load_stage_iter(uint32_t stage_id, uint32_t iter_id) {
+    load_stage_iter_data(stage_id, iter_id);
+    load_stage_iter_scales<kIsFirst>(stage_id, iter_id);
+  }
+
+  CUDA_INLINE void load_stage_iter_data(uint32_t stage_id, uint32_t iter_id) {
+    stage_id = get_fragment_stage(stage_id, iter_id);
+    iter_id = iter_id % Ctx::kWarpIters;
+    uint32_t buffer_id = iter_id % 2;
+
+    if constexpr (!Ctx::kUseWgmmaSs)
+      loader_b.load(stage_id, mma.regs_qb_as_ptr(buffer_id), iter_id);
+    if constexpr (!kUseWgmma && !Ctx::kUseUmma)
+      loader_a.load(stage_id, mma.regs_a_as_ptr(buffer_id), iter_id);
+  }
+
+  template <bool kIsFirst = false>
+  CUDA_INLINE void load_stage_iter_scales(uint32_t stage_id, uint32_t iter_id) {
+    stage_id = get_fragment_stage(stage_id, iter_id);
+    iter_id = iter_id % Ctx::kWarpIters;
+    uint32_t buffer_id = iter_id % 2;
+    uint32_t k_iter_id = Ctx::kUsePackedKLayout ? 0 : iter_id;
+    uint32_t bs_iter_id = Ctx::kUsePackedKLayout && Ctx::kUseFusedE8m0Scale ? iter_id : k_iter_id;
+
+    if constexpr (USE_PPU && !kUseMxmma && kIsGroupOrBlockWeightScale)
+      loader_bs.load(stage_id, mma.arith.regs_bs_as_ptr(buffer_id), bs_iter_id);
+    if constexpr (kUseMxmma) {
+      if constexpr (kIsGroupInputScale)
+        loader_as.load_sf(stage_id, mma.regs_sfa_as_ptr(buffer_id), k_iter_id);
+      if constexpr (kIsGroupOrBlockWeightScale)
+        loader_bs.load_sf(stage_id, mma.regs_sfb_as_ptr(buffer_id), k_iter_id);
+    } else if constexpr (!Ctx::kUseBlockScaledMma) {
+      if constexpr (kIsGroupInputScale && !Ctx::kWgmmaUseLateAS)
+        loader_as.load(stage_id, mma.arith.regs_as_as_ptr(buffer_id), k_iter_id);
+      if constexpr (!USE_PPU && kIsGroupOrBlockWeightScale)
+        loader_bs.load(stage_id, mma.arith.regs_bs_as_ptr(buffer_id), bs_iter_id);
+    }
+    if constexpr (kHasZeroPoint && (kIsGroupOrBlockWeightScale || kIsFirst)) {
+      loader_bzp.load(stage_id, mma.arith.regs_zp_as_ptr(buffer_id), k_iter_id);
+    }
+  }
+
+  CUDA_INLINE void load_channel(uint32_t slice_id) {
+    auto &smem = ctx.smem;
+    if constexpr (kIsChannelInputScale) loader_as.load_channel(epilogue.arith.regs_as_as_ptr());
+    if constexpr (kIsChannelInputScale2) loader_as2.load_channel(epilogue.arith.regs_as_as_ptr());
+    if constexpr (kIsChannelWeightScale) loader_bs.load_channel(epilogue.arith.regs_bs_as_ptr());
+    if constexpr (kIsChannelWeightScale2) loader_bias.load(smem.bs2_c, epilogue.arith.regs_bs2_as_ptr(), 1);
+    if constexpr (kHasBias) loader_bias.load(smem.bias, epilogue.arith.regs_bias_as_ptr(), slice_id == 0);
+  }
+};
