@@ -236,11 +236,13 @@ class Sm120Heuristics(Sm89Heuristics):
         cls._tune_short_moe_residency(layer_config, config, gemm_type, shape_m, use_m_major_input_scale)
         previous_block_m = config["block_shape"][0]
         cls._tune_moe_tiles(layer_config, config, gemm_type, shape_m, use_m_major_input_scale)
+        is_fp8 = a in (dtypes.float8e4m3, dtypes.float8e5m2) and a == layer_config.b_dtype
+        if is_fp8:
+            cls._tune_fp8_indexed_moe(layer_config, config, gemm_type, shape_m, use_m_major_input_scale)
         should_align_scales = not config.get("use_warp_spec", False)
         should_align_scales |= config["block_shape"][0] > previous_block_m
         if should_align_scales:
             cls._align_moe_scale_tiles(layer_config, config, gemm_type, use_m_major_input_scale)
-        is_fp8 = a in (dtypes.float8e4m3, dtypes.float8e5m2) and a == layer_config.b_dtype
         use_grouped_raster = cls.sm_version == 120 and gemm_type == GemmType.GROUPED_CONTIGUOUS
         if use_grouped_raster and is_fp8 and layer_config.is_block_weight_scale:
             config["raster_group_m"] = get_moe_raster_group_m(
@@ -251,6 +253,67 @@ class Sm120Heuristics(Sm89Heuristics):
         if gemm_type != GemmType.DENSE:
             config["evict_weights_first"] = tokens_per_expert <= config["block_shape"][0] / 2
         return config
+
+    @classmethod
+    def _tune_fp8_indexed_moe(cls, layer_config, config, gemm_type, shape_m, use_m_major_input_scale) -> None:
+        """Select wide-N multi-CTA tiles for SM120 FP8 block-scaled indexed MoE.
+
+        Args:
+            layer_config: Layer geometry, dtypes, and quantization metadata.
+            config: Heuristic config dictionary updated in place when valid.
+            gemm_type: GEMM dispatch type.
+            shape_m: Total routed tokens across experts.
+            use_m_major_input_scale: Whether input scales use M-major layout.
+        """
+        if cls.sm_version != 120 or gemm_type != GemmType.INDEXED:
+            return
+        if config.get("use_f16_accum", False):
+            return
+        if not layer_config.is_block_weight_scale:
+            return
+        if get_default_mma_type(layer_config) != MmaType.MMA:
+            return
+
+        num_experts = layer_config.num_experts or 1
+        tokens_per_expert = shape_m / num_experts
+        if tokens_per_expert <= 2.0:
+            return
+
+        if tokens_per_expert <= 8.0:
+            block_shape = (16, 256, 64)
+            warp_shape = (16, 64, 64)
+            num_ctas_per_sm = 2
+            num_stages = 2
+        elif tokens_per_expert <= 32.0:
+            block_shape = (32, 256, 64)
+            warp_shape = (32, 32, 64)
+            num_ctas_per_sm = 2
+            num_stages = 2
+        elif tokens_per_expert <= 64.0:
+            block_shape = (64, 128, 64)
+            warp_shape = (32, 32, 64)
+            num_ctas_per_sm = 2
+            num_stages = 3
+        else:
+            block_shape = (64, 256, 64)
+            warp_shape = (32, 64, 64)
+            num_ctas_per_sm = 1
+            num_stages = 4 if layer_config.shape_k <= 512 else 3
+
+        _, block_n, block_k = block_shape
+        if layer_config.shape_n % block_n or layer_config.shape_k % block_k:
+            return
+
+        candidate = config | {
+            "block_shape": block_shape,
+            "warp_shape": warp_shape,
+            "num_ctas_per_sm": num_ctas_per_sm,
+            "num_stages": num_stages,
+            "use_stream_k": False,
+            "smem_reuse_mode": "all_stages",
+        }
+        if cls._fit_moe_tile_pipeline(layer_config, candidate, gemm_type, use_m_major_input_scale):
+            config.update(candidate)
 
     @classmethod
     def _tune_short_moe_residency(
