@@ -141,8 +141,27 @@ public:
     }
   }
 
+  // Loads this lane's K16 x N64 gathered words with one transposed ldmatrix, whose
+  // per-lane row addresses absorb the gather. Word kh + 2h holds, for k = 8kh + 2t + e
+  // in 16-bit half e, the four E2M1 values at n = g + 8(4h + r) in bit slot r
+  // (humming.gathered); WMMA::transform_b decodes them.
+  CUDA_INLINE
+  void load_gathered(uint32_t stage_id, uint32_t *regs_ptr, uint32_t iter_id) {
+    static_assert(WarpShape::N == 64 && ElementQB::kBits == 4 && ElementA::kBits == 16);
+    constexpr uint32_t kRowInt4s = BlockShape::N * ElementQB::kBits / 128;
+    const uint32_t lane_id = ctx.lane_id();
+    // Matrix lane / 8 = kh + 2h; its row lane % 8 is k = 8kh + lane % 8 of this K16 step.
+    const uint32_t kh = lane_id / 8 % 2;
+    const uint32_t half = lane_id / 16;
+    const uint32_t row = ctx.k_warp_offset() + iter_id * 16 + kh * 8 + lane_id % 8;
+    const uint32_t col = ctx.n_warp_offset() * ElementQB::kBits / 128 + half;
+    const uint32_t chunk = row * kRowInt4s + (col ^ gathered_chunk_swizzle<kRowInt4s * 16>(row));
+    ld_shared<4, true>(ctx.smem_stage_b_addr(stage_id) + chunk * 16, reinterpret_cast<int4 *>(regs_ptr));
+  }
+
   CUDA_INLINE
   void load(uint32_t stage_id, uint32_t *regs_ptr, uint32_t iter_id) {
+    if constexpr (Ctx::kUseGatheredK) return load_gathered(stage_id, regs_ptr, iter_id);
     if constexpr (Ctx::kUseLdmatrixDequant) return load_dequant(stage_id, regs_ptr, iter_id);
     if constexpr (Ctx::kUseRawWeight || Ctx::kUseFlatWeight) return load_native(stage_id, regs_ptr, iter_id);
     if constexpr (Ctx::kUsePackedKLayout) return load_packed_k(stage_id, regs_ptr, iter_id);

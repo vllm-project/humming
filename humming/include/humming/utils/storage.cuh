@@ -114,6 +114,12 @@
 #define IF_USE_WARP_SPEC(x)
 #endif
 
+#if HUMMING_USE_GATHERED_K
+#define IF_USE_GATHERED_K(x) x
+#else
+#define IF_USE_GATHERED_K(x)
+#endif
+
 
 template <
     class MmaOpClass,
@@ -214,6 +220,8 @@ public:
                                                ? CEIL_DIV(kNumGroupsB, 4) * MAX(BlockShape::N, 128) / 4
                                                : kNumGroupsB * kSmemStrideBS;
   static constexpr uint32_t kStageSizeBZP = kNumGroupsB * kSmemStrideBZP;
+  // Gathered K: the tile's whole scale block (every K group, BlockN scales each).
+  static constexpr uint32_t kGatheredTileSizeBS = LayerConfig::kShapeK / 32 * BlockShape::N * ElementBS::kBits / 128;
 
   static constexpr uint32_t kChannelSizeAS = kHasChannelInputScale ? kScaleBlockM / 4 : 0;
   static constexpr uint32_t kChannelSizeBS = kIsChannelWeightScale ? kSmemStrideBS : 0;
@@ -244,6 +252,8 @@ public:
     IF_HAS_STAGE_WEIGHT_SCALE(alignas(128) int4 bs[kStageSizeBS];)
     IF_HAS_STAGE_ZERO_POINT(alignas(128) int4 bzp[kStageSizeBZP];)
     IF_HAS_UMMA_SCALE_SCRATCH(alignas(128) int4 umma_scales[kStageSizeUmmaScales];)
+    // Gathered K: byte offset of each stage row's scale group row in gk_tile_dq_bs.
+    IF_USE_GATHERED_K(alignas(16) uint32_t gk_scale_offsets[BlockShape::K];)
   };
 
   IF_HAS_CHANNEL_ZERO_POINT(alignas(128) int4 bzp_c[kChannelSizeBZP];)
@@ -276,6 +286,14 @@ public:
   IF_USE_GROUPED_RASTER(uint32_t expert_m_block_offset[kNumExperts + 1];)
   IF_IS_GROUPED_GEMM(uint32_t total_m_blocks[1];)
   IF_IS_GROUPED_CONTIGUOUS_GEMM(uint32_t expert_offset[kNumExperts + 1];)
+  // Gathered K, loaded once per tile: the expert's listed K rows, its E8M0 scale block,
+  // and that block dequantized to 16-bit (N in each lane's natural order).
+  // Gathered K, loaded once per launch: listed row counts and first M block per expert.
+  IF_USE_GATHERED_K(alignas(16) uint32_t gk_counts[kNumExperts];)
+  IF_USE_GATHERED_K(uint32_t gk_m_block_offset[kNumExperts + 1];)
+  IF_USE_GATHERED_K(alignas(128) uint16_t gk_rows[LayerConfig::kShapeK + BlockShape::K];)
+  // The tile's 16-bit scale block (scale groups of the tile's rows only).
+  IF_USE_GATHERED_K(alignas(128) int4 gk_tile_dq_bs[kGatheredTileSizeBS];)
 
   IF_USE_MBARRIER(alignas(128) uint64_t load_mbar[kNumStages + 2];)
   IF_USE_WARP_SPEC(uint64_t math_mbar[kNumMathMbarriers];)

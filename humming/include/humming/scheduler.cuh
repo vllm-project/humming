@@ -54,6 +54,17 @@ private:
   uint32_t dp_mn_iters;
   uint32_t dp_mn_next_index;
 
+  // Gathered K with stream-K: every tile's listed rows are split into
+  // gathered_num_slices K ranges, one (tile, slice) work item per CTA.
+  static constexpr bool kUseGatheredSplitK = Ctx::kUseGatheredK && kUseStreamK;
+  static constexpr uint32_t kMaxGatheredSlices = 8;
+  uint32_t gathered_num_slices = 1;
+  uint32_t gathered_num_items = 0;
+  uint32_t gathered_next_item = 0;
+  uint32_t preloaded_rows_expert = 0xffffffffu;
+  // Gathered K: the first tile's whole scale block, copied before the PDL wait.
+  bool preloaded_scales = false;
+
 public:
   Ctx &ctx;
 
@@ -95,9 +106,26 @@ public:
     }
     mn_blocks = m_blocks * N_BLOCKS;
     mnk_blocks = mn_blocks * kStreamKBlocks;
+    if constexpr (Ctx::kUseGatheredK) load_gathered_counts_and_first_rows();
     uint32_t kNumCtaGroups = gridDim.x / kCtaGroupSize;
 
-    if constexpr (kUseStreamK) {
+    if constexpr (kUseGatheredSplitK) {
+      // Split only when tiles are scarce, and never below one K block per slice
+      // for any expert that has tiles.
+      const uint32_t lane = threadIdx.x % 32;
+      uint32_t min_k_blocks = kMaxGatheredSlices;
+      for (uint32_t expert = lane; expert < kNumExperts; expert += 32) {
+        if (ctx.smem.expert_tokens[expert]) {
+          const uint32_t k_blocks = MAX(1u, CEIL_DIV(ctx.smem.gk_counts[expert], BlockShape::K));
+          min_k_blocks = MIN(min_k_blocks, k_blocks);
+        }
+      }
+      min_k_blocks = __reduce_min_sync(0xffffffff, min_k_blocks);
+      if (mn_blocks) gathered_num_slices = MAX(1u, MIN(gridDim.x / mn_blocks, min_k_blocks));
+      gathered_num_items = mn_blocks * gathered_num_slices;
+      gathered_next_item = blockIdx.x;
+      dp_mn_iters = 0;
+    } else if constexpr (kUseStreamK) {
       uint32_t streamk_mn_blocks = mn_blocks;
       if (mn_blocks > kNumCtaGroups) {
         streamk_mn_blocks = mn_blocks % kNumCtaGroups;
@@ -222,11 +250,110 @@ public:
 
         m_blocks = warp_reduce_add(tmp_m_blocks);
         if (threadIdx.x == 0) ctx.smem.total_m_blocks[0] = m_blocks;
+
+        if constexpr (Ctx::kUseGatheredK) {
+          // First M block of each expert, for looking up a tile's expert directly.
+          __syncwarp();
+          const uint32_t lane = threadIdx.x;
+          uint32_t carry = 0;
+          for (uint32_t base = 0; base < kNumExperts; base += 32) {
+            const uint32_t expert = base + lane;
+            uint32_t blocks = expert < kNumExperts ? CEIL_DIV(ctx.smem.expert_tokens[expert], BlockShape::M) : 0;
+            PRAGMA_UNROLL
+            for (uint32_t delta = 1; delta < 32; delta <<= 1) {
+              const uint32_t previous = __shfl_up_sync(0xffffffff, blocks, delta);
+              if (lane >= delta) blocks += previous;
+            }
+            if (expert < kNumExperts) ctx.smem.gk_m_block_offset[expert + 1] = carry + blocks;
+            carry += __shfl_sync(0xffffffff, blocks, 31);
+          }
+          if (lane == 0) ctx.smem.gk_m_block_offset[0] = 0;
+        }
       }
 
       __syncthreads();
       m_blocks = ctx.smem.total_m_blocks[0];
     }
+  }
+
+  // Gathered K: row counts and lists come from the preceding launch, so they load
+  // after the expert layout (which overlaps that launch's tail). The first tile's
+  // whole row list loads together with the counts, in one round trip.
+  CUDA_INLINE
+  void load_gathered_counts_and_first_rows() {
+    // The first tile's (expert, N block) follow from the expert layout alone, and scales
+    // are weights: its scale block copies while the preceding launch finishes.
+    if constexpr (!kUseGatheredSplitK && !Ctx::kUseWarpSpec) {
+      if (blockIdx.x < mn_blocks) {
+        uint32_t m_id, n_id;
+        map_mn_block(blockIdx.x, m_id, n_id);
+        prefetch_gathered_scales(find_m_block_expert(ctx.smem.gk_m_block_offset, m_id), n_id);
+        preloaded_scales = true;
+      }
+    }
+    if constexpr (Ctx::kUsePdl) griddepcontrol_wait();
+    legacy_load_2d<kUseCpAsync, kNumExperts, kNumThreads, 1, 1>(ctx.params.expert_ids_ptr, ctx.smem.gk_counts);
+    if constexpr (!kUseGatheredSplitK) {
+      if (blockIdx.x < mn_blocks) {
+        uint32_t m_id, n_id;
+        map_mn_block(blockIdx.x, m_id, n_id);
+        preloaded_rows_expert = find_m_block_expert(ctx.smem.gk_m_block_offset, m_id);
+        const uint16_t *expert_rows = reinterpret_cast<const uint16_t *>(ctx.params.sorted_ids_ptr) + preloaded_rows_expert * ProblemShape::K;
+        const int4 *source = reinterpret_cast<const int4 *>(expert_rows);
+        int4 *destination = reinterpret_cast<int4 *>(ctx.smem.gk_rows);
+        for (uint32_t i = threadIdx.x; i < ProblemShape::K / 8; i += kNumThreads)
+          legacy_load<kUseCpAsync>(source + i, destination + i);
+      }
+    }
+    cp_async_commit_group();
+    cp_async_wait_group<0>();
+    __syncthreads();
+  }
+
+  // Every scale group of an (expert, N block)'s 16-bit scale block (cp.async, uncommitted).
+  CUDA_INLINE
+  void prefetch_gathered_scales(uint32_t expert, uint32_t n_block) {
+    using ElementBS = typename Ctx::ElementBS;
+    static_assert(ElementBS::kBits == 16 && kUseCpAsync);
+    constexpr uint32_t kRowInt4s = BlockShape::N * ElementBS::kBits / 128;
+    constexpr uint32_t kGmemStride = ProblemShape::N * ElementBS::kBits / 128;
+    constexpr uint32_t kGroups = ProblemShape::K / Ctx::kWeightScaleGroupSize;
+    const int4 *source = reinterpret_cast<const int4 *>(ctx.params.bs) + expert * kGmemStride * kGroups + n_block * kRowInt4s;
+    for (uint32_t i = threadIdx.x; i < kGroups * kRowInt4s; i += kNumThreads)
+      legacy_load<kUseCpAsync>(source + i / kRowInt4s * kGmemStride + i % kRowInt4s, ctx.smem.gk_tile_dq_bs + i);
+  }
+
+  // Gathered K: true once, for the first tile, when its whole scale block is already in SMEM.
+  CUDA_INLINE
+  bool take_preloaded_scales() {
+    const bool is_preloaded = preloaded_scales;
+    preloaded_scales = false;
+    return is_preloaded;
+  }
+
+  // Gathered K: true once, for the first tile, when its whole row list is already in SMEM.
+  CUDA_INLINE
+  bool take_preloaded_rows() {
+    const bool is_preloaded = preloaded_rows_expert == expert_id;
+    preloaded_rows_expert = 0xffffffffu;
+    return is_preloaded;
+  }
+
+  // The last expert whose first M block is at or before m_id (empty experts share
+  // their successor's offset, so the search skips them).
+  CUDA_INLINE
+  static uint32_t find_m_block_expert(const uint32_t *expert_m_block_offset, uint32_t m_id) {
+    uint32_t lower = 0;
+    uint32_t upper = kNumExperts;
+    PRAGMA_UNROLL
+    for (uint32_t step = 0; step < constexpr_log2(2 * kNumExperts - 1); ++step) {
+      const uint32_t middle = (lower + upper) >> 1;
+      if (m_id >= expert_m_block_offset[middle])
+        lower = middle;
+      else
+        upper = middle;
+    }
+    return lower;
   }
 
   CUDA_INLINE
@@ -245,9 +372,33 @@ public:
     }
   }
 
+  CUDA_INLINE
+  bool get_next_gathered_split_block() {
+    if (gathered_next_item >= gathered_num_items) return false;
+    const uint32_t mn_index = gathered_next_item / gathered_num_slices;
+    slice_id = gathered_next_item % gathered_num_slices;
+    slice_count = gathered_num_slices;
+    gathered_next_item += gridDim.x;
+
+    map_mn_block(mn_index, m_block_id, n_block_id);
+    fetch_moe_group_block();
+    get_gathered_slice_range(expert_id, slice_id, slice_count, k_block_id, slice_iters);
+    locks_offset = mn_index;
+    return true;
+  }
+
+  // Slices of a tile take near-equal K block ranges of its expert's row list.
+  CUDA_INLINE
+  void get_gathered_slice_range(uint32_t expert, uint32_t slice, uint32_t num_slices, uint32_t &first_block, uint32_t &num_blocks) {
+    const uint32_t k_blocks = MAX(1u, CEIL_DIV(ctx.smem.gk_counts[expert], BlockShape::K));
+    first_block = slice * k_blocks / num_slices;
+    num_blocks = (slice + 1) * k_blocks / num_slices - first_block;
+  }
+
   template <bool kDeferMoeIndexFetch = false>
   CUDA_INLINE
   bool get_next_block() {
+    if constexpr (kUseGatheredSplitK) return get_next_gathered_split_block();
     bool has_next_block = false;
     // Derive the non-Stream-K predicate from the index. Updating a cached predicate
     // inside this branch can make ptxas mispredicate the current tile's TMA coordinates.
@@ -277,6 +428,10 @@ public:
     }
     if constexpr (kIsGroupedGemm) {
       if (has_next_block) fetch_moe_group_block();
+    }
+    if constexpr (Ctx::kUseGatheredK) {
+      // Only the listed K rows are read; a tile without rows still runs one zero block.
+      if (has_next_block) slice_iters = MAX(1u, CEIL_DIV(ctx.smem.gk_counts[expert_id], BlockShape::K));
     }
 
     return has_next_block;
@@ -324,19 +479,13 @@ public:
 
   CUDA_INLINE
   void fetch_moe_group_block() {
-    if constexpr (kUseGroupedRaster) {
-      uint32_t lower = 0;
-      uint32_t upper = kNumExperts;
-      PRAGMA_UNROLL
-      for (uint32_t step = 0; step < constexpr_log2(2 * kNumExperts - 1); ++step) {
-        const uint32_t middle = (lower + upper) >> 1;
-        if (m_block_id >= ctx.smem.expert_m_block_offset[middle])
-          lower = middle;
-        else
-          upper = middle;
-      }
-      expert_id = lower;
-      const uint32_t first_block = ctx.smem.expert_m_block_offset[expert_id];
+    if constexpr (kUseGroupedRaster || Ctx::kUseGatheredK) {
+      const uint32_t *expert_m_block_offset = [&] {
+        if constexpr (Ctx::kUseGatheredK) return ctx.smem.gk_m_block_offset;
+        else return ctx.smem.expert_m_block_offset;
+      }();
+      expert_id = find_m_block_expert(expert_m_block_offset, m_block_id);
+      const uint32_t first_block = expert_m_block_offset[expert_id];
       uint32_t expert_offset;
       if constexpr (kIsGroupedContiguousGemm) {
         expert_offset = ctx.smem.expert_offset[expert_id];
