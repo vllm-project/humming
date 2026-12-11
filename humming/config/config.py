@@ -524,6 +524,20 @@ class ComputeConfig(BaseHummingConfig):
     use_batch_invariant: bool = False
     use_m_major_input_scale: bool = False
     gemm_type: GemmType | None = None
+    # Grouped-contiguous MoE that reads only listed K rows of each expert's weight.
+    # The launch passes per-expert row lists in `sorted_ids` ([E, K] 16-bit, ascending,
+    # padded to whole K blocks with the last listed row, or 0 when none) and row counts
+    # in `expert_ids` ([E] uint32). Weights use the row-addressable layout of
+    # `humming.gathered.pack_gathered_weight` and BF16 scales from
+    # `pack_gathered_weight_scale`; inputs hold the listed columns compacted per expert
+    # and zero past each count. With use_stream_k,
+    # each launch splits every tile's listed rows across CTAs when tiles are scarce.
+    use_gathered_k: bool = False
+    # Gathered K with pair-aligned row lists: every 32-row scale group lists an even number
+    # of rows (an odd group repeats its last row once, with zero input), so both rows of
+    # each MMA row pair (2t, 2t + 1) share one scale group and the kernel loads one scale
+    # per pair (`humming.gathered.pair_align_rows`).
+    use_gathered_pair_aligned: bool = False
 
     _cpp_extra_names: ClassVar[tuple[str, ...]] = (
         "gemm_type_id",
@@ -542,6 +556,10 @@ class ComputeConfig(BaseHummingConfig):
         self.is_grouped_gemm = self.is_grouped_contiguous_gemm or self.is_grouped_masked_gemm
         if self.is_indexed_gemm:
             assert not self.use_m_major_input_scale, "indexed GEMM does not support m-major input scales"
+        if self.use_gathered_k:
+            assert self.is_grouped_contiguous_gemm, "gathered K requires grouped_contiguous GEMM"
+        if self.use_gathered_pair_aligned:
+            assert self.use_gathered_k, "pair-aligned row lists require gathered K"
 
     @property
     def gemm_type_id(self):

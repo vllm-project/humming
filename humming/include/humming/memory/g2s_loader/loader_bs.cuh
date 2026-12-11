@@ -60,6 +60,25 @@ public:
   uint32_t counter = 0;
   uint32_t scale_group_offset = 0;
 
+  // Gathered K: position in the current expert's row list.
+  uint32_t gathered_expert = 0;
+  uint32_t gathered_n_block = 0;
+  uint32_t gathered_k_block = 0;
+
+  // Copies the scale groups [groups.x, groups.y] of the tile's 16-bit scale block
+  // (this tile's BlockN scales each) with cp.async, at their group positions. The
+  // copy joins the first stage's group.
+  CUDA_INLINE void load_gathered_tile(uint2 groups) {
+    static_assert(kIsGroup && !kUseMxScale && !kUseTma && kUseCpAsync && ElementBS::kBits == 16);
+    constexpr uint32_t kRowInt4s = BlockShape::N * ElementBS::kBits / 128;
+    const uint32_t first_int4 = groups.x * kRowInt4s;
+    const uint32_t end_int4 = (groups.y + 1) * kRowInt4s;
+    const int4 *source = gmem_ptr_raw + gathered_expert * kGmemExpertStride + gathered_n_block * kRowInt4s;
+    int4 *destination = ctx.smem.gk_tile_dq_bs;
+    for (uint32_t i = first_int4 + ctx.load_thread_id(); i < end_int4; i += kNumLoadThreads)
+      legacy_load<kUseCpAsync>(source + i / kRowInt4s * kGmemStride + i % kRowInt4s, destination + i);
+  }
+
   CUDA_INLINE
   G2SMemoryLoaderBS(Ctx &ctx) : ctx(ctx) {
     const void *ptr = ctx.params.bs;
@@ -157,6 +176,12 @@ public:
 
   CUDA_INLINE
   void seek(uint32_t expert_id, uint32_t n_block_id, uint32_t k_block_id) {
+    if constexpr (Ctx::kUseGatheredK) {
+      gathered_expert = expert_id;
+      gathered_n_block = n_block_id;
+      gathered_k_block = k_block_id;
+      return;
+    }
     counter = k_block_id % kLoadsPerGroup;
     expert_index = expert_id;
     expert_row_start = expert_id * kRowsPerExpert;

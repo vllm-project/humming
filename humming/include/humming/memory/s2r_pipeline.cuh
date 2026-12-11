@@ -108,7 +108,9 @@ public:
     } else if constexpr (!Ctx::kUseBlockScaledMma) {
       if constexpr (kIsGroupInputScale && !Ctx::kWgmmaUseLateAS)
         loader_as.load(stage_id, mma.arith.regs_as_as_ptr(buffer_id), k_iter_id);
-      if constexpr (!USE_PPU && kIsGroupOrBlockWeightScale)
+      if constexpr (Ctx::kUseGatheredK)
+        loader_bs.load_gathered(ctx.smem.stages[stage_id].gk_scale_offsets, ctx.smem.gk_tile_dq_bs, mma.arith.gathered_bs[buffer_id], iter_id);
+      else if constexpr (!USE_PPU && kIsGroupOrBlockWeightScale)
         loader_bs.load(stage_id, mma.arith.regs_bs_as_ptr(buffer_id), bs_iter_id);
     }
     if constexpr (kHasZeroPoint && (kIsGroupOrBlockWeightScale || kIsFirst)) {

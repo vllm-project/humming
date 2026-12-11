@@ -849,3 +849,200 @@ def test_indexed_pdl_waits_for_routing_metadata(use_warp_spec):
         graph.replay()
     torch.cuda.synchronize()
     runner._assert_close(outputs, reference, use_stream_k=tuning.get("use_stream_k", False))
+
+
+_E2M1_VALUES = [0.0, 0.5, 1.0, 1.5, 2.0, 3.0, 4.0, 6.0, -0.0, -0.5, -1.0, -1.5, -2.0, -3.0, -4.0, -6.0]
+
+
+def _dequantize_mxfp4(weight: torch.Tensor, weight_scale: torch.Tensor) -> torch.Tensor:
+    """Canonical uint8 [E, N, K / 2] and E8M0 [E, N, K / 32] -> float32 [E, N, K]."""
+    codes = torch.stack((weight & 15, weight >> 4), dim=-1).flatten(-2).long()
+    values = torch.tensor(_E2M1_VALUES, device=weight.device)[codes]
+    scales = torch.exp2(weight_scale.float() - 127).repeat_interleave(32, dim=-1)
+    return values * scales
+
+
+@pytest.mark.parametrize("use_pair_aligned", [False, True])
+@pytest.mark.parametrize("use_pdl", [False, True])
+@pytest.mark.parametrize("use_stream_k", [False, True])
+@pytest.mark.parametrize("block_m", [8, 16])
+@pytest.mark.parametrize(("shape_n", "shape_k"), [(1024, 1024), (8192, 4096)])
+def test_grouped_gathered_k(block_m, shape_n, shape_k, use_stream_k, use_pdl, use_pair_aligned):
+    """Gathered K reads only each expert's listed K rows and matches the masked dense product."""
+    skip_if_unsupported(a_dtype=dtypes.bfloat16)
+    if torch.cuda.get_device_capability() != (9, 0):
+        pytest.skip("gathered K targets SM90")
+    from humming.gathered import (
+        compact_inputs_reference,
+        pack_gathered_weight,
+        pack_gathered_weight_scale,
+        pair_align_rows,
+    )
+
+    num_experts = 4
+    layer = LayerConfig(
+        shape_n=shape_n,
+        shape_k=shape_k,
+        num_experts=num_experts,
+        a_dtype=dtypes.bfloat16,
+        b_dtype=dtypes.float4e2m1,
+        c_dtype=dtypes.bfloat16,
+        bs_dtype=dtypes.bfloat16,
+        weight_scale_group_size=32,
+    )
+    compute = ComputeConfig(
+        gemm_type=GemmType.GROUPED_CONTIGUOUS, use_gathered_k=True, use_gathered_pair_aligned=use_pair_aligned
+    )
+    tuning = {
+        "mma_type": "mma",
+        "block_shape": (block_m, 128, 64),
+        "warp_shape": (block_m, 64, 32),
+        "num_stages": 4,
+        "num_ctas_per_sm": 2,
+        "use_stream_k": use_stream_k,
+        "use_pdl": use_pdl,
+        "use_tma": False,
+        "use_warp_spec": False,
+    }
+    kernel = HummingKernel.prepare_kernels(
+        layer.to_str(), compute.to_str(), tuning, device=torch.device("cuda", 0)
+    )
+
+    generator = torch.Generator(device="cuda").manual_seed(2026)
+    weight = torch.randint(
+        0, 256, (num_experts, shape_n, shape_k // 2), device="cuda", dtype=torch.uint8, generator=generator
+    )
+    weight_scale = torch.randint(
+        118, 124, (num_experts, shape_n, shape_k // 32), device="cuda", dtype=torch.uint8, generator=generator
+    )
+    weight_ref = _dequantize_mxfp4(weight, weight_scale)
+    packed_weight = pack_gathered_weight(weight)
+    packed_scale = pack_gathered_weight_scale(weight_scale)
+
+    capacity = 32
+    inputs = torch.empty(capacity, shape_k, device="cuda", dtype=torch.bfloat16)
+    compact = torch.empty_like(inputs)
+    output = torch.empty(capacity, shape_n, device="cuda", dtype=torch.bfloat16)
+    expert_layout = torch.zeros(num_experts + 1, device="cuda", dtype=torch.int32)
+    rows = torch.zeros(num_experts, shape_k, device="cuda", dtype=torch.int16)
+    counts = torch.zeros(num_experts, device="cuda", dtype=torch.int32)
+    locks = torch.zeros(1024, device="cuda", dtype=torch.int32)
+
+    def launch():
+        ops.launch_kernel(
+            configs=kernel,
+            inputs=compact,
+            weight=packed_weight,
+            weight_scale=packed_scale,
+            outputs=output,
+            sorted_ids=rows,
+            expert_ids=counts,
+            expert_layout=expert_layout,
+            valid_shape_m=capacity,
+            locks=locks,
+        )
+
+    launch()
+    graph = torch.cuda.CUDAGraph()
+    with torch.cuda.graph(graph):
+        launch()
+
+    # (rows per expert, listed K rows per expert): single rows, an expert spanning two
+    # M tiles, an expert with rows but no listed K, all K listed, and empty experts.
+    cases = [
+        ([1, 0, 3, 13], [7, 0, shape_k // 3, shape_k]),
+        ([2, 5, 0, 1], [0, 33, 0, 1]),
+        ([0, 0, 0, 9], [0, 0, 0, shape_k // 8 + 5]),
+        # Stream-K splits each tile's rows when all active experts list many rows.
+        ([1, 2, 0, 0], [shape_k // 2 + 3, shape_k, 5, 0]),
+        # More tiles than CTAs: later tiles use row lists prefetched by earlier ones.
+        ([9, 9, 9, 5], [shape_k // 4 + 1, 77, shape_k, 3]),
+    ]
+    for token_counts, k_counts in cases:
+        offsets = [0, *torch.tensor(token_counts).cumsum(0).tolist()]
+        expert_layout.copy_(torch.tensor(offsets, dtype=torch.int32))
+        rows.zero_()
+        listed_rows = []
+        list_counts = []
+        for expert, k_count in enumerate(k_counts):
+            listed = torch.randperm(shape_k, device="cuda", generator=generator)[:k_count].sort().values
+            listed_rows.append(listed.long())
+            if use_pair_aligned:
+                listed = pair_align_rows(listed)
+            list_count = listed.numel()
+            list_counts.append(list_count)
+            rows[expert, :list_count] = listed.short()
+            if list_count:
+                rows[expert, list_count:] = rows[expert, list_count - 1]
+        counts.copy_(torch.tensor(list_counts, dtype=torch.int32))
+        inputs.normal_(generator=generator)
+        compact.copy_(compact_inputs_reference(inputs, expert_layout, rows, counts))
+        output.fill_(-123)
+        graph.replay()
+        for expert, token_count in enumerate(token_counts):
+            start = offsets[expert]
+            if not token_count:
+                continue
+            columns = listed_rows[expert]
+            expert_input = inputs[start : start + token_count].float()[:, columns]
+            reference = expert_input @ weight_ref[expert][:, columns].T
+            tolerance = 0.02 * max(reference.abs().max().item(), 1.0)
+            torch.testing.assert_close(
+                output[start : start + token_count].float(),
+                reference.bfloat16().float(),
+                atol=tolerance,
+                rtol=0.02,
+            )
+        assert (output[offsets[-1] :] == -123).all()
+
+
+# The first two take the per-CTA prep, the last (>= 128 rows) the cooperative one.
+@pytest.mark.parametrize("token_counts", [[3, 1, 0, 9], [1, 1, 0, 0], [40, 1, 0, 130, 7, 0, 2, 600]])
+@pytest.mark.parametrize("shape_k", [1024, 4096])
+def test_prepare_gathered_relu2_inputs(token_counts, shape_k):
+    """The prep's lists and compacted ReLU^2 inputs match pair_align_rows and
+    compact_inputs_reference on the expert's nonzero channels."""
+    if torch.cuda.get_device_capability() != (9, 0):
+        pytest.skip("gathered K targets SM90")
+    from humming.gathered import (
+        compact_inputs_reference,
+        gathered_prep_workspace_size,
+        pair_align_rows,
+        prepare_gathered_relu2_inputs,
+    )
+
+    num_experts, block_k = len(token_counts), 128
+    generator = torch.Generator(device="cuda").manual_seed(0)
+    # Mostly negative (ReLU^2 keeps ~10% of channels), a block that squares to zero, and
+    # an all-negative row.
+    inputs = torch.randn(sum(token_counts), shape_k, device="cuda", generator=generator) - 1.3
+    inputs[0, :64] = 1e-30
+    inputs[token_counts[0]] = -1.0
+    inputs = inputs.bfloat16()
+    acts = (inputs.float().clamp_min(0) ** 2).bfloat16()
+    offsets = torch.tensor([0, *torch.tensor(token_counts).cumsum(0).tolist()], device="cuda")
+    rows = torch.full((num_experts, shape_k), -1, dtype=torch.int16, device="cuda")
+    counts = torch.full((num_experts,), -1, dtype=torch.int32, device="cuda")
+    compact = torch.full_like(acts, float("nan"))
+    workspace_size = gathered_prep_workspace_size(num_experts, shape_k)
+    workspace = torch.zeros(workspace_size, dtype=torch.int32, device="cuda")
+    for _ in range(2):  # the second call checks the workspace was left zero
+        prepare_gathered_relu2_inputs(inputs, offsets, block_k, rows, counts, compact, workspace)
+    assert not workspace.any()
+    expected_rows = torch.zeros_like(rows)
+    for expert in range(num_experts):
+        start, end = offsets[expert].item(), offsets[expert + 1].item()
+        listed = pair_align_rows(torch.nonzero(acts[start:end].ne(0).any(0))[:, 0])
+        count = listed.numel()
+        assert counts[expert].item() == count
+        if end == start:
+            continue
+        padded = max(1, -(-count // block_k)) * block_k
+        expected_rows[expert, :count] = listed.short()
+        expected_rows[expert, count:padded] = listed[-1] if count else 0
+        assert torch.equal(rows[expert, :padded], expected_rows[expert, :padded])
+    reference = compact_inputs_reference(acts, offsets, expected_rows, counts)
+    for expert in range(num_experts):
+        start, end = offsets[expert].item(), offsets[expert + 1].item()
+        padded = max(1, -(-counts[expert].item() // block_k)) * block_k
+        assert torch.equal(compact[start:end, :padded], reference[start:end, :padded])

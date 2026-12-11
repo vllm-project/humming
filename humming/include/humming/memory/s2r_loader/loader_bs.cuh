@@ -23,6 +23,9 @@ private:
   static constexpr uint32_t N_WARPS = Ctx::N_WARPS;
   static constexpr uint32_t kSmemStride = BlockShape::N * ElementBS::kBits / 32 / 4;
   static constexpr uint32_t kScaleVec = kPartMmaShapeK / kGroupSize;
+  static constexpr uint32_t kWarpIters = Ctx::kWarpIters;
+  static constexpr uint32_t kGatheredHoistedIters = 2;
+  static constexpr bool kGatheredPairAligned = Ctx::kUseGatheredPairAligned;
 
   static constexpr bool kHasDynamicWarpGroup = Ctx::kUseUmma && N_WARPS > 4;
   static constexpr bool kHasStageBS =
@@ -36,6 +39,9 @@ private:
 
   Ctx &ctx;
   uint32_t stage0_bs_addr = 0;
+  // Gathered K: the lane's per-row scale offsets of its second K16 step of the
+  // current stage, fetched together with the first step's (see load_gathered).
+  uint32_t next_row_offsets[4];
 
 public:
   CUDA_INLINE S2RMemoryLoaderBS(Ctx &ctx) : ctx(ctx) {
@@ -98,6 +104,59 @@ public:
         regs_ptr[i] = ld_shared_val<uint32_t>(base_addr + i * 32 * sizeof(uint32_t));
       }
     }
+  }
+
+  // Gathered K: each of the lane's K rows (2t, 2t+1, 2t+8, 2t+9 of the K16 step)
+  // carries its own group scales. Loads, from the tile's dequantized scale block,
+  // the lane's eight 16-bit N scales (n = g + 8m of the warp's N64 chunk) of each
+  // row's group, addressed by the stage's per-row scale offsets (always valid:
+  // written from listed rows, or zeroed at kernel start).
+  CUDA_INLINE
+  void load_gathered(const uint32_t *scale_offsets, const int4 *tile_dq_scales, uint32_t *regs_ptr, uint32_t iter_id) {
+    static_assert(WarpShape::N == 64);
+    const uint32_t lane_id = ctx.lane_id();
+    const uint32_t row = ctx.k_warp_offset() + iter_id * 16 + lane_id % 4 * 2;
+    const uint32_t col = ctx.n_warp_offset() + lane_id / 4 * 8;
+    const uint8_t *lane_scales = reinterpret_cast<const uint8_t *>(tile_dq_scales) + col * 2;
+    uint4 *destination = reinterpret_cast<uint4 *>(regs_ptr);
+    if constexpr (kWarpIters == kGatheredHoistedIters) {
+      // The warp's K32 range is fixed by k_warp_offset, so both K16 steps' offset
+      // pairs are fetched with the stage's first step; only that step waits on the
+      // offset load, the second addresses the tile from registers.
+      uint32_t row_offsets[4];
+      if (iter_id == 0) {
+        const uint2 low0 = *reinterpret_cast<const uint2 *>(scale_offsets + row);
+        const uint2 high0 = *reinterpret_cast<const uint2 *>(scale_offsets + row + 8);
+        const uint2 low1 = *reinterpret_cast<const uint2 *>(scale_offsets + row + 16);
+        const uint2 high1 = *reinterpret_cast<const uint2 *>(scale_offsets + row + 24);
+        row_offsets[0] = low0.x;
+        row_offsets[1] = low0.y;
+        row_offsets[2] = high0.x;
+        row_offsets[3] = high0.y;
+        next_row_offsets[0] = low1.x;
+        next_row_offsets[1] = low1.y;
+        next_row_offsets[2] = high1.x;
+        next_row_offsets[3] = high1.y;
+      } else {
+        PRAGMA_UNROLL
+        for (uint32_t i = 0; i < 4; i++) {
+          row_offsets[i] = next_row_offsets[i];
+        }
+      }
+      // Pair-aligned row lists: rows 2t + 1 and 2t + 9 share the scales of 2t and 2t + 8.
+      PRAGMA_UNROLL
+      for (uint32_t i = 0; i < 4; i += kGatheredPairAligned ? 2 : 1) {
+        destination[i] = *reinterpret_cast<const uint4 *>(lane_scales + row_offsets[i]);
+      }
+      return;
+    }
+    // Rows (2t, 2t + 1) and (2t + 8, 2t + 9) are adjacent pairs of offsets.
+    const uint2 low_pair = *reinterpret_cast<const uint2 *>(scale_offsets + row);
+    const uint2 high_pair = *reinterpret_cast<const uint2 *>(scale_offsets + row + 8);
+    const uint32_t row_offsets[4] = {low_pair.x, low_pair.y, high_pair.x, high_pair.y};
+    PRAGMA_UNROLL
+    for (uint32_t i = 0; i < 4; i++)
+      destination[i] = *reinterpret_cast<const uint4 *>(lane_scales + row_offsets[i]);
   }
 
   CUDA_INLINE

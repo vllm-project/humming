@@ -73,11 +73,21 @@ __global__ __launch_bounds__(TuningConfig::kNumThreads, TuningConfig::kNumCtasPe
 
   // Indexed/grouped MoE schedulers read device-side routing metadata produced
   // by the preceding kernel, so wait on PDL before constructing Scheduler.
-  constexpr bool kWaitPdlBeforeScheduler = kUsePdl && (Ctx::kIsIndexedGemm || Ctx::kIsGroupedGemm);
+  // Gathered K's preceding launch is its prep, which leaves the expert layout
+  // untouched: Scheduler waits after reading it and prefetching the first scales.
+  constexpr bool kWaitPdlBeforeScheduler =
+      kUsePdl && (Ctx::kIsIndexedGemm || Ctx::kIsGroupedGemm) && !Ctx::kUseGatheredK;
   if constexpr (kWaitPdlBeforeScheduler) {
     griddepcontrol_wait();
   }
   auto scheduler = Scheduler(ctx);
+
+  if constexpr (Ctx::kUseGatheredK) {
+    // The mainloop reads the next stage's scale offsets ahead, even past a tile's last
+    // stage; keep never-written offsets valid (the loop's first barrier publishes this).
+    for (uint32_t i = threadIdx.x; i < kNumStages * BlockShape::K; i += kNumThreads)
+      smem.stages[i / BlockShape::K].gk_scale_offsets[i % BlockShape::K] = 0;
+  }
 
   bool pdl_waited = false;
   while (scheduler.template get_next_block<Ctx::kIsIndexedGemm>()) {
@@ -93,12 +103,26 @@ __global__ __launch_bounds__(TuningConfig::kNumThreads, TuningConfig::kNumCtasPe
     constexpr uint32_t kValidK = ProblemShape::K - PadShape::K;
     constexpr uint32_t kStaticSliceIters = Ctx::kNumKBlocks;
     constexpr bool kHasPartialKBlock = kSkipPaddedK && kValidK % BlockShape::K != 0;
-    const uint32_t num_slice_iters = Ctx::kUseStreamK ? slice_iters : kStaticSliceIters;
+    const uint32_t num_slice_iters = Ctx::kUseStreamK || Ctx::kUseGatheredK ? slice_iters : kStaticSliceIters;
     const uint32_t num_loop_iters = num_slice_iters - (kHasPartialKBlock ? 1 : 0);
+    uint2 gathered_groups = {0, 0};
     if constexpr (Ctx::kIsIndexedGemm) {
       producer.seek_weight(scheduler.expert_id, scheduler.n_block_id, scheduler.k_block_id);
     } else {
       producer.seek(scheduler.expert_id, scheduler.m_block_id, scheduler.n_block_id, scheduler.k_block_id, scheduler.current_shape_m, scheduler.m_offset);
+      if constexpr (Ctx::kUseGatheredK) {
+        // Stage loads address rows through the slice's row list, so it must land first.
+        // The scale groups it spans join stage 0's copy group and are dequantized after its wait.
+        if (!scheduler.take_preloaded_rows()) {
+          producer.loader_b.load_gathered_rows(num_slice_iters);
+          cp_async_commit_group();
+          cp_async_wait_group<0>();
+          __syncthreads();
+        }
+        gathered_groups = producer.loader_b.set_gathered_range(num_slice_iters);
+        if (!scheduler.take_preloaded_scales()) producer.loader_bs.load_gathered_tile(gathered_groups);
+        producer.loader_b.stage_gathered_rows();
+      }
     }
     s2r_pipe.seek(scheduler.m_offset);
     if constexpr (Ctx::kUseTmaA) producer.prefetch_stage();

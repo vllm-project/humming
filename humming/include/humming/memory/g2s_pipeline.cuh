@@ -251,11 +251,18 @@ public:
     if constexpr (kUseMBarrier) mbar_ptr = &smem.load_mbar[mbar_index];
     if (pred) {
       loader_a.template load<kShouldAdvance>(stage_id, mbar_ptr);
-      loader_b.template load<kShouldAdvance>(stage_id, mbar_ptr);
+      if constexpr (Ctx::kUseGatheredK) {
+        loader_b.load_gathered(stage_id);
+        if constexpr (kShouldAdvance) loader_b.advance();
+      } else {
+        loader_b.template load<kShouldAdvance>(stage_id, mbar_ptr);
+      }
       if constexpr (kIsGroupInputScale) {
         loader_as.template load<kShouldAdvance>(stage_id, mbar_ptr);
       };
-      if constexpr (kIsGroupWeightScale || kIsBlockWeightScale) {
+      if constexpr (Ctx::kUseGatheredK) {
+        // Scales come from the tile's scale block, loaded once per tile.
+      } else if constexpr (kIsGroupWeightScale || kIsBlockWeightScale) {
         loader_bs.template load<kShouldAdvance>(stage_id, mbar_ptr);
       };
       if constexpr (kHasZeroPoint && (kIsGroupWeightScale || kIsFirst)) {

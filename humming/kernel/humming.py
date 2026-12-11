@@ -507,6 +507,24 @@ class HummingKernel(KernelRuntime, LayerConfig, ComputeConfig, TuningConfig):
             assert self.is_group_input_scale, "wgmma_use_late_as requires per-group input scales"
         if self.wgmma_split_issue_wait:
             assert self.mma_type == MmaType.WGMMA, "wgmma_split_issue_wait requires WGMMA"
+        if self.use_gathered_k:
+            is_mxfp4_a16 = (
+                self.a_dtype == dtypes.bfloat16
+                and self.b_dtype == dtypes.float4e2m1
+                and self.bs_dtype == dtypes.bfloat16
+                and self.weight_scale_group_size == 32
+            )
+            assert is_mxfp4_a16, (
+                "gathered K supports BF16 activations with FP4 weights and BF16 group-32 scales"
+            )
+            assert self.mma_type == MmaType.MMA, "gathered K requires MMA"
+            # With gathered K, use_stream_k selects a per-launch split of every tile's
+            # listed rows (variable per expert) instead of stream-K's uniform-K schedule.
+            assert not (self.use_warp_spec or self.use_tma), "gathered K requires plain cp.async loads"
+            assert self.problem_shape[2] <= 1 << 16, "gathered K row lists are 16-bit"
+            assert self.warp_shape[1] == 64 and self.raster_group_m == 1, (
+                "gathered K requires warp_n=64 and raster_group_m=1"
+            )
         register_error = get_register_budget_error(
             self, self, self.use_f16_accum, current_device.max_registers_per_sm
         )

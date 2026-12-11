@@ -2,6 +2,15 @@
 
 #include <humming/utils/base.cuh>
 
+// Gathered K stage rows hold kRowBytes of 4-bit weights each. The 16-byte chunk of
+// a row is XOR-swizzled so the eight rows of one ldmatrix phase hit distinct banks.
+template <uint32_t kRowBytes>
+CUDA_INLINE constexpr uint32_t gathered_chunk_swizzle(uint32_t row) {
+  constexpr uint32_t kRowsPerLine = kRowBytes >= 128 ? 1 : 128 / kRowBytes;
+  constexpr uint32_t kChunks = kRowBytes / 16;
+  return row / kRowsPerLine % (kChunks < 8 ? kChunks : 8);
+}
+
 template <typename T>
 CUDA_INLINE T ld_shared_val(uint32_t smem) {
   T val;
@@ -59,10 +68,15 @@ CUDA_INLINE void st_shared_val(uint32_t smem, const T &val) {
   }
 }
 
-template <int count>
+template <int count, bool kTranspose = false>
 CUDA_INLINE void ld_shared(uint32_t smem, int4 *regs_ptr) {
   uint32_t *a = reinterpret_cast<uint32_t *>(regs_ptr);
-  if constexpr (count == 4) {
+  if constexpr (kTranspose) {
+    static_assert(count == 4, "transposed loads support count 4");
+    asm volatile("ldmatrix.sync.aligned.m8n8.x4.trans.shared.b16 {%0,%1,%2,%3}, [%4];\n"
+                 : "=r"(a[0]), "=r"(a[1]), "=r"(a[2]), "=r"(a[3])
+                 : "r"(smem));
+  } else if constexpr (count == 4) {
     asm volatile("ldmatrix.sync.aligned.m8n8.x4.shared.b16 {%0,%1,%2,%3}, [%4];\n"
                  : "=r"(a[0]), "=r"(a[1]), "=r"(a[2]), "=r"(a[3])
                  : "r"(smem));
