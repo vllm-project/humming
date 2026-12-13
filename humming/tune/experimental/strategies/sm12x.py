@@ -279,6 +279,14 @@ class Sm12xMmaStrategy(BaseMmaStrategy):
         tile_cache[cache_key] = None
         return None
 
+    @staticmethod
+    def _is_bw_starved(device: Any) -> bool:
+        return (
+            device.num_sms is not None
+            and device.memory_bandwidth_gbps > 0.0
+            and (device.memory_bandwidth_gbps / device.num_sms) < 7.0
+        )
+
     def _score_sm12x_config(
         self,
         problem: TuningProblem,
@@ -315,9 +323,7 @@ class Sm12xMmaStrategy(BaseMmaStrategy):
         active_ctas = ctas if use_sk else min(ctas, max(1, (tiles + device.num_sms - 1) // device.num_sms))
         total_warps = math_warps * active_ctas
 
-        is_bw_starved = (
-            device.memory_bandwidth_gbps > 0.0 and (device.memory_bandwidth_gbps / device.num_sms) < 7.0
-        )
+        is_bw_starved = self._is_bw_starved(device)
         warp_eff = (
             1.0 if total_warps >= 8 else ((1.10 if is_bw_starved else 1.36) if total_warps >= 4 else 1.70)
         )
@@ -388,10 +394,7 @@ class Sm12xMmaStrategy(BaseMmaStrategy):
             if use_ws
             else (tma_epilogue if use_tma else 150.0)
         ) + split_k_epilogue
-        if is_moe:
-            eff_bm_tc = float(round_up(bm, 16)) if is_int4_a else float(max(bm, 8))
-        else:
-            eff_bm_tc = float(max(bm, 16))
+        eff_bm_tc = float(round_up(bm, 16)) if is_int4_a else float(max(bm, 8))
         spill_excess = ts.spill_partial if has_partial else ts.spill_no_partial
         return self._score_physical_cycles(
             problem,
@@ -498,8 +501,8 @@ class Sm12xMmaStrategy(BaseMmaStrategy):
         assert device.num_sms is not None
         shape_m = problem.shape_m
         is_moe = self._is_moe(problem)
+        is_bw_starved = self._is_bw_starved(device)
         eff_m = self._moe_tpe(problem) if is_moe else float(shape_m)
-        shape_n = layer.shape_n - layer.pad_shape_n
         k_scale = self._k_scale(problem)
         min_bm = self._min_block_m(problem)
         min_wk_plain = self._min_warp_k(problem, use_warp_spec=False)
@@ -508,7 +511,11 @@ class Sm12xMmaStrategy(BaseMmaStrategy):
 
         base_k = 32 * k_scale
         raw_bks = [base_k, 2 * base_k, 4 * base_k]
-        if is_moe and 8 * base_k <= 512:
+        if (
+            8 * base_k <= 512
+            and layer.shape_k >= 4 * (8 * base_k)
+            and (is_moe or layer.a_dtype.num_bits == 16)
+        ):
             raw_bks.append(8 * base_k)
         bks = [
             bk
@@ -553,8 +560,6 @@ class Sm12xMmaStrategy(BaseMmaStrategy):
         for bn in (64, 128, 256):
             if layer.shape_n % bn != 0:
                 continue
-            if not is_moe and shape_m <= 32 and bn == 256 and shape_n < 64 * device.num_sms:
-                continue
             if allow_large_m_mxmma:
                 cur_max_bm = 256 if bn <= 128 else 128
             else:
@@ -570,7 +575,7 @@ class Sm12xMmaStrategy(BaseMmaStrategy):
                 clean_steps=clean_steps,
             )
             for bm in block_ms:
-                plain_modes = ("plain", "tma") if bm <= 64 else ("plain",)
+                plain_modes = ("plain", "tma") if (bm <= 64 or is_bw_starved) else ("plain",)
                 if is_moe:
                     if bm <= 32:
                         plain_ctas: tuple[int, ...] = (4, 3, 2, 1)
@@ -646,14 +651,22 @@ class Sm12xMmaStrategy(BaseMmaStrategy):
                 return (cfg["block_shape"], bool(cfg["use_stream_k"]), ts.use_ws, ts.use_tma, eff_cta)
             return (cfg["block_shape"], bool(cfg["use_stream_k"]), ts.use_ws, ts.use_tma)
 
+        use_single_m_axis = not is_moe and 8 < problem.shape_m <= 64
         axis_fn = (
-            (lambda cfg: (bool(cfg.get("use_warp_spec", False)), bool(cfg.get("use_tma", False))))
+            (
+                lambda cfg: (
+                    cfg["block_shape"][1],
+                    bool(cfg.get("use_warp_spec", False)),
+                    bool(cfg.get("use_tma", False)),
+                    bool(cfg["use_stream_k"]),
+                )
+            )
             if is_moe
             else (
                 lambda cfg: (
-                    bool(cfg.get("use_warp_spec", False)),
+                    cfg["block_shape"][1],
                     bool(cfg["use_stream_k"]),
-                    cfg["block_shape"][0] >= 32,
+                    cfg["block_shape"][0] >= problem.shape_m if use_single_m_axis else False,
                 )
             )
         )

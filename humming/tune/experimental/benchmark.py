@@ -336,10 +336,18 @@ class CuptiBenchmark:
         if self._explicit_samples is not None:
             return self._explicit_samples
         has_multi_scenario = any(len(scenarios) > 1 for _, scenarios in jobs)
-        is_ultra_short = self._estimate_min_kernel_us(problem) < 25.0
+        est_us = self._estimate_min_kernel_us(problem)
         if has_multi_scenario:
-            return 6 if is_ultra_short else 4
-        return 9 if is_ultra_short else 5
+            if est_us < 25.0:
+                return 6
+            if est_us >= 8_000.0:
+                return 2
+            return 3 if est_us >= 1000.0 else 4
+        if est_us < 25.0:
+            return 9
+        if est_us >= 8_000.0:
+            return 2
+        return 3 if est_us >= 1000.0 else 5
 
     def _measure_session_chunk(
         self,
@@ -360,11 +368,26 @@ class CuptiBenchmark:
 
         self.eviction_buffer.zero_()
         # Prime instruction/descriptor caches once per (request, config) outside tags.
-        for _, jobs in chunk:
+        est_prime_us = 0.0
+        heaviest_est_us = 0.0
+        heaviest_run = None
+        for request_index, jobs in chunk:
+            req_est_us = self._estimate_min_kernel_us(requests[request_index][0])
             for _, scenarios in jobs:
                 if self.sleep_cycles:
                     torch.cuda._sleep(self.sleep_cycles)
                 scenarios[0][1]()
+                est_prime_us += req_est_us
+                if req_est_us > heaviest_est_us:
+                    heaviest_est_us = req_est_us
+                    heaviest_run = scenarios[0][1]
+
+        # Pre-condition heavy chunks (~60ms) so consumer GPUs settle to steady-state power clocks.
+        steady_state_target_us = 60_000.0
+        if heaviest_run is not None and heaviest_est_us >= 2_000.0 and est_prime_us < steady_state_target_us:
+            extra_iters = min(16, math.ceil((steady_state_target_us - est_prime_us) / heaviest_est_us))
+            for _ in range(extra_iters):
+                heaviest_run()
         torch.cuda.synchronize(self.device)
         session.flush()
 
@@ -374,8 +397,10 @@ class CuptiBenchmark:
         for request_index, jobs in chunk:
             req_samples = samples_by_request[request_index]
             for sample in range(req_samples):
-                offset = sample % len(jobs)
-                for config_index, scenarios in jobs[offset:] + jobs[:offset]:
+                offset = (sample // 2) % len(jobs)
+                rotated = jobs[offset:] + jobs[:offset]
+                ordered_jobs = rotated if sample % 2 == 0 else list(reversed(rotated))
+                for config_index, scenarios in ordered_jobs:
                     for scenario_index, (_, run) in enumerate(scenarios):
                         self.eviction_buffer.zero_()
                         key = (request_index, config_index, scenario_index, sample)
@@ -454,16 +479,21 @@ class CuptiBenchmark:
         drain_all: bool = False,
     ) -> None:
         max_scenarios = max(self.max_jobs_per_session, min(self.max_jobs_per_session * 4, 512))
+        max_chunk_est_us = 150_000.0
         while ready_queue:
             chunk: list[tuple[int, list[tuple[int, tuple[WeightedScenario, ...]]]]] = []
             chunk_jobs = 0
             chunk_scenarios = 0
+            chunk_est_us = 0.0
             while ready_queue:
-                next_jobs = len(requests[ready_queue[0]][1])
+                next_problem, next_configs = requests[ready_queue[0]]
+                next_jobs = len(next_configs)
                 scenarios_per_job = max(1, chunk_scenarios // chunk_jobs) if chunk_jobs else 1
+                next_est_us = self._estimate_min_kernel_us(next_problem) * next_jobs * scenarios_per_job * 5.0
                 exceeds_jobs = chunk_jobs + next_jobs > self.max_jobs_per_session
                 exceeds_scenarios = chunk_scenarios + next_jobs * scenarios_per_job > max_scenarios
-                if chunk and (exceeds_jobs or exceeds_scenarios):
+                exceeds_duration = chunk_est_us + next_est_us > max_chunk_est_us
+                if chunk and (exceeds_jobs or exceeds_scenarios or exceeds_duration):
                     break
                 request_index = ready_queue.popleft()
                 problem, configs = requests[request_index]
@@ -473,7 +503,10 @@ class CuptiBenchmark:
                 if jobs:
                     chunk.append((request_index, jobs))
                     chunk_jobs += len(jobs)
-                    chunk_scenarios += sum(len(scenarios) for _, scenarios in jobs)
+                    added_scenarios = sum(len(scenarios) for _, scenarios in jobs)
+                    chunk_scenarios += added_scenarios
+                    req_samples = self._samples_for_request(problem, jobs)
+                    chunk_est_us += self._estimate_min_kernel_us(problem) * added_scenarios * req_samples
             if chunk:
                 self._measure_session_chunk(chunk, all_results, session=session, requests=requests)
             if not drain_all:

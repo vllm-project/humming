@@ -173,38 +173,130 @@ class SearchOptions:
         return max(2, int(math.log2(max(1, self.candidates_per_strategy)) + 0.5))
 
 
+_UNBOUNDED_UPPER_M = 1 << 30
+
+
+def _dp_wave_geometry(problem: TuningProblem, config: dict) -> tuple[int, int, int] | None:
+    """Return (m_unit, n_groups, active_clusters) for DP SM-wave math, or None if unavailable."""
+    device_sms = problem.device.num_sms
+    if not device_sms or "block_shape" not in config:
+        return None
+    block_m, block_n, _ = config["block_shape"]
+    mc_a = int(config.get("multi_cast_size_a", 1))
+    mc_b = int(config.get("multi_cast_size_b", 1))
+    cta_group = int(config.get("umma_cta_group_size", 1))
+    num_sms_override = int(config.get("num_sms", 0))
+
+    num_ctas_dim_n = mc_a * cta_group
+    cluster_size = num_ctas_dim_n * mc_b
+    eff_sms = num_sms_override if num_sms_override > 0 else device_sms
+    # Physical SM-wave cliffs occur at every multiple of (eff_sms // cluster_size),
+    # even when num_ctas_per_sm >= 2: going from S to S + 1 CTAs forces some SMs to
+    # execute 2 CTAs while the rest execute 1, causing a 1.5x-2.0x latency jump.
+    physical_clusters = eff_sms // cluster_size
+    if physical_clusters <= 0:
+        return None
+
+    eff_n = max(1, problem.layer_config.shape_n - problem.layer_config.pad_shape_n)
+    n_groups = max(1, math.ceil(eff_n / (block_n * num_ctas_dim_n)))
+    num_experts = problem.layer_config.num_experts or 0
+    m_unit = int(block_m) * (num_experts if num_experts > 0 else mc_b)
+    if m_unit <= 0:
+        return None
+    return m_unit, n_groups, physical_clusters
+
+
+def _config_dp_waves(problem: TuningProblem, config: dict, shape_m: int) -> int | None:
+    geom = _dp_wave_geometry(problem, config)
+    if geom is None:
+        return None
+    m_unit, n_groups, active_clusters = geom
+    num_experts = problem.layer_config.num_experts or 0
+    m_groups = max(1, math.ceil(shape_m / m_unit))
+    total_groups = m_groups * n_groups * (num_experts if num_experts > 0 else 1)
+    return math.ceil(total_groups / active_clusters)
+
+
 def _dense_integer_wave_boundary(problem: TuningProblem, config: dict, shape_m: int) -> int | None:
     """Return the exact M ceiling of `config`'s current integer SM wave at `shape_m`."""
     if problem.gemm_type != GemmType.DENSE:
         return None
-    device_sms = problem.device.num_sms
-    if not device_sms or "block_shape" not in config:
+    geom = _dp_wave_geometry(problem, config)
+    if geom is None:
         return None
-
-    block_m, block_n, _ = config["block_shape"]
-    mc_a = config.get("multi_cast_size_a", 1)
-    mc_b = config.get("multi_cast_size_b", 1)
-    cta_group = config.get("umma_cta_group_size", 1)
-    num_ctas_per_sm = config.get("num_ctas_per_sm", 1)
-    num_sms_override = config.get("num_sms", 0)
-
-    num_ctas_dim_n = mc_a * cta_group
-    num_ctas_dim_m = mc_b
-    cluster_size = num_ctas_dim_n * num_ctas_dim_m
-    eff_sms = num_sms_override if num_sms_override > 0 else device_sms
-    active_clusters = (eff_sms * num_ctas_per_sm) // cluster_size
-    if active_clusters <= 0:
-        return None
-
-    eff_n = max(1, problem.layer_config.shape_n - problem.layer_config.pad_shape_n)
-    n_group_width = block_n * num_ctas_dim_n
-    n_groups = max(1, math.ceil(eff_n / n_group_width))
-    m_group_height = block_m * num_ctas_dim_m
-
-    m_groups = max(1, math.ceil(shape_m / m_group_height))
+    m_unit, n_groups, active_clusters = geom
+    m_groups = max(1, math.ceil(shape_m / m_unit))
     waves = math.ceil((m_groups * n_groups) / active_clusters)
     max_m_groups = (waves * active_clusters) // n_groups
-    return max_m_groups * m_group_height
+    return max_m_groups * m_unit
+
+
+def _config_cliff_points(
+    problem: TuningProblem,
+    config: dict,
+    lower: int,
+    upper: int,
+    *,
+    min_cliff: float = 0.08,
+    max_points: int = 3,
+) -> list[int]:
+    """Return exact interior M points in (lower, upper) where `config` suffers >= min_cliff overhead.
+
+    Covers both tile-padding cliffs (k * m_unit + delta, and lower + 1) and DP SM-wave
+    cliffs (M_ceil(w) + 1 for w <= 1 / min_cliff) across Dense and MoE layers.
+    """
+    if "block_shape" not in config or upper - lower <= 1:
+        return []
+    block_m = int(config["block_shape"][0])
+    num_experts = problem.layer_config.num_experts or 0
+    m_unit = block_m * (num_experts if num_experts > 0 else int(config.get("multi_cast_size_b", 1)))
+    if m_unit <= 0:
+        return []
+
+    scored: dict[int, float] = {}
+    max_k = int(1.0 / min_cliff)
+
+    def _record(m_val: int, penalty: float) -> None:
+        if lower < m_val < upper and penalty >= min_cliff:
+            prev = scored.get(m_val, 0.0)
+            if penalty > prev:
+                scored[m_val] = penalty
+
+    # 1. Tile-padding cliffs: at lower + 1 and right after interior multiples of m_unit.
+    start_m = lower + 1
+    padded_start = math.ceil(start_m / m_unit) * m_unit
+    _record(start_m, padded_start / start_m - 1.0)
+
+    delta = 1 if num_experts == 0 else max(1, min(num_experts, m_unit // 4))
+    first_k = max(1, (lower // m_unit) + 1)
+    for k in range(first_k, max_k + 1):
+        cliff_m = k * m_unit + delta
+        if cliff_m >= upper:
+            break
+        padded = (k + 1) * m_unit
+        _record(cliff_m, padded / cliff_m - 1.0)
+
+    # 2. DP SM-wave cliffs (Dense): at lower + 1 and M_ceil(w) + 1 for w <= max_k.
+    if problem.gemm_type == GemmType.DENSE and not config.get("use_stream_k", False):
+        geom = _dp_wave_geometry(problem, config)
+        if geom is not None:
+            _, n_groups, active_clusters = geom
+            m_groups_lo = max(1, math.ceil(start_m / m_unit))
+            w_lo = math.ceil((m_groups_lo * n_groups) / active_clusters)
+            if w_lo <= max_k:
+                underfill = (w_lo * active_clusters) / (m_groups_lo * n_groups) - 1.0
+                _record(start_m, underfill)
+            m_groups_hi = max(1, math.ceil(upper / m_unit))
+            w_hi = math.ceil((m_groups_hi * n_groups) / active_clusters)
+            for w in range(w_lo, min(w_hi, max_k) + 1):
+                m_ceil = ((w * active_clusters) // n_groups) * m_unit
+                if lower < m_ceil < upper:
+                    _record(m_ceil + 1, 1.0 / w)
+
+    if not scored:
+        return []
+    top = sorted(scored.items(), key=lambda item: (-item[1], item[0]))[:max_points]
+    return sorted(m_val for m_val, _ in top)
 
 
 def _worst_padding_probe_m(
@@ -243,29 +335,31 @@ def _worst_padding_probe_m(
 
 def _get_adaptive_m_step(current_m: int, base_small_step: int, wave_m: float, k_scale: float) -> int:
     if current_m < (192 if base_small_step == 8 else 64):
-        return base_small_step
-    if current_m < 256:
+        return 8
+    if current_m < 512:
         return 16
 
     effective_waves = (current_m / wave_m) * k_scale
     if effective_waves < 1.5:
-        wave_step = 32 if current_m < 512 else 64
-    elif effective_waves < 3.0 or current_m < 512:
+        wave_step = 32
+    elif effective_waves < 4.0:
         wave_step = 64
-    elif effective_waves < 6.0:
+    elif effective_waves < 8.0:
         wave_step = 128
     elif effective_waves < 12.0:
         wave_step = 256
-    else:
+    elif effective_waves < 20.0:
         wave_step = 512
+    else:
+        # Deep steady-state (>= 20 full SM waves, tail-wave impact < 5%): grow geometrically.
+        wave_step = max(1024, (current_m // 4 // 256) * 256)
 
     m_floor_thresholds = (
-        (32768, 1024),
-        (8192, 512),
-        (4096, 256),
-        (2048, 128),
-        (512, 64),
-        (256, 32),
+        (32768, 512),
+        (8192, 256),
+        (4096, 128),
+        (2048, 64),
+        (512, 32),
     )
     m_floor = 16
     for threshold, floor_step in m_floor_thresholds:
@@ -390,8 +484,8 @@ def build_range_grid(
         # ceilings (136/152/168/184) and 336 covers the 2-tile ceiling (320/352).
         points.add(336)
 
-    base_small_step = 8 if device.sm_version == 90 else 16
-    current_m = max(base_small_step, options.min_step)
+    base_small_step = 8 if device.sm_version in (90, 100, 103) else 16
+    current_m = max(8, options.min_step)
     while current_m < max_m:
         if current_m >= min_m:
             points.add(current_m)
@@ -412,6 +506,18 @@ def config_from_key(key: str) -> dict:
         if name in config:
             config[name] = tuple(config[name])
     return config
+
+
+def _macro_geometry_key(config: dict) -> tuple:
+    """Return geometry/schedule fields that affect padding cliffs or SM-wave boundaries."""
+    return (
+        tuple(config.get("block_shape", ())),
+        bool(config.get("use_stream_k", False)),
+        int(config.get("num_ctas_per_sm", 1)),
+        int(config.get("multi_cast_size_a", 1)),
+        int(config.get("multi_cast_size_b", 1)),
+        int(config.get("umma_cta_group_size", 1)),
+    )
 
 
 @dataclass(frozen=True)
@@ -719,583 +825,367 @@ class Tuner:
             )
         return point
 
-    @staticmethod
-    def _config_m_unit(key: str) -> int:
-        cfg = config_from_key(key)
-        block_shape = cfg.get("block_shape")
-        if not block_shape:
-            return 0
-        return int(block_shape[0]) * int(cfg.get("multi_cast_size_b", 1))
+    def _discover_pool(self, anchors: list[int]) -> dict[int, list[str]]:
+        """Stage 1 (Discover): coarse search + deduplicated refine into a compiled global pool."""
+        coarse_requests = [(shape_m, self._propose_keys(shape_m)[0]) for shape_m in anchors]
+        coarse_ranked = self._rank_many(coarse_requests, require_same_batch=True)
 
-    def _coalesce_point_assignments(self, grid_ms: list[int], selected_by_m: dict[int, str]) -> None:
-        is_dense = not self.problem.layer_config.num_experts
-        prev_key: str | None = None
-        for shape_m in grid_ms:
-            cur_key = selected_by_m[shape_m]
-            if is_dense and shape_m <= 64:
-                prev_key = cur_key
-                continue
-            if prev_key is not None and prev_key != cur_key:
-                prev_m_unit = self._config_m_unit(prev_key)
-                cur_m_unit = self._config_m_unit(cur_key)
-                if is_dense and shape_m <= 512 and prev_m_unit > cur_m_unit:
-                    prev_key = cur_key
-                    continue
-                prev_batch = self._timing_batches.get((shape_m, prev_key))
-                cur_batch = self._timing_batches.get((shape_m, cur_key))
-                same_batch = prev_batch is not None and prev_batch == cur_batch
-                if same_batch:
-                    prev_time = self.timings.get((shape_m, prev_key), math.inf)
-                    cur_time = self.timings.get((shape_m, cur_key), math.inf)
-                    within_tol = (
-                        math.isfinite(prev_time)
-                        and math.isfinite(cur_time)
-                        and prev_time / cur_time - 1.0 <= self.options.relative_tolerance
-                    )
-                    if within_tol:
-                        selected_by_m[shape_m] = prev_key
-                        continue
-            prev_key = selected_by_m[shape_m]
+        pool_by_anchor: dict[int, list[str]] = {}
+        coarse_winner_by_anchor: dict[int, str] = {}
+        for shape_m, ranked in zip(anchors, coarse_ranked, strict=True):
+            if not ranked:
+                raise ValueError(f"no valid measured candidates at M={shape_m}")
+            coarse_winner_by_anchor[shape_m] = ranked[0]
+            pool_by_anchor[shape_m] = list(ranked[:2])
 
-    @staticmethod
-    def _intervals_from_points(
-        min_m: int,
-        grid_ms: list[int],
-        selected_by_m: dict[int, str],
-    ) -> list[tuple[int, int, str, list[int]]]:
-        intervals: list[tuple[int, int, str, list[int]]] = []
-        lower = min_m - 1
-        for shape_m in grid_ms:
-            key = selected_by_m[shape_m]
-            if intervals and intervals[-1][2] == key:
-                prev_lo, _, _, prev_ms = intervals[-1]
-                prev_ms.append(shape_m)
-                intervals[-1] = (prev_lo, shape_m, key, prev_ms)
-            else:
-                intervals.append((lower, shape_m, key, [shape_m]))
-            lower = shape_m
-        return intervals
+        refine_level = self.options.refine_level
+        if refine_level <= 0:
+            return pool_by_anchor
 
-    def _cross_evaluate_boundaries(
-        self,
-        min_m: int,
-        grid_ms: list[int],
-        selected_by_m: dict[int, str],
-        *,
-        max_passes: int,
-    ) -> None:
-        for _ in range(max_passes):
-            intervals = self._intervals_from_points(min_m, grid_ms, selected_by_m)
-            if len(intervals) <= 1:
-                break
-
-            neighbor_keys_by_m: dict[int, list[str]] = {}
-            for idx in range(len(intervals) - 1):
-                _, _, left_key, left_ms = intervals[idx]
-                _, _, right_key, right_ms = intervals[idx + 1]
-                neighbor_keys_by_m.setdefault(left_ms[-1], []).append(right_key)
-                neighbor_keys_by_m.setdefault(right_ms[0], []).append(left_key)
-
-            swap_requests: list[tuple[int, list[str]]] = []
-            for shape_m in sorted(neighbor_keys_by_m):
-                cur_key = selected_by_m[shape_m]
-                keys = list(dict.fromkeys([cur_key, *neighbor_keys_by_m[shape_m]]))
-                if len(keys) > 1:
-                    swap_requests.append((shape_m, keys))
-
-            if not swap_requests:
-                break
-
-            ranked_lists = self._rank_many(swap_requests, require_same_batch=True)
-            index_by_m = {shape_m: idx for idx, shape_m in enumerate(grid_ms)}
-            updated_ms: set[int] = set()
-            for (shape_m, _), ranked in zip(swap_requests, ranked_lists, strict=True):
-                if not ranked:
-                    continue
-                cur_key = selected_by_m[shape_m]
-                best_key = ranked[0]
-                best_time = self.timings[shape_m, best_key]
-                cur_time = self.timings.get((shape_m, cur_key), math.inf)
-
-                # Avoid simultaneous ping-pong when the immediately preceding grid
-                # point just switched into cur_key earlier in this same pass.
-                m_idx = index_by_m[shape_m]
-                prev_m = grid_ms[m_idx - 1] if m_idx > 0 else None
-                prev_switched_into_cur = (
-                    prev_m is not None and prev_m in updated_ms and selected_by_m[prev_m] == cur_key
-                )
-
-                is_meaningfully_faster = not math.isfinite(cur_time) or cur_time / best_time - 1.0 > 0.005
-                if best_key != cur_key and is_meaningfully_faster and not prev_switched_into_cur:
-                    selected_by_m[shape_m] = best_key
-                    updated_ms.add(shape_m)
-
-            if not updated_ms:
-                break
-
-    def _absorb_short_intervals(
-        self,
-        min_m: int,
-        grid_ms: list[int],
-        selected_by_m: dict[int, str],
-        *,
-        max_len: int = 2,
-    ) -> None:
-        """Absorb short noisy islands (len <= max_len) into an adjacent winner within tolerance."""
-        intervals = self._intervals_from_points(min_m, grid_ms, selected_by_m)
-        if len(intervals) <= 1:
-            return
-
-        is_dense = not self.problem.layer_config.num_experts
-        short_specs: list[tuple[int, str, list[int], list[str]]] = []
-        eval_requests: list[tuple[int, list[str]]] = []
-        for idx, (_, upper, cur_key, interval_ms) in enumerate(intervals):
-            if len(interval_ms) > max_len or (is_dense and upper <= 64):
-                continue
-            neighbors: list[str] = []
-            cur_m_unit = self._config_m_unit(cur_key) if (is_dense and upper <= 512) else 0
-            if idx > 0:
-                left_key = intervals[idx - 1][2]
-                if not cur_m_unit or self._config_m_unit(left_key) <= cur_m_unit:
-                    neighbors.append(left_key)
-            if idx + 1 < len(intervals):
-                right_key = intervals[idx + 1][2]
-                if not cur_m_unit or self._config_m_unit(right_key) <= cur_m_unit:
-                    neighbors.append(right_key)
-            valid_neighbors = [key for key in dict.fromkeys(neighbors) if key != cur_key]
-            if not valid_neighbors:
-                continue
-            keys = [cur_key, *valid_neighbors]
-            short_specs.append((idx, cur_key, interval_ms, valid_neighbors))
-            eval_requests.extend((shape_m, keys) for shape_m in interval_ms)
-
-        if not eval_requests:
-            return
-
-        self._rank_many(eval_requests, require_same_batch=True)
-        absorbed_indices: set[int] = set()
-        for idx, cur_key, interval_ms, valid_neighbors in short_specs:
-            # Avoid chaining absorption into a neighbor that was itself absorbed in this pass.
-            eligible_neighbors: list[str] = []
-            if idx > 0 and (idx - 1) not in absorbed_indices and intervals[idx - 1][2] in valid_neighbors:
-                eligible_neighbors.append(intervals[idx - 1][2])
-            if (
-                idx + 1 < len(intervals)
-                and (idx + 1) not in absorbed_indices
-                and intervals[idx + 1][2] in valid_neighbors
-            ):
-                eligible_neighbors.append(intervals[idx + 1][2])
-            eligible_neighbors = list(dict.fromkeys(eligible_neighbors))
-            if not eligible_neighbors:
-                continue
-
-            best_neighbor: str | None = None
-            best_worst_loss = math.inf
-            for neighbor_key in eligible_neighbors:
-                worst_loss = 0.0
-                for shape_m in interval_ms:
-                    all_times = [
-                        self.timings.get((shape_m, key), math.inf) for key in (cur_key, *valid_neighbors)
-                    ]
-                    best_time = min(all_times)
-                    neighbor_time = self.timings.get((shape_m, neighbor_key), math.inf)
-                    if not math.isfinite(best_time) or not math.isfinite(neighbor_time):
-                        worst_loss = math.inf
-                        break
-                    worst_loss = max(worst_loss, neighbor_time / best_time - 1.0)
-                if worst_loss < best_worst_loss:
-                    best_worst_loss = worst_loss
-                    best_neighbor = neighbor_key
-
-            if best_neighbor is not None and best_worst_loss <= self.options.relative_tolerance:
-                for shape_m in interval_ms:
-                    selected_by_m[shape_m] = best_neighbor
-                absorbed_indices.add(idx)
-
-    def _select_boundary_probe_m(
-        self,
-        left_key: str,
-        right_key: str,
-        left_edge: int,
-        right_edge: int,
-    ) -> int | None:
-        if right_edge - left_edge <= 1:
-            return None
-
-        is_wide_gap = right_edge - left_edge >= 32 and right_edge / left_edge >= 1.12
-        if self.problem.gemm_type == GemmType.DENSE:
-            left_cfg = config_from_key(left_key)
-            right_cfg = config_from_key(right_key)
-            left_block = left_cfg.get("block_shape")
-            right_block = right_cfg.get("block_shape")
-            if left_block and right_block:
-                left_bm = left_block[0]
-                right_bm = right_block[0]
-
-                def _wave_geom(cfg: dict, blk: tuple[int, ...]) -> tuple:
-                    return (
-                        blk[0],
-                        blk[1],
-                        cfg.get("use_stream_k", False),
-                        cfg.get("num_ctas_per_sm", 1),
-                        cfg.get("multi_cast_size_a", 1),
-                        cfg.get("multi_cast_size_b", 1),
-                        cfg.get("umma_cta_group_size", 1),
-                    )
-
-                has_wave_geom_change = _wave_geom(left_cfg, left_block) != _wave_geom(right_cfg, right_block)
-                if has_wave_geom_change and not left_cfg.get("use_stream_k", False):
-                    wave_cliff = _dense_integer_wave_boundary(self.problem, left_cfg, left_edge)
-                    if wave_cliff is not None:
-                        if left_edge < wave_cliff < right_edge:
-                            return wave_cliff
-                        if wave_cliff == left_edge and left_bm != right_bm:
-                            return None
-
-                if left_bm != right_bm and (
-                    is_wide_gap or (left_edge < 512 and right_edge - left_edge >= 16)
-                ):
-                    m_group_height = self._config_m_unit(left_key)
-                    first_mult = ((left_edge // m_group_height) + 1) * m_group_height
-                    last_mult = ((right_edge - 1) // m_group_height) * m_group_height
-                    if first_mult <= last_mult:
-                        raw_mid = (left_edge + right_edge) // 2
-                        nearest = round(raw_mid / m_group_height) * m_group_height
-                        return max(first_mult, min(last_mult, nearest))
-
-        if not is_wide_gap:
-            return None
-        raw_mid = (left_edge + right_edge) // 2
-        snapped = ((raw_mid + 8) // 16) * 16
-        return snapped if left_edge < snapped < right_edge else raw_mid
-
-    def _probe_wide_boundary_gaps(
-        self,
-        min_m: int,
-        grid_ms: list[int],
-        selected_by_m: dict[int, str],
-    ) -> list[int]:
-        intervals = self._intervals_from_points(min_m, grid_ms, selected_by_m)
-        mid_requests: list[tuple[int, list[str]]] = []
-        used_points = set(grid_ms)
-
-        def _queue_probe(probe_m: int, left_k: str, right_k: str) -> None:
-            if probe_m in used_points or left_k == right_k:
-                return
-            used_points.add(probe_m)
-            mid_requests.append((probe_m, [left_k, right_k]))
-
-        for idx in range(len(intervals) - 1):
-            _, _, left_key, left_ms = intervals[idx]
-            right_lower, right_upper, right_key, right_ms = intervals[idx + 1]
-            mid_m = self._select_boundary_probe_m(left_key, right_key, left_ms[-1], right_ms[0])
-            if mid_m is not None:
-                _queue_probe(mid_m, left_key, right_key)
-            if right_upper / max(1, right_lower) >= 1.5:
-                right_cfg = config_from_key(right_key)
-                left_cfg = config_from_key(left_key)
-                if left_cfg.get("block_shape", (0,))[0] != right_cfg.get("block_shape", (0,))[0]:
-                    pad_m = _worst_padding_probe_m(self.problem, right_cfg, right_lower, right_upper)
-                    if pad_m is not None:
-                        _queue_probe(pad_m, left_key, right_key)
-
-        if not mid_requests:
-            return grid_ms
-
-        ranked_mids = self._rank_many(mid_requests, require_same_batch=True)
-        added_ms: list[int] = []
-        for (mid_m, _), ranked in zip(mid_requests, ranked_mids, strict=True):
-            if ranked:
-                selected_by_m[mid_m] = ranked[0]
-                added_ms.append(mid_m)
-        return sorted([*grid_ms, *added_ms]) if added_ms else grid_ms
-
-    def _swap_boundary_configs(
-        self,
-        min_m: int,
-        grid_ms: list[int],
-        selected_by_m: dict[int, str],
-        *,
-        max_passes: int = 2,
-        refine_wide_gaps: bool = False,
-    ) -> list[int]:
-        """Cross-evaluate neighbor winners across interval transitions.
-
-        At each boundary between adjacent intervals, test both configs on both
-        adjacent grid points in one batch (zero extra compiles). This recovers
-        winning configs not proposed at a neighbor M, absorbs noisy single-point
-        islands, and optionally sharpens wide transitions at their midpoint.
-        """
-        self._cross_evaluate_boundaries(min_m, grid_ms, selected_by_m, max_passes=max_passes)
-        if not refine_wide_gaps:
-            return grid_ms
-        # Run up to two midpoint bisection rounds so DP<->SK wave cliffs (e.g. gap 64 -> 32 -> 16)
-        # are localized without extra kernel compiles.
-        for _ in range(2):
-            next_grid_ms = self._probe_wide_boundary_gaps(min_m, grid_ms, selected_by_m)
-            if len(next_grid_ms) == len(grid_ms):
-                break
-            grid_ms = next_grid_ms
-        return grid_ms
-
-    def _refine_intervals(
-        self,
-        intervals: list[tuple[int, int, str, list[int]]],
-    ) -> list[tuple[int, int, str, list[int]]]:
-        interval_evals: list[tuple[int, list[int], list[str]]] = []
-        rank_requests: list[tuple[int, list[str]]] = []
-
-        # Deduplicate refinement expansion for identical seeds in the same M regime
-        # (small vs mid/large) by expanding once at the widest interval owning that seed.
+        min_gain = 0.01
         num_finalists = self.options.effective_finalists
-        seed_cutoff_ratio = 1.0 + max(0.04, 2.0 * self.options.relative_tolerance)
-        interval_seeds: list[list[str]] = []
-        representative_m_by_seed: dict[tuple[str, bool], tuple[int, int]] = {}
-        for lower, upper, winner_key, interval_ms in intervals:
-            rep_m = interval_ms[len(interval_ms) // 2]
-            span = upper - lower
+        seed_cutoff = 1.0 + max(0.04, 2.0 * self.options.relative_tolerance)
+
+        # Deduplicate refine seeds across anchors by (seed_key, is_small_m) so each
+        # unique winning config is expanded once per regime rather than per grid point.
+        anchors_by_regime: dict[tuple[str, bool], list[int]] = {}
+        for shape_m, ranked in zip(anchors, coarse_ranked, strict=True):
+            winner_key = ranked[0]
+            winner_time = self.timings[shape_m, winner_key]
             seeds = [winner_key]
-            if num_finalists > 1:
-                measured_at_rep = sorted(
-                    (
-                        (elapsed, key)
-                        for (m_val, key), elapsed in self.timings.items()
-                        if m_val == rep_m and math.isfinite(elapsed)
-                    ),
-                    key=lambda item: item[0],
-                )
-                winner_time = self.timings.get((rep_m, winner_key), math.inf)
-                if measured_at_rep:
-                    ref_time = min(winner_time, measured_at_rep[0][0])
-                    cutoff = ref_time * seed_cutoff_ratio
-                    winner_cfg = config_from_key(winner_key)
-                    winner_block = winner_cfg.get("block_shape")
-                    seen_macro = {
-                        (
-                            tuple(winner_block) if winner_block else (),
-                            bool(winner_cfg.get("use_stream_k", False)),
-                        )
-                    }
-                    for elapsed, key in measured_at_rep:
-                        if len(seeds) >= num_finalists or elapsed > cutoff:
-                            break
-                        if key == winner_key:
-                            continue
-                        cfg = config_from_key(key)
-                        cfg_block = cfg.get("block_shape")
-                        macro = (tuple(cfg_block) if cfg_block else (), bool(cfg.get("use_stream_k", False)))
-                        if macro in seen_macro:
-                            continue
-                        seen_macro.add(macro)
-                        seeds.append(key)
-            interval_seeds.append(seeds)
+            seen_macro = {_macro_geometry_key(config_from_key(winner_key))}
+            for key in ranked[1:]:
+                if len(seeds) >= num_finalists:
+                    break
+                if self.timings[shape_m, key] > winner_time * seed_cutoff:
+                    break
+                macro = _macro_geometry_key(config_from_key(key))
+                if macro not in seen_macro:
+                    seen_macro.add(macro)
+                    seeds.append(key)
             for seed_key in seeds:
-                regime_key = (seed_key, upper <= 256)
-                prev = representative_m_by_seed.get(regime_key)
-                if prev is None or span > prev[0]:
-                    representative_m_by_seed[regime_key] = (span, rep_m)
+                anchors_by_regime.setdefault((seed_key, shape_m <= 256), []).append(shape_m)
 
-        expanded_cache: dict[tuple[str, bool], list[str]] = {}
-        for regime_key, (_, rep_m) in representative_m_by_seed.items():
+        expanded_by_regime: dict[tuple[str, bool], list[str]] = {}
+        for regime_key, regime_ms in anchors_by_regime.items():
             seed_key, _ = regime_key
-            expanded_cache[regime_key] = list(
-                dict.fromkeys([seed_key, *self._expand_refinement_keys(self._problem_at(rep_m), seed_key)])
-            )
+            rep_m = regime_ms[len(regime_ms) // 2]
+            expanded = self._expand_refinement_keys(self._problem_at(rep_m), seed_key)
+            if expanded:
+                expanded_by_regime[regime_key] = expanded
 
-        for interval_index, (lower, upper, _winner_key, interval_ms) in enumerate(intervals):
-            span_ratio = interval_ms[-1] / interval_ms[0]
-            if len(interval_ms) <= 1:
-                rep_ms = [upper]
-            elif span_ratio < 1.5:
-                rep_ms = [interval_ms[len(interval_ms) // 2]]
-            elif len(interval_ms) >= 3 and span_ratio >= 2.5:
-                rep_ms = [interval_ms[0], interval_ms[len(interval_ms) // 2], interval_ms[-1]]
+        # Evaluate each regime's refinements at up to 3 representative anchors (lo, mid, hi).
+        refine_requests: list[tuple[int, list[str]]] = []
+        eval_groups: list[tuple[tuple[str, bool], list[int], list[int]]] = []
+        for regime_key, expanded in expanded_by_regime.items():
+            seed_key, _ = regime_key
+            regime_ms = sorted(dict.fromkeys(anchors_by_regime[regime_key]))
+            if len(regime_ms) <= 3:
+                probe_ms = regime_ms
             else:
-                rep_ms = [interval_ms[0], interval_ms[-1]]
+                probe_ms = list(dict.fromkeys([regime_ms[0], regime_ms[len(regime_ms) // 2], regime_ms[-1]]))
+            eval_groups.append((regime_key, regime_ms, probe_ms))
+            for shape_m in probe_ms:
+                incumbent = coarse_winner_by_anchor[shape_m]
+                keys = list(dict.fromkeys([incumbent, seed_key, *expanded]))
+                refine_requests.append((shape_m, keys))
 
-            candidate_keys: list[str] = []
-            for seed_key in interval_seeds[interval_index]:
-                candidate_keys.extend(expanded_cache[(seed_key, upper <= 256)])
-            candidate_keys = list(dict.fromkeys(candidate_keys))
-            if upper - lower >= 32 and (
-                not self.problem.layer_config.num_experts or (len(interval_ms) >= 2 and span_ratio >= 1.5)
-            ):
-                # Probe the worst padding cliff across the largest-block_m seed so a runner-up
-                # with a larger block_m cannot steal the interval on an aligned endpoint.
-                largest_seed = max(interval_seeds[interval_index], key=self._config_m_unit)
-                pad_m = _worst_padding_probe_m(self.problem, config_from_key(largest_seed), lower, upper)
-                if pad_m is not None:
-                    rep_ms.append(pad_m)
+        if refine_requests:
+            self._rank_many(refine_requests, require_same_batch=True)
 
-            # Guard against DP (non-Stream-K) wave cliffs inside narrow intervals:
-            # if any DP candidate crosses a wave boundary between rep_ms[0] and upper,
-            # evaluate at upper as well so a mid-interval 1->2 wave cliff cannot win.
-            if len(interval_ms) >= 2 and upper not in rep_ms and not self.problem.layer_config.num_experts:
-                probe_m = rep_ms[0]
-                for key in candidate_keys:
-                    cfg = config_from_key(key)
-                    if cfg.get("use_stream_k", False):
-                        continue
-                    wave_cliff = _dense_integer_wave_boundary(self.problem, cfg, probe_m)
-                    if wave_cliff is not None and probe_m <= wave_cliff < upper:
-                        rep_ms.append(upper)
-                        break
+        promoted_macro_by_anchor: dict[int, list[str]] = {}
+        for (seed_key, _), regime_ms, probe_ms in eval_groups:
+            expanded = expanded_by_regime[(seed_key, regime_ms[0] <= 256)]
+            winners_for_regime: list[str] = []
+            for shape_m in probe_ms:
+                incumbent = coarse_winner_by_anchor[shape_m]
+                inc_time = self.timings.get((shape_m, incumbent), math.inf)
+                best_ref = min(
+                    expanded,
+                    key=lambda key: self.timings.get((shape_m, key), math.inf),
+                )
+                ref_time = self.timings.get((shape_m, best_ref), math.inf)
+                if (
+                    math.isfinite(inc_time)
+                    and math.isfinite(ref_time)
+                    and ref_time * (1.0 + min_gain) < inc_time
+                ):
+                    winners_for_regime.append(best_ref)
+                    if _macro_geometry_key(config_from_key(best_ref)) != _macro_geometry_key(
+                        config_from_key(incumbent)
+                    ):
+                        promoted_macro_by_anchor.setdefault(shape_m, []).append(best_ref)
+            if winners_for_regime:
+                unique_winners = list(dict.fromkeys(winners_for_regime))
+                for shape_m in regime_ms:
+                    pool_by_anchor[shape_m] = list(dict.fromkeys([*pool_by_anchor[shape_m], *unique_winners]))
 
-            rep_ms = list(dict.fromkeys(rep_ms))
-            if len(candidate_keys) <= 1:
-                continue
+        # Round 2 (refine_level >= 3): micro-only polish for newly promoted macro geometries.
+        if refine_level >= 3 and promoted_macro_by_anchor:
+            micro_requests: list[tuple[int, list[str]]] = []
+            micro_groups: list[tuple[int, str, list[str]]] = []
+            seen_macro_seeds: dict[tuple[str, bool], list[str]] = {}
+            for shape_m, macro_keys in promoted_macro_by_anchor.items():
+                for macro_key in dict.fromkeys(macro_keys):
+                    regime_key = (macro_key, shape_m <= 256)
+                    if regime_key not in seen_macro_seeds:
+                        target_macro = _macro_geometry_key(config_from_key(macro_key))
+                        all_exp = self._expand_refinement_keys(self._problem_at(shape_m), macro_key, level=2)
+                        seen_macro_seeds[regime_key] = [
+                            key
+                            for key in all_exp
+                            if _macro_geometry_key(config_from_key(key)) == target_macro
+                        ]
+                    micro_keys = seen_macro_seeds[regime_key]
+                    if micro_keys:
+                        micro_groups.append((shape_m, macro_key, micro_keys))
+                        micro_requests.append((shape_m, [macro_key, *micro_keys]))
+            if micro_requests:
+                self._rank_many(micro_requests, require_same_batch=True)
+                for shape_m, macro_key, micro_keys in micro_groups:
+                    base_time = self.timings.get((shape_m, macro_key), math.inf)
+                    best_micro = min(micro_keys, key=lambda key: self.timings.get((shape_m, key), math.inf))
+                    micro_time = self.timings.get((shape_m, best_micro), math.inf)
+                    if (
+                        math.isfinite(base_time)
+                        and math.isfinite(micro_time)
+                        and micro_time * (1.0 + min_gain) < base_time
+                    ):
+                        pool_by_anchor[shape_m] = list(dict.fromkeys([*pool_by_anchor[shape_m], best_micro]))
 
-            interval_evals.append((interval_index, rep_ms, candidate_keys))
-            rank_requests.extend((shape_m, candidate_keys) for shape_m in rep_ms)
+        return pool_by_anchor
 
-        if not rank_requests:
-            return intervals
-
-        self._rank_many(rank_requests, require_same_batch=True)
-        updated = list(intervals)
-        min_refine_gain = 0.005
-        for interval_index, rep_ms, candidate_keys in interval_evals:
-            lower, upper, winner_key, interval_ms = updated[interval_index]
-            losses = dict.fromkeys(candidate_keys, 0.0)
-            for shape_m in rep_ms:
-                valid_times = [self.timings.get((shape_m, key), math.inf) for key in candidate_keys]
-                best = min(valid_times)
-                if not math.isfinite(best):
-                    continue
-                for key, elapsed in zip(candidate_keys, valid_times, strict=True):
-                    losses[key] = max(losses[key], elapsed / best - 1)
-            best_key = min(candidate_keys, key=losses.__getitem__)
-            if losses[winner_key] <= losses[best_key] + min_refine_gain:
-                best_key = winner_key
-            updated[interval_index] = (lower, upper, best_key, interval_ms)
-        return updated
-
-    def _split_padding_intervals(
+    def _evaluate_pool_on_cliffs(
         self,
-        intervals: list[tuple[int, int, str, list[int]]],
-    ) -> list[tuple[int, int, str, list[int]]]:
-        """Split dense intervals where an already-measured config avoids a block_m padding cliff.
+        anchors: list[int],
+        pool_by_anchor: dict[int, list[str]],
+        min_m: int,
+        max_m: int,
+    ) -> tuple[list[int], dict[int, list[str]]]:
+        """Stage 2 (Evaluate): head-to-head same-batch evaluation on anchors + analytical cliffs.
 
-        When a winner ``bm_w`` steps up to ``k`` M-tiles right after ``lower``, an
-        already-compiled candidate ``alt`` with ``m_cap = ceil((lower+1)/bm_alt)*bm_alt``
-        falling strictly inside ``(lower, upper)`` can save >=10% padded rows on
-        ``(lower, m_cap]`` (either via a larger ``bm`` needing ``k-1`` tiles or a tighter
-        smaller ``bm``). Only already-measured keys are probed so zero new compiles occur.
+        Every candidate in `pool_by_anchor` is already compiled in Stage 1, so this stage
+        triggers zero extra kernel compiles while exposing padding and SM-wave cliffs.
         """
-        if self.problem.layer_config.num_experts or not intervals:
-            return intervals
+        is_dense = self.problem.gemm_type == GemmType.DENSE
+        num_experts = self.problem.layer_config.num_experts or 0
+        extra_priority: dict[int, float] = {}
 
-        measured_by_key: dict[str, list[tuple[int, float]]] = {}
-        for (shape_m, key), elapsed in self.timings.items():
-            if math.isfinite(elapsed):
-                measured_by_key.setdefault(key, []).append((shape_m, elapsed))
-        if len(measured_by_key) <= 1:
-            return intervals
+        def _add_extra(m_val: int, priority: float) -> None:
+            if min_m < m_val < max_m and m_val not in anchor_set:
+                if priority > extra_priority.get(m_val, 0.0):
+                    extra_priority[m_val] = priority
 
-        key_m_unit = {key: unit for key in measured_by_key if (unit := self._config_m_unit(key)) > 0}
+        anchor_set = set(anchors)
+        for idx in range(len(anchors) - 1):
+            a_lo, a_hi = anchors[idx], anchors[idx + 1]
+            if a_hi - a_lo >= 32 and a_hi / max(1, a_lo) >= 1.4:
+                _add_extra((a_lo + a_hi) // 2, 0.05)
 
-        # Each plan item: (interval_index, [(cliff_lo, [(m_cap, alt_key), ...]), ...])
-        split_plans: list[tuple[int, list[tuple[int, list[tuple[int, str]]]]]] = []
-        rank_requests: list[tuple[int, list[str]]] = []
-
-        for interval_index, (lower, upper, winner_key, _) in enumerate(intervals):
-            if upper - lower < 16 or winner_key not in key_m_unit:
-                continue
-            winner_unit = key_m_unit[winner_key]
-            # Check both the interval start and every interior k * winner_unit cliff (k <= 7).
-            cliff_starts = [lower]
-            first_k = (lower // winner_unit) + 1
-            for k in range(max(1, first_k), 8):
-                boundary = k * winner_unit
-                if lower < boundary < upper:
-                    cliff_starts.append(boundary)
-
-            nearby_lo = max(1, lower // 2)
-            nearby_hi = upper * 2
-            cliff_plans: list[tuple[int, list[tuple[int, str]]]] = []
-            for idx, cliff_lo in enumerate(cliff_starts):
-                cliff_hi = cliff_starts[idx + 1] if idx + 1 < len(cliff_starts) else upper
-                if cliff_hi - cliff_lo < 16:
+            local_keys = list(dict.fromkeys([*pool_by_anchor[a_lo], *pool_by_anchor[a_hi]]))
+            for key in local_keys:
+                cfg = config_from_key(key)
+                cliffs = _config_cliff_points(self.problem, cfg, a_lo, a_hi, min_cliff=0.08, max_points=2)
+                if not cliffs:
                     continue
-                winner_tiles = math.ceil((cliff_lo + 1) / winner_unit)
-                if winner_tiles > 8:
+                block_m = int(cfg.get("block_shape", (0,))[0])
+                m_unit = block_m * (num_experts if num_experts > 0 else int(cfg.get("multi_cast_size_b", 1)))
+                wave_step = 0
+                if is_dense and not cfg.get("use_stream_k", False):
+                    geom = _dp_wave_geometry(self.problem, cfg)
+                    if geom is not None:
+                        w_m_unit, n_groups, active_clusters = geom
+                        wave_step = max(w_m_unit, (active_clusters // max(1, n_groups)) * w_m_unit)
+                valley_span = max(m_unit, wave_step)
+                for cliff_m in cliffs:
+                    _add_extra(cliff_m, 0.30)
+                    if a_lo < cliff_m - 1 < a_hi:
+                        _add_extra(cliff_m - 1, 0.28)
+                    if valley_span >= 16:
+                        mid_valley = min(a_hi - 1, cliff_m + valley_span // 2)
+                        if a_lo < mid_valley < a_hi:
+                            _add_extra(mid_valley, 0.20)
+
+        top_extras = [
+            m_val for m_val, _ in sorted(extra_priority.items(), key=lambda item: (-item[1], item[0]))[:32]
+        ]
+        eval_ms = sorted([*anchors, *top_extras])
+
+        # Pre-collect compiled Stream-K keys with their measured M values for Dense wave-cliff backup.
+        sk_keys_measured: list[tuple[int, float, str]] = []
+        if is_dense:
+            for (m_val, key), elapsed in self.timings.items():
+                if math.isfinite(elapsed) and config_from_key(key).get("use_stream_k", False):
+                    sk_keys_measured.append((m_val, elapsed / max(1, m_val), key))
+
+        active_pool: dict[int, list[str]] = {}
+        anchor_idx = 0
+        max_pool_per_point = 6
+        for shape_m in eval_ms:
+            while anchor_idx + 1 < len(anchors) and anchors[anchor_idx + 1] <= shape_m:
+                anchor_idx += 1
+            left_idx = anchor_idx
+            right_idx = min(len(anchors) - 1, anchor_idx + (0 if anchors[anchor_idx] == shape_m else 1))
+
+            candidates: list[str] = []
+            for idx in dict.fromkeys(
+                [left_idx, right_idx, max(0, left_idx - 1), min(len(anchors) - 1, right_idx + 1)]
+            ):
+                a_m = anchors[idx]
+                if idx not in (left_idx, right_idx) and not (shape_m <= 2 * a_m and a_m <= 2 * shape_m):
                     continue
-                winner_padded = winner_tiles * winner_unit
+                candidates.extend(pool_by_anchor[a_m])
 
-                best_alt_by_cap: dict[int, tuple[float, str]] = {}
-                for alt_key, alt_unit in key_m_unit.items():
-                    if alt_key == winner_key or alt_unit == winner_unit:
-                        continue
-                    alt_tiles = math.ceil((cliff_lo + 1) / alt_unit)
-                    m_cap = alt_tiles * alt_unit
-                    if not (cliff_lo < m_cap < cliff_hi) or m_cap > 0.94 * winner_padded:
-                        continue
-                    nearby_rates = [
-                        elapsed / m_val
-                        for m_val, elapsed in measured_by_key[alt_key]
-                        if nearby_lo <= m_val <= nearby_hi and m_val > 0
-                    ]
-                    if not nearby_rates:
-                        continue
-                    ref_rate = min(nearby_rates)
-                    prev = best_alt_by_cap.get(m_cap)
-                    if prev is None or ref_rate < prev[0]:
-                        best_alt_by_cap[m_cap] = (ref_rate, alt_key)
+            if is_dense and sk_keys_measured:
+                has_low_wave_dp = any(
+                    not config_from_key(k).get("use_stream_k", False)
+                    and (_config_dp_waves(self.problem, config_from_key(k), shape_m) or 99) <= 8
+                    for k in candidates
+                )
+                if has_low_wave_dp:
+                    nearby_sk = sorted(
+                        (
+                            (rate, key)
+                            for m_val, rate, key in sk_keys_measured
+                            if shape_m // 2 <= m_val <= shape_m * 2
+                        ),
+                        key=lambda item: item[0],
+                    )
+                    if nearby_sk:
+                        candidates.append(nearby_sk[0][1])
 
-                if not best_alt_by_cap:
-                    continue
-                # Prefer up to 3 split points per cliff with the fastest per-row throughput,
-                # so slow tiny-bm configs cannot evict viable medium-bm cliff-covering tiles.
-                chosen_caps = sorted(best_alt_by_cap.items(), key=lambda item: item[1][0])[:3]
-                cliff_probes = [(m_cap, alt_key) for m_cap, (_, alt_key) in chosen_caps]
-                for m_cap, alt_key in cliff_probes:
-                    rank_requests.append((m_cap, [winner_key, alt_key]))
-                cliff_plans.append((cliff_lo, cliff_probes))
-            if cliff_plans:
-                split_plans.append((interval_index, cliff_plans))
+            active_pool[shape_m] = list(dict.fromkeys(candidates))[:max_pool_per_point]
 
-        if not rank_requests:
-            return intervals
+        eval_requests = [
+            (shape_m, active_pool[shape_m]) for shape_m in eval_ms if len(active_pool[shape_m]) > 1
+        ]
+        if eval_requests:
+            self._rank_many(eval_requests, require_same_batch=True)
+        return eval_ms, active_pool
 
-        self._rank_many(rank_requests, require_same_batch=True)
-        plan_by_index = dict(split_plans)
-        min_split_gain = max(0.03, self.options.relative_tolerance)
-        split_result: list[tuple[int, int, str, list[int]]] = []
+    def _segment_dp(
+        self,
+        min_m: int,
+        eval_ms: list[int],
+        active_pool: dict[int, list[str]],
+    ) -> list[tuple[int, int, dict]]:
+        """Stage 3 (Segment): exact 1D DP minimizing sum(regret) + num_switches * switch_penalty."""
+        n = len(eval_ms)
+        is_dense = not self.problem.layer_config.num_experts
+        hard_cliff_tol = 0.08
+        base_switch = min(0.006, self.options.relative_tolerance)
 
-        def _append_interval(lo: int, hi: int, cfg_key: str, ms: list[int]) -> None:
-            if split_result and split_result[-1][2] == cfg_key and split_result[-1][1] == lo:
-                prev_lo, _, _, prev_ms = split_result[-1]
-                split_result[-1] = (prev_lo, hi, cfg_key, [*prev_ms, *ms])
+        best_time = [math.inf] * n
+        best_key = [""] * n
+        for k, shape_m in enumerate(eval_ms):
+            for key in active_pool[shape_m]:
+                elapsed = self.timings.get((shape_m, key), math.inf)
+                if elapsed < best_time[k]:
+                    best_time[k] = elapsed
+                    best_key[k] = key
+
+        dp = [math.inf] * n
+        choice: list[tuple[int, str]] = [(0, "")] * n
+
+        for j in range(n):
+            shape_m_j = eval_ms[j]
+            sw_pen = min(0.002, base_switch) if (is_dense and shape_m_j <= 64) else base_switch
+            for key in active_pool[shape_m_j]:
+                cum_regret = 0.0
+                for i in range(j, -1, -1):
+                    elapsed = self.timings.get((eval_ms[i], key), math.inf)
+                    if not math.isfinite(elapsed) or not math.isfinite(best_time[i]):
+                        break
+                    regret = elapsed / best_time[i] - 1.0
+                    if regret > hard_cliff_tol and not (i == j and key == best_key[j]):
+                        break
+                    cum_regret += regret
+                    prev_cost = dp[i - 1] if i > 0 else 0.0
+                    total = prev_cost + cum_regret + sw_pen
+                    if total < dp[j]:
+                        dp[j] = total
+                        choice[j] = (i, key)
+
+        raw_segments: list[tuple[int, int, str]] = []
+        j = n - 1
+        while j >= 0:
+            i, key = choice[j]
+            raw_segments.append((i, j, key))
+            j = i - 1
+        raw_segments.reverse()
+
+        result: list[tuple[int, int, dict]] = []
+        for i, j, key in raw_segments:
+            lower = min_m - 1 if i == 0 else eval_ms[i - 1]
+            upper = eval_ms[j]
+            cfg = config_from_key(key)
+            if result and result[-1][2] == cfg:
+                result[-1] = (result[-1][0], upper, cfg)
             else:
-                split_result.append((lo, hi, cfg_key, ms))
+                result.append((lower, upper, cfg))
+        return result
 
-        for interval_index, interval in enumerate(intervals):
-            cliff_plans = plan_by_index.get(interval_index)
-            if not cliff_plans:
-                _append_interval(*interval)
+    def _extend_tail_safe(
+        self,
+        intervals: list[tuple[int, int, dict]],
+        max_m: int,
+    ) -> list[tuple[int, int, dict]]:
+        """Extend the final interval to unbounded M without extrapolating low-wave DP cliffs."""
+        if not intervals:
+            return intervals
+        lower, _, final_cfg = intervals[-1]
+        num_sms = int(final_cfg.get("num_sms", 0))
+        is_sk = bool(final_cfg.get("use_stream_k", False))
+        waves = _config_dp_waves(self.problem, final_cfg, max_m)
+        is_tail_safe = num_sms == 0 and (
+            is_sk or self.problem.use_batch_invariant or waves is None or waves >= 10
+        )
+        if is_tail_safe:
+            return [*intervals[:-1], (lower, _UNBOUNDED_UPPER_M, final_cfg)]
+
+        max_m_keys = {key for m_val, key in self.timings if m_val >= max_m // 2}
+        final_key = config_key(final_cfg)
+        final_waves = waves or 1
+        pool_set: list[str] = []
+        if not is_sk and num_sms == 0 and not self.problem.use_batch_invariant:
+            sk_flip = self._candidate(self._problem_at(max_m), final_cfg | {"use_stream_k": True}, "tail_sk")
+            if sk_flip is not None and sk_flip != final_key:
+                pool_set.append(sk_flip)
+        for key in max_m_keys:
+            if key == final_key:
                 continue
-            lower, upper, winner_key, _ = interval
-            cursor = lower
-            for cliff_lo, probes in cliff_plans:
-                best_split: tuple[int, str, float] | None = None
-                for m_cap, alt_key in probes:
-                    winner_time = self.timings.get((m_cap, winner_key), math.inf)
-                    alt_time = self.timings.get((m_cap, alt_key), math.inf)
-                    if not math.isfinite(winner_time) or not math.isfinite(alt_time):
-                        continue
-                    gain = winner_time / alt_time - 1.0
-                    if gain > min_split_gain and (best_split is None or gain > best_split[2]):
-                        best_split = (m_cap, alt_key, gain)
-                if best_split is None:
-                    continue
-                m_cap, alt_key, _ = best_split
-                if cliff_lo > cursor:
-                    _append_interval(cursor, cliff_lo, winner_key, [cliff_lo])
-                _append_interval(cliff_lo, m_cap, alt_key, [m_cap])
-                cursor = m_cap
-            if cursor < upper:
-                _append_interval(cursor, upper, winner_key, [upper])
-        return split_result
+            cfg = config_from_key(key)
+            if int(cfg.get("num_sms", 0)) != 0:
+                continue
+            if cfg.get("use_stream_k", False):
+                pool_set.append(key)
+            else:
+                w = _config_dp_waves(self.problem, cfg, max_m) or 0
+                if w >= 10 or w >= 2 * final_waves:
+                    pool_set.append(key)
+        pool_set = list(dict.fromkeys(pool_set))
+
+        if not pool_set:
+            return [*intervals[:-1], (lower, _UNBOUNDED_UPPER_M, final_cfg)]
+
+        measure_keys = list(dict.fromkeys([*pool_set, final_key]))
+        ranked = self._rank_many([(max_m, measure_keys)], require_same_batch=True)[0]
+        tail_key = next((k for k in ranked if k != final_key), None)
+        if tail_key is None:
+            return [*intervals[:-1], (lower, _UNBOUNDED_UPPER_M, final_cfg)]
+
+        if num_sms == 0:
+            t_tail = self.timings.get((max_m, tail_key))
+            t_final = self.timings.get((max_m, final_key))
+            if t_tail is not None and t_final is not None:
+                cliff_factor = (final_waves + 1.0) / final_waves
+                if t_tail >= t_final * cliff_factor:
+                    return [*intervals[:-1], (lower, _UNBOUNDED_UPPER_M, final_cfg)]
+
+        tail_cfg = config_from_key(tail_key)
+        wave_ceil = _dense_integer_wave_boundary(self.problem, final_cfg, max_m)
+        m_cap = max(max_m, wave_ceil) if (wave_ceil is not None and num_sms == 0) else max_m
+        return [*intervals[:-1], (lower, m_cap, final_cfg), (m_cap, _UNBOUNDED_UPPER_M, tail_cfg)]
 
     def tune_range(
         self,
@@ -1303,13 +1193,9 @@ class Tuner:
         max_m: int,
         *,
         anchors: Iterable[int] = (),
+        extend_final: bool = False,
     ) -> list[tuple[int, int, dict]]:
-        """Return left-open intervals covering exactly [min_m, max_m].
-
-        Samples an NK-aware M grid in one coarse batch, merges adjacent points
-        within tolerance, cross-evaluates configs across interval transitions,
-        and batch-refines surviving intervals followed by a final boundary swap.
-        """
+        """Return left-open intervals covering [min_m, max_m] (or unbounded when extend_final=True)."""
         if not 1 <= min_m <= max_m:
             raise ValueError("expected 1 <= min_m <= max_m")
 
@@ -1323,49 +1209,11 @@ class Tuner:
                 return cached_intervals
 
         grid_ms = build_range_grid(self.problem, min_m, max_m, self.options, anchors=anchor_list)
-        coarse_requests = [(shape_m, self._propose_keys(shape_m)[0]) for shape_m in grid_ms]
-        coarse_ranked = self._rank_many(coarse_requests, require_same_batch=True)
-        selected_by_m: dict[int, str] = {}
-        for shape_m, ranked in zip(grid_ms, coarse_ranked, strict=True):
-            if not ranked:
-                raise ValueError(f"no valid measured candidates at M={shape_m}")
-            selected_by_m[shape_m] = ranked[0]
-
-        self._coalesce_point_assignments(grid_ms, selected_by_m)
-        grid_ms = self._swap_boundary_configs(
-            min_m, grid_ms, selected_by_m, max_passes=2, refine_wide_gaps=False
-        )
-        self._absorb_short_intervals(min_m, grid_ms, selected_by_m, max_len=2)
-
-        refine_level = self.options.refine_level
-        if refine_level > 0:
-            intervals = self._intervals_from_points(min_m, grid_ms, selected_by_m)
-            refined = self._refine_intervals(intervals)
-            if refine_level >= 3:
-                changed_indices = [
-                    idx
-                    for idx, (old_iv, new_iv) in enumerate(zip(intervals, refined, strict=True))
-                    if new_iv[2] != old_iv[2]
-                ]
-                if changed_indices:
-                    refined_round2 = self._refine_intervals([refined[idx] for idx in changed_indices])
-                    for idx, new_iv in zip(changed_indices, refined_round2, strict=True):
-                        refined[idx] = new_iv
-            for _, _, best_key, interval_ms in refined:
-                for shape_m in interval_ms:
-                    selected_by_m[shape_m] = best_key
-            grid_ms = self._swap_boundary_configs(
-                min_m, grid_ms, selected_by_m, max_passes=2, refine_wide_gaps=True
-            )
-        else:
-            grid_ms = self._swap_boundary_configs(
-                min_m, grid_ms, selected_by_m, max_passes=1, refine_wide_gaps=True
-            )
-        self._absorb_short_intervals(min_m, grid_ms, selected_by_m, max_len=1)
-
-        final_intervals = self._intervals_from_points(min_m, grid_ms, selected_by_m)
-        final_intervals = self._split_padding_intervals(final_intervals)
-        result = [(lower, upper, config_from_key(key)) for lower, upper, key, _ in final_intervals]
+        pool_by_anchor = self._discover_pool(grid_ms)
+        eval_ms, active_pool = self._evaluate_pool_on_cliffs(grid_ms, pool_by_anchor, min_m, max_m)
+        result = self._segment_dp(min_m, eval_ms, active_pool)
+        if extend_final:
+            result = self._extend_tail_safe(result, max_m)
         if self.cache is not None:
             self.cache.save_range(
                 self.problem, min_m, max_m, result, anchors=anchor_list, search_key=search_key

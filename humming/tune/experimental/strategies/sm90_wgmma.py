@@ -71,6 +71,8 @@ class Sm90WgmmaStrategy(BaseMmaStrategy):
             return False
         if b_dtype.num_bits > 8 or b_dtype.num_bits > a_dtype.num_bits:
             return False
+        if not BaseMmaStrategy._is_supported_fp_int_weight(problem):
+            return False
 
         a_bits = a_dtype.num_bits
         if layer.shape_n % (128 if a_bits == 16 else 64) != 0:
@@ -216,7 +218,7 @@ class Sm90WgmmaStrategy(BaseMmaStrategy):
         if self._has_partial_accum_a8(problem):
             # Dual partial + outer accumulators double register footprint on group/block-scale A8.
             if wn <= 16:
-                max_wm = 128 if layer.is_group_input_scale else 192
+                max_wm = 160 if layer.is_group_input_scale else 200
             elif wn == 32:
                 max_wm = 96
             else:
@@ -598,8 +600,6 @@ class Sm90WgmmaStrategy(BaseMmaStrategy):
         for bn in bns:
             if layer.shape_n % bn != 0:
                 continue
-            if not is_moe and shape_m <= 32 and bn == 256 and math.ceil(shape_n / 128) < device.num_sms:
-                continue
             block_ms = self._dynamic_block_m_candidates(
                 problem,
                 bn,
@@ -744,10 +744,15 @@ class Sm90WgmmaStrategy(BaseMmaStrategy):
         ranked = self._select_diverse_top_k(
             scored,
             regime_key_fn=get_regime_key,
-            axis_fn=lambda cfg: (bool(cfg.get("use_warp_spec", False)), bool(cfg["use_stream_k"])),
+            axis_fn=lambda cfg: (
+                cfg["block_shape"][1],
+                cfg["block_shape"][0] >= 160,
+                bool(cfg.get("use_warp_spec", False)),
+                bool(cfg["use_stream_k"]),
+            ),
             top_k=self.max_candidates,
             diverse_prefix=4,
-            axis_ratio_limit=1.40,
+            axis_ratio_limit=1.65,
             config_key_fn=eval_ctx.config_key,
         )
         yield from self._finalize_proposed_configs(problem, ranked)

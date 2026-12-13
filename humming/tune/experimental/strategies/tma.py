@@ -4,6 +4,7 @@ from typing import Any, ClassVar
 
 from humming import dtypes
 from humming.config import GemmType
+from humming.config.mma import get_mma_b_dtype
 from humming.tune.candidate import TuningProblem
 from humming.tune.experimental.strategies.base import BaseMmaStrategy, _ProblemEvalContext
 from humming.utils.math import round_up
@@ -59,13 +60,14 @@ class TmaMmaStrategy(BaseMmaStrategy):
                 is_valid_b = layer.b_dtype.is_integer_type and layer.b_dtype.num_bits <= 4 and is_valid_b_sign
                 min_group = 64
             else:
+                mma_b = get_mma_b_dtype(
+                    layer.a_dtype, layer.b_dtype, layer.has_zero_point, problem.device.sm_version
+                )
                 is_valid_b = (
                     layer.b_dtype.num_bits <= 8
+                    and mma_b != dtypes.float8e3m4
                     and not (layer.use_raw_weight and layer.a_dtype.num_bits != layer.b_dtype.num_bits)
-                    and not (
-                        layer.b_dtype.is_integer_type
-                        and (layer.b_dtype.is_signed or layer.b_dtype.num_bits >= 8)
-                    )
+                    and cls._is_supported_fp_int_weight(problem)
                     and not (layer.b_dtype.is_floating_point_type and not layer.b_dtype.is_signed)
                 )
                 min_group = 32
@@ -374,12 +376,9 @@ class TmaMmaStrategy(BaseMmaStrategy):
         total_math_warps = math_warps * active_ctas
 
         per_cta_eff = 1.85 if math_warps < 4 else 1.0
-        if bm <= 16 and total_math_warps >= 12:
-            sched_eff = per_cta_eff * 0.92
-        else:
-            sched_eff = per_cta_eff * (
-                1.0 if total_math_warps >= 8 else (1.14 if total_math_warps >= 4 else 1.35)
-            )
+        sched_eff = per_cta_eff * (
+            1.0 if total_math_warps >= 8 else (1.14 if total_math_warps >= 4 else 1.35)
+        )
         is_int4_a = layer.a_dtype == dtypes.int4
         is_int4_ws_fast = (
             is_moe
@@ -438,12 +437,9 @@ class TmaMmaStrategy(BaseMmaStrategy):
             (520.0 if is_decode_ws else 240.0) if use_ws else (160.0 if use_tma else 110.0)
         ) + split_k_epilogue
         sk_barrier = 360.0 + (260.0 if warps_k >= 4 else 0.0)
-        if is_moe:
-            is_m16_a8 = a_bits == 8 and (layer.a_dtype != dtypes.int8 or not self.allow_bm8_int8 or bm > 8)
-            is_m16_emulated_i4 = is_int4_a and device.sm_version >= 90
-            eff_bm_tc = float(round_up(bm, 16)) if (is_m16_a8 or is_m16_emulated_i4) else float(max(bm, 8))
-        else:
-            eff_bm_tc = float(max(bm, 16))
+        is_m16_a8 = a_bits == 8 and (layer.a_dtype != dtypes.int8 or not self.allow_bm8_int8 or bm > 8)
+        is_m16_emulated_i4 = is_int4_a and device.sm_version >= 90
+        eff_bm_tc = float(round_up(bm, 16)) if (is_m16_a8 or is_m16_emulated_i4) else float(max(bm, 8))
         spill_excess = ts.spill_partial if has_partial else ts.spill_no_partial
         return self._score_physical_cycles(
             problem,
@@ -673,14 +669,6 @@ class TmaMmaStrategy(BaseMmaStrategy):
         for bn in (64, 128, 256):
             if layer.shape_n % bn != 0:
                 continue
-            is_underfilled_dense_bn256 = (
-                not is_moe
-                and shape_m <= 16
-                and bn == 256
-                and math.ceil(shape_n / 128) < int(0.75 * device.num_sms)
-            )
-            if is_underfilled_dense_bn256:
-                continue
             block_ms = self._dynamic_block_m_candidates(
                 problem,
                 bn,
@@ -795,9 +783,15 @@ class TmaMmaStrategy(BaseMmaStrategy):
             return
         scored = [(self._score_config(problem, cfg, eval_ctx=eval_ctx), cfg) for cfg in pool]
         axis_fn = (
-            (lambda cfg: (bool(cfg.get("use_warp_spec", False)), cfg["block_shape"][1] >= 128))
+            (lambda cfg: (bool(cfg.get("use_warp_spec", False)), cfg["block_shape"][1]))
             if batch_invariant
-            else (lambda cfg: (bool(cfg.get("use_warp_spec", False)), bool(cfg["use_stream_k"])))
+            else (
+                lambda cfg: (
+                    cfg["block_shape"][1],
+                    bool(cfg.get("use_warp_spec", False)),
+                    bool(cfg["use_stream_k"]),
+                )
+            )
         )
 
         is_moe = eval_ctx.layer.is_moe
@@ -827,7 +821,7 @@ class TmaMmaStrategy(BaseMmaStrategy):
             axis_fn=axis_fn,
             top_k=self.max_candidates,
             diverse_prefix=4,
-            axis_ratio_limit=1.40,
+            axis_ratio_limit=1.65,
             config_key_fn=eval_ctx.config_key,
         )
         yield from self._finalize_proposed_configs(problem, ranked)

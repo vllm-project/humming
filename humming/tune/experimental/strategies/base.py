@@ -7,7 +7,7 @@ from typing import Any, ClassVar
 
 from humming import dtypes
 from humming.config import ComputeConfig, GemmType, LayerConfig, MmaType, TuningConfig
-from humming.config.mma import get_register_budget_error
+from humming.config.mma import get_mma_b_dtype, get_register_budget_error
 from humming.tune.candidate import DeviceProfile, TuningProblem
 from humming.tune.workload import (
     MoeRowProfile,
@@ -279,6 +279,19 @@ class BaseMmaStrategy(Strategy):
         return multi_cast_a, multi_cast_b, multi_cast_a * multi_cast_b
 
     @staticmethod
+    def _is_supported_fp_int_weight(problem: TuningProblem) -> bool:
+        """Mirror HummingKernel.check_dtype() for floating-point A x unsigned-int B."""
+        layer = problem.layer_config
+        a_dtype, b_dtype = layer.a_dtype, layer.b_dtype
+        if not (a_dtype.is_floating_point_type and b_dtype.is_integer_type):
+            return True
+        if b_dtype.is_signed or b_dtype.num_bits >= a_dtype.num_bits:
+            return False
+        mma_b = get_mma_b_dtype(a_dtype, b_dtype, layer.has_zero_point, problem.device.sm_version)
+        max_bits = mma_b.mantissa_bits + (1 if layer.has_zero_point else 2)
+        return b_dtype.num_bits <= max_bits
+
+    @staticmethod
     def _is_moe(problem: TuningProblem) -> bool:
         return problem.gemm_type != GemmType.DENSE and bool(problem.layer_config.num_experts)
 
@@ -437,7 +450,17 @@ class BaseMmaStrategy(Strategy):
             if schedules is None
             else schedules
         )
+        # Transposed MMA (m16n8 -> M=8) halves TC work per CTA, so bm=8 at M>8 only
+        # helps SM-underfilled DP; under Stream-K or SM-saturated DP it only doubles B traffic.
+        is_dense_bm8_over_m8 = not eval_ctx.layer.is_moe and problem.shape_m > 8 and ts.bm == 8
+        is_n_saturated = ts.n_groups * ts.cluster_size >= max(1, ts.single_cta_grid)
+        tiles = eval_ctx.get_tile_geometry(ts)[0]
+        max_useful_dp_ctas = max(1, math.ceil(tiles / max(1, ts.single_cta_grid)))
         for use_stream_k in active_schedules:
+            if is_dense_bm8_over_m8 and (use_stream_k or is_n_saturated):
+                continue
+            if not use_stream_k and ts.ctas > max_useful_dp_ctas:
+                continue
             key = (ts.base_key, use_stream_k)
             if key not in seen_keys:
                 seen_keys.add(key)
@@ -796,11 +819,11 @@ class BaseMmaStrategy(Strategy):
         # while streaming N (single-buffered B: warp_n/4).
         operand_regs = warp_m // 2 + warp_n // 4
         if mma_type == "wgmma":
+            is_ws = bool(config.get("use_warp_spec", False))
             if cls._is_moe(problem):
-                is_ws = bool(config.get("use_warp_spec", False))
                 non_accum = (36 if is_native else 48) + (12 if has_partial else 0) + (8 if not is_ws else 0)
             else:
-                non_accum = (36 if is_native else 68) + (16 if has_partial else 0)
+                non_accum = (36 if is_native else (52 if is_ws else 68)) + (16 if has_partial else 0)
         elif layer.use_block_scaled_mma:
             # Block-scaled MXMMA streams operands at (warp_m + warp_n) // 4 (matching mma.py)
             # plus ~48 regs for block scales and loop state.
@@ -840,7 +863,7 @@ class BaseMmaStrategy(Strategy):
             bytes_a = layer.a_dtype.num_bits / 8.0
             bytes_b = layer.b_dtype.num_bits / 8.0
             expert_weight_bytes = shape_n * shape_k * bytes_b
-            if expert_weight_bytes * profile.expected_active_experts <= 0.50 * l2_bytes:
+            if expert_weight_bytes * profile.expected_active_experts <= 0.20 * l2_bytes:
                 return 1
             reserve = min(0.5, 0.12 + 0.28 * bytes_b / bytes_a)
             act_budget = (1.0 - reserve) * l2_bytes
@@ -862,7 +885,7 @@ class BaseMmaStrategy(Strategy):
 
         bytes_a = layer.a_dtype.num_bits / 8.0
         bytes_b = layer.b_dtype.num_bits / 8.0
-        if shape_n * shape_k * bytes_b <= 0.70 * l2_bytes:
+        if shape_n * shape_k * bytes_b <= 0.20 * l2_bytes:
             return 1
 
         reserve = min(0.5, 0.12 + 0.28 * bytes_b / bytes_a)
@@ -891,8 +914,9 @@ class BaseMmaStrategy(Strategy):
             return False
 
         if lctx.is_moe:
-            # Empirical 9-GPU law: SK win rate is 0-2% when eff_K <= 256.
-            if lctx.shape_k <= 256:
+            # Empirical 9-GPU law: SK win rate is 0-2% when eff_K <= 256 (or <= 128 for A4).
+            min_moe_sk_eff_k = 128 if lctx.is_a4 else 256
+            if lctx.shape_k <= 256 or lctx.effective_k <= min_moe_sk_eff_k:
                 return False
             if config["use_stream_k"]:
                 return True
@@ -1395,7 +1419,6 @@ class BaseMmaStrategy(Strategy):
         b_bytes_cta = ts.b_bytes_cta
         a_bytes_cta = ts.a_bytes_cta
         is_ws_or_umma = ts.use_ws or mma_type == "umma"
-        single_cta_grid = ts.single_cta_grid
         c_tile_bytes = ts.c_tile_bytes
 
         # 1. Tensor Core cycles per K-iteration on one SM.
@@ -1519,28 +1542,18 @@ class BaseMmaStrategy(Strategy):
             sk_drain_clk = 0.0
             sk_fixup_clk = 0.0
 
-        # 7. Redundant DP CTA residency, cold fill, epilogue, and memory-weighted B-reuse tie-breaker.
-        max_useful_dp_ctas = max(1, math.ceil(tiles_f / max(1, single_cta_grid)))
-        is_redundant_dp = not use_sk and ctas > max_useful_dp_ctas
-        if is_redundant_dp:
-            # 2-CTA DP at tiles <= single_cta_grid can still win via __launch_bounds__ / unroll;
-            # keep it as a mild tie-breaker while strongly penalizing 3+ redundant CTAs.
-            redundant_mult = (
-                0.03 if (ctas == 2 and max_useful_dp_ctas == 1) else 0.35 * (ctas - max_useful_dp_ctas)
-            )
-            redundant_dp_clk = redundant_mult * main_work_clk
-        else:
-            redundant_dp_clk = 0.0
+        # 7. Cold fill, epilogue, and memory-weighted B-reuse tie-breaker.
         cold_fill_clk = cold_fill_mult * (t_b_clk + t_a_clk) / active_ctas
         if is_moe:
             # Each wave pays exposed cold-load latency before the first K-iteration computes;
             # higher CTA residency reduces wave count and hides per-wave fill latency.
             lat_weight = 0.55 if cold_fill_mult == 0.0 else 0.45
             cold_fill_clk += lat_weight * mem_lat_clk / math.sqrt(active_ctas)
-        epilogue_clk = waves_f * (epilogue_base_clk + c_tile_bytes / l2_bw + cold_fill_clk)
+        epilogue_waves = max(1.0, tiles_f / max(1.0, float(ts.grid))) if use_sk else waves_f
+        epilogue_clk = epilogue_waves * (epilogue_base_clk + c_tile_bytes / l2_bw + cold_fill_clk)
         mem_frac = min(1.0, t_mem_clk / max(1.0, t_body_clk))
         b_amp_clk = 0.14 * mem_frac * (total_b_hbm / (num_sms * hbm_bw))
-        return main_work_clk + sk_drain_clk + sk_fixup_clk + redundant_dp_clk + epilogue_clk + b_amp_clk
+        return main_work_clk + sk_drain_clk + sk_fixup_clk + epilogue_clk + b_amp_clk
 
     @classmethod
     def _dynamic_block_m_candidates(
@@ -1637,7 +1650,7 @@ class BaseMmaStrategy(Strategy):
                     add_bm(step)
                     break
 
-        # Exact 1-wave SM saturation M-tiles for each target CTA residency.
+        # Exact 1-wave and multi-wave SM saturation M-tiles for each target CTA residency.
         for ctas in ctas_options:
             resident_groups = max(1, (device.num_sms // cta_group) * ctas)
             max_m_tiles_one_wave = max(1, resident_groups // n_groups)
@@ -1648,6 +1661,23 @@ class BaseMmaStrategy(Strategy):
                 is_in_window = ideal_one_wave // 2 <= step <= upper_neighbor
                 if is_in_window and step <= max(shape_m, min_bm * 2):
                     add_bm(step)
+            if ideal_one_wave > max_bm:
+                min_waves = max(2, math.ceil((math.ceil(shape_m / max_bm) * n_groups) / resident_groups))
+                for target_w in (min_waves, min_waves + 1):
+                    max_m_tiles = max(1, (target_w * resident_groups) // n_groups)
+                    target_bm = math.ceil(shape_m / max_m_tiles)
+                    if min_bm <= target_bm <= max_bm:
+                        add_bm(target_bm)
+                        for step in clean_steps:
+                            if target_bm * 0.75 <= step <= target_bm * 1.25 and min_bm <= step <= max_bm:
+                                add_bm(step)
+
+        # Short-K layers cannot rely on Stream-K; retain smaller bm options at large M to reduce tail waves.
+        eff_k = max(1, layer.shape_k - layer.pad_shape_k)
+        if eff_k <= 1024 and shape_m > max_bm:
+            for small_step in (32, 48):
+                if min_bm <= small_step <= max_bm:
+                    add_bm(small_step)
 
         # Balanced 2-way / 4-way splits and steady-state anchors.
         if shape_m >= min_bm * 2:
@@ -1720,10 +1750,24 @@ class BaseMmaStrategy(Strategy):
         try_add(best_cfg)
         record_features(best_cfg)
 
-        # Greedily fill the diverse prefix by balancing raw score against structural overlap
-        # while preserving the highest-ranked candidate in slot 0.
+        # Reserve 1 slot in diverse_prefix for the opposite schedule (DP vs Stream-K)
+        # only in the ambiguous zone (within 15% of best_score), so clear winners don't
+        # waste a top4 slot on a dead schedule.
+        best_sk = bool(best_cfg["use_stream_k"])
         prefix_pool = ranked[1 : min(len(ranked), max(64, limit * 4))]
         while len(selected) < diverse_prefix:
+            has_opposite_sk = any(bool(cfg["use_stream_k"]) != best_sk for cfg in selected)
+            if len(selected) == diverse_prefix - 1 and not has_opposite_sk:
+                for score, cfg in ranked[1:]:
+                    if score > best_score * 1.15:
+                        break
+                    if bool(cfg["use_stream_k"]) != best_sk and key_fn(cfg) not in selected_keys:
+                        try_add(cfg)
+                        record_features(cfg)
+                        break
+                if len(selected) >= diverse_prefix:
+                    break
+
             slot_scale = 0.70 if len(selected) == 1 else 1.0
             best_choice: tuple[float, dict[str, Any]] | None = None
             for score, cfg in prefix_pool:
@@ -1778,8 +1822,9 @@ class BaseMmaStrategy(Strategy):
         k_iters = ts.k_iters
         block_alignment = ts.sk_block_alignment
         if lctx.is_moe:
-            # Empirical 9-GPU law: SK loses on narrow K (<=256) and shallow K-iters.
-            if shape_k <= 256 or k_iters < max(4, 2 * block_alignment):
+            # Empirical 9-GPU law: SK loses on narrow effective_k and shallow K-iters.
+            min_moe_sk_eff_k = 128 if lctx.is_a4 else 256
+            if shape_k <= 256 or effective_k <= min_moe_sk_eff_k or k_iters < max(4, 2 * block_alignment):
                 return (False,)
             exp_dp_waves, exp_sk_work, exp_sk_iters, _, _ = eval_ctx.get_moe_schedule(ts)
             max_sk_waves = 10.0 if shape_k >= 2048 else 6.0
@@ -1791,29 +1836,18 @@ class BaseMmaStrategy(Strategy):
         tiles, grid, waves = eval_ctx.get_tile_geometry(ts)
         is_a4 = lctx.is_a4
         is_a4_k_rich = is_a4 and k_iters >= 16
-        min_sk_k = 512 if is_a4 else 1024
+        min_sk_k = 256 if is_a4 else 512
         max_sk_waves = 8 if (is_a4_k_rich or effective_k >= 2048) else 5
-        has_enough_k = effective_k >= min_sk_k and k_iters >= max(4, 2 * block_alignment)
-        if not has_enough_k or tiles % max(1, grid) == 0 or waves >= max_sk_waves:
+        rem_tiles = tiles % max(1, grid)
+        has_tail_wave_waste = waves <= 24 and rem_tiles > 0 and rem_tiles < 0.75 * max(1, grid)
+        has_enough_k = effective_k >= min_sk_k and shape_k >= 512 and k_iters >= max(4, 2 * block_alignment)
+        if not has_enough_k or rem_tiles == 0 or (waves >= max_sk_waves and not has_tail_wave_waste):
             return (False,)
 
         eff_sk_work, sk_iters, _ = eval_ctx.get_dense_stream_k(ts, tiles)
         if sk_iters <= 0 or eff_sk_work >= waves * k_iters:
             return (False,)
-        can_amortize = eff_sk_work + min(stages, 4) < waves * k_iters
-        if effective_k >= 4096 or is_a4_k_rich:
-            sk_fill_limit = 0.80 if waves == 1 else 0.85
-        else:
-            sk_fill_limit = 0.60 if waves == 1 else 0.75
-        sm_saturation_target = grid if is_a4_k_rich else lctx.num_sms
-        is_dp_sm_saturated = (
-            self.guard_dp_sm_saturated
-            and waves == 1
-            and tiles >= 0.75 * sm_saturation_target
-            and k_iters < 64
-        )
-        use_sk = not is_dp_sm_saturated and (tiles / (waves * max(1, grid)) < sk_fill_limit) and can_amortize
-        return (use_sk, not use_sk)
+        return (True, False)
 
     @classmethod
     def _config_key(cls, config: dict[str, Any]) -> tuple:

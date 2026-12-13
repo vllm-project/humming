@@ -190,7 +190,12 @@ class Sm10xUmmaStrategy(BaseMmaStrategy):
             return (False, True)
 
         output_tiles = math.ceil(problem.shape_m / bm) * math.ceil(shape_n / (bn * cta_group))
-        if resident_ctas <= 0 or output_tiles % resident_ctas == 0 or k_iters < max(8, 2 * block_alignment):
+        if (
+            resident_ctas <= 0
+            or shape_k < 512
+            or output_tiles % resident_ctas == 0
+            or k_iters < max(8, 2 * block_alignment)
+        ):
             return (False,)
 
         waves = math.ceil(output_tiles / resident_ctas)
@@ -474,9 +479,14 @@ class Sm10xUmmaStrategy(BaseMmaStrategy):
                 if layer.shape_k % bk == 0 and self._is_depth_aligned_to_scales(problem, bk)
             ]
         else:
-            preferred_bks = [bk for bk in (double_k, stage_k) if layer.shape_k % bk == 0]
-            if not preferred_bks and layer.shape_k % half_k == 0:
-                preferred_bks = [half_k]
+            raw_dense_bks = [double_k, stage_k]
+            if layer.shape_k <= 2048 or layer.shape_k % stage_k != 0:
+                raw_dense_bks.append(half_k)
+            preferred_bks = [
+                bk
+                for bk in dict.fromkeys(raw_dense_bks)
+                if layer.shape_k % bk == 0 and self._is_depth_aligned_to_scales(problem, bk)
+            ]
 
         if eval_ctx is None:
             eval_ctx = self._make_eval_context(problem)
@@ -503,7 +513,7 @@ class Sm10xUmmaStrategy(BaseMmaStrategy):
                     "align_fn": lambda rows, _cg=cta_group: self._align_m(problem, rows, _cg),
                     "ctas_options": ctas_opts,
                     "cta_group": cta_group,
-                    "anchors": (64, 128, 256),
+                    "anchors": (64, 128, 176, 256),
                 }
                 if is_moe:
                     block_m_kwargs["clean_steps"] = _UMMA_MOE_CLEAN_M_STEPS
@@ -537,7 +547,11 @@ class Sm10xUmmaStrategy(BaseMmaStrategy):
                             else:
                                 cur_ctas_opts = (1,)
                         else:
-                            cur_ctas_opts = (1, 2) if (block_n == 128 and bm <= 128) else (1,)
+                            cur_ctas_opts = (
+                                (1, 2)
+                                if ((block_n == 128 and bm <= 128) or (block_n == 256 and bm <= 64))
+                                else (1,)
+                            )
                         for ctas in cur_ctas_opts:
                             tile = self._make_umma_tile(
                                 problem,
@@ -595,7 +609,12 @@ class Sm10xUmmaStrategy(BaseMmaStrategy):
             if use_ts_diversity:
                 ts = eval_ctx.get_tile_static(cfg)
                 return (cfg["block_shape"][1], eval_ctx.effective_ctas(cfg, ts))
-            return (cfg.get("umma_cta_group_size", 1), cfg["num_ctas_per_sm"] >= 2)
+            return (
+                cfg["block_shape"][1],
+                cfg.get("umma_cta_group_size", 1),
+                cfg["num_ctas_per_sm"] >= 2,
+                bool(cfg["use_stream_k"]),
+            )
 
         axis_ratio_limit = 1.40 if is_moe else 1.45
         selected = self._select_diverse_top_k(

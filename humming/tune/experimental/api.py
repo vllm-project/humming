@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import functools
+import gc
 import math
 import os
 from collections.abc import Mapping
@@ -560,11 +561,15 @@ def get_tuned_config(
             device=device_index,
         )
         tuner = Tuner(problem, benchmark, options=options, cache=tuning_cache)
-        if resolved_shape_m is not None:
-            return tuner.tune(resolved_shape_m).config
+        try:
+            if resolved_shape_m is not None:
+                return tuner.tune(resolved_shape_m).config
 
-        intervals = tuner.tune_range(min_m, max_m)
-        return _extend_final_interval(intervals)
+            return tuner.tune_range(min_m, max_m, extend_final=True)
+        finally:
+            del tuner, benchmark
+            gc.collect()
+            torch.cuda.empty_cache()
 
 
 def _extend_final_interval(
