@@ -217,7 +217,7 @@ def hash_path_content(path: str, releative: bool = False, text_only: bool = True
         with open(path, "rb") as f:
             data[filename] = str(f.read())
     else:
-        pattern = os.path.join(path, "**/*")
+        pattern = os.path.join(glob.escape(os.fspath(path)), "**/*")
         for fullname in sorted(glob.glob(pattern, recursive=True)):
             filename = Path(fullname).relative_to(path).as_posix() if releative else fullname
             if not os.path.isfile(fullname):
