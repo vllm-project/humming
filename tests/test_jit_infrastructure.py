@@ -79,6 +79,35 @@ def test_compiler_publishes_cache_while_holding_lock(tmp_path, monkeypatch):
     assert not list(cache_dir.rglob("kernel_tmp.cubin"))
 
 
+@pytest.mark.parametrize("install_name", ("installed", "installed [v1]"))
+def test_compiler_cache_tracks_headers_in_literal_directory(tmp_path, monkeypatch, install_name):
+    include_dir = tmp_path / install_name / "include"
+    header = include_dir / "humming" / "kernel.cuh"
+    header.parent.mkdir(parents=True)
+    header.write_text("version one\n")
+    cache_dir = tmp_path / "cache"
+    lock_dir = tmp_path / "locks"
+    lock_dir.mkdir()
+
+    monkeypatch.setattr(Compiler, "humming_include_dir", staticmethod(lambda: str(include_dir)))
+    monkeypatch.setattr(compiler_module, "_CUH_MTIME_CACHE", None)
+    monkeypatch.setattr(compiler_module, "_CUH_MTIME_TTL_SECONDS", 0.0)
+    monkeypatch.setattr(jit_utils, "get_humming_cache_dir", lambda: str(cache_dir))
+    monkeypatch.setattr(jit_utils, "get_humming_lock_filename", lambda name: str(lock_dir / f"{name}.lock"))
+    _FakeCompiler.compile_calls = 0
+
+    first = _FakeCompiler.compile("source", "90a", "kernel")
+    assert _FakeCompiler.compile("source", "90a", "kernel") == first
+    assert _FakeCompiler.compile_calls == 1
+
+    header_stat = header.stat()
+    header.write_text("version two\n")
+    os.utime(header, ns=(header_stat.st_atime_ns, header_stat.st_mtime_ns + 1_000_000_000))
+    updated = _FakeCompiler.compile("source", "90a", "kernel")
+    assert updated != first
+    assert _FakeCompiler.compile_calls == 2
+
+
 def test_precompiled_manifest_uses_content_hashes(tmp_path, monkeypatch):
     arch = jit_utils.get_native_arch()
     assert arch is not None
