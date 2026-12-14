@@ -43,6 +43,9 @@ private:
   static constexpr uint32_t kRasterGroupM = Ctx::kRasterGroupM;
   static constexpr bool kUseGroupedRaster = kIsGroupedGemm && kRasterGroupM > 1;
 
+  static constexpr uint32_t kRowsPerThread = CEIL_DIV(BlockShape::M, kNumLoadThreads);
+  uint32_t row_ids[kRowsPerThread];
+
   uint32_t m_blocks;
   uint32_t mn_blocks;
   uint32_t mnk_blocks;
@@ -390,25 +393,32 @@ public:
   };
 
   CUDA_INLINE
-  void fetch_moe_index_block() {
-    if (kUseWarpSpec && !ctx.is_load_thread()) return;
-
-    const uint32_t *gmem_ptr = ctx.params.sorted_ids_ptr + m_block_id * BlockShape::M;
-    uint32_t *wr_row_index = ctx.get_wr_row_index();
-    uint32_t *rd_row_index = ctx.get_rd_row_index();
-    uint32_t thread_id = threadIdx.x;
-    if constexpr (kUseWarpSpec) thread_id = ctx.load_thread_id();
-
+  void prefetch_moe_indices() {
+    const uint32_t *ids = ctx.params.sorted_ids_ptr + m_block_id * BlockShape::M;
     PRAGMA_UNROLL
-    for (uint32_t i = 0; i < CEIL_DIV(BlockShape::M, kNumLoadThreads); i++) {
-      uint32_t index = kNumLoadThreads * i + thread_id;
+    for (uint32_t i = 0; i < kRowsPerThread; i++) {
+      uint32_t index = i * kNumLoadThreads + ctx.load_thread_id();
+      if (index < BlockShape::M) row_ids[i] = ids[index];
+    }
+  }
+
+  CUDA_INLINE
+  void store_moe_indices() {
+    PRAGMA_UNROLL
+    for (uint32_t i = 0; i < kRowsPerThread; i++) {
+      uint32_t index = i * kNumLoadThreads + ctx.load_thread_id();
       if (index < BlockShape::M) {
-        uint32_t idx = gmem_ptr[index];
-        wr_row_index[index] = idx;
-        rd_row_index[index] = idx / ctx.params.top_k;
+        ctx.get_wr_row_index()[index] = row_ids[i];
+        ctx.get_rd_row_index()[index] = row_ids[i] / ctx.params.top_k;
       }
     }
-
     ctx.sync_load_threads();
+  }
+
+  CUDA_INLINE
+  void fetch_moe_index_block() {
+    if (kUseWarpSpec && !ctx.is_load_thread()) return;
+    prefetch_moe_indices();
+    store_moe_indices();
   };
 };
