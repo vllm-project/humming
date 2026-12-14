@@ -79,8 +79,30 @@ def test_compiler_publishes_cache_while_holding_lock(tmp_path, monkeypatch):
     assert not list(cache_dir.rglob("kernel_tmp.cubin"))
 
 
-@pytest.mark.parametrize("install_name", ("installed", "installed [v1]"))
-def test_compiler_cache_tracks_headers_in_literal_directory(tmp_path, monkeypatch, install_name):
+@pytest.mark.parametrize(
+    "install_name,sibling_name",
+    (
+        pytest.param("installed", "installed other", id="plain"),
+        pytest.param("installed [v1]", "installed v", id="brackets"),
+        pytest.param("outer[1]/installed", "outer1/installed", id="ancestor-brackets"),
+        pytest.param(
+            "installed ?v1",
+            "installed Av1",
+            id="question-mark",
+            marks=pytest.mark.skipif(sys.platform == "win32", reason="Windows filenames cannot contain ?"),
+        ),
+        pytest.param(
+            "installed *v1",
+            "installed Bv1",
+            id="asterisk",
+            marks=pytest.mark.skipif(sys.platform == "win32", reason="Windows filenames cannot contain *"),
+        ),
+    ),
+)
+@pytest.mark.parametrize("has_sibling", (False, True), ids=("alone", "with-sibling"))
+def test_compiler_cache_tracks_headers_in_literal_directory(
+    tmp_path, monkeypatch, install_name, sibling_name, has_sibling
+):
     include_dir = tmp_path / install_name / "include"
     header = include_dir / "humming" / "kernel.cuh"
     header.parent.mkdir(parents=True)
@@ -99,6 +121,18 @@ def test_compiler_cache_tracks_headers_in_literal_directory(tmp_path, monkeypatc
     first = _FakeCompiler.compile("source", "90a", "kernel")
     assert _FakeCompiler.compile("source", "90a", "kernel") == first
     assert _FakeCompiler.compile_calls == 1
+
+    if has_sibling:
+        sibling_header = tmp_path / sibling_name / "include" / "humming" / "kernel.cuh"
+        sibling_header.parent.mkdir(parents=True)
+        sibling_header.write_text("unrelated installation\n")
+        assert _FakeCompiler.compile("source", "90a", "kernel") == first
+
+        sibling_stat = sibling_header.stat()
+        sibling_header.write_text("changed unrelated installation\n")
+        os.utime(sibling_header, ns=(sibling_stat.st_atime_ns, sibling_stat.st_mtime_ns + 1_000_000_000))
+        assert _FakeCompiler.compile("source", "90a", "kernel") == first
+        assert _FakeCompiler.compile_calls == 1
 
     header_stat = header.stat()
     header.write_text("version two\n")
