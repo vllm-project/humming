@@ -112,7 +112,8 @@ def test_precompiled_manifest_uses_content_hashes(tmp_path, monkeypatch):
 
 
 @pytest.mark.parametrize("is_directory", (False, True))
-def test_precompiled_manifest_survives_package_relocation(tmp_path, monkeypatch, is_directory):
+@pytest.mark.parametrize("install_name", ("installed", "installed [v1]"))
+def test_precompiled_manifest_survives_package_relocation(tmp_path, monkeypatch, is_directory, install_name):
     package_dir = tmp_path / "build" / "humming"
     source_dir = package_dir / "csrc" / "launcher"
     source_dir.mkdir(parents=True)
@@ -125,12 +126,16 @@ def test_precompiled_manifest_survives_package_relocation(tmp_path, monkeypatch,
     artifact.write_bytes(b"native artifact")
     jit_utils.write_precompiled_artifact_manifest(native_dir, {artifact.name: source})
 
-    installed_dir = tmp_path / "installed" / "humming"
+    installed_dir = tmp_path / install_name / "humming"
     shutil.copytree(package_dir, installed_dir)
     monkeypatch.setattr(jit_utils, "__file__", str(installed_dir / "utils" / "jit.py"))
     installed_source = installed_dir / source.relative_to(package_dir)
     installed_artifact = installed_dir / artifact.relative_to(package_dir)
     assert jit_utils.get_precompiled_artifact_path(installed_source, artifact.name) == installed_artifact
+
+    installed_file = installed_dir / source_file.relative_to(package_dir)
+    installed_file.write_bytes(b"updated native source\n")
+    assert jit_utils.get_precompiled_artifact_path(installed_source, artifact.name) is None
 
 
 @pytest.mark.parametrize(
