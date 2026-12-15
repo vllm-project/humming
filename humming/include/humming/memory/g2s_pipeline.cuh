@@ -195,9 +195,10 @@ public:
       if (thread_id < kNumStages) {
         constexpr uint32_t cp_async_thread_count = kHasStageCpAsyncMBarrier ? kNumLoadThreads : 0;
         constexpr uint32_t tma_thread_count = kHasStageTmaMBarrier ? 1 : 0;
-        if constexpr (Ctx::kUseUmmaAsyncActivationLoads)
-          count = kNumLoadThreads + (kIsGroupInputScale && kUseTmaAS ? 1 : 0);
-        else count = Ctx::kUseUmmaCooperativeTma ? 2 : cp_async_thread_count + tma_thread_count;
+        if constexpr (Ctx::kUseUmmaAsyncActivationLoads) {
+          constexpr uint32_t async_load_threads = Ctx::kUseUmmaSplitLoads ? (kNumLoadThreads - 32) : kNumLoadThreads;
+          count = async_load_threads + (kIsGroupInputScale && kUseTmaAS ? 1 : 0);
+        } else count = Ctx::kUseUmmaCooperativeTma ? 2 : cp_async_thread_count + tma_thread_count;
       } else if (thread_id == kNumStages) {
         constexpr uint32_t cp_async_thread_count = kHasFirstStageCpAsyncMBarrier ? kNumLoadThreads : 0;
         constexpr uint32_t tma_thread_count = kHasFirstStageTmaMBarrier ? 1 : 0;
@@ -235,9 +236,9 @@ public:
       // submits B/BS. Keep their completions separate without halving A bandwidth.
       if (pred) {
         load_weight_stage<kShouldAdvance>(stage_id);
-        loader_a.template load<kShouldAdvance>(smem.stages[stage_id].a, &smem.load_mbar[stage_id], stage_id);
+        loader_a.template load<kShouldAdvance>(stage_id, &smem.load_mbar[stage_id]);
         if constexpr (kIsGroupInputScale)
-          loader_as.template load<kShouldAdvance>(smem.stages[stage_id].as, &smem.load_mbar[stage_id]);
+          loader_as.template load<kShouldAdvance>(stage_id, &smem.load_mbar[stage_id]);
       }
       commit_cp_async_load<true>(stage_id, pred);
       if constexpr (kIsGroupInputScale && kUseTmaAS)
@@ -246,33 +247,101 @@ public:
     }
 
     uint32_t mbar_index = kIsFirst && !kUseContinuousRing ? kNumStages : stage_id;
-    constexpr uint2 load_bytes = get_stage_load_bytes<kIsFirst>();
-    constexpr bool kHasTmaMBarrier = kIsFirst ? kHasFirstStageTmaMBarrier : kHasStageTmaMBarrier;
-
     uint64_t *mbar_ptr = nullptr;
     if constexpr (kUseMBarrier) mbar_ptr = &smem.load_mbar[mbar_index];
     if (pred) {
-      loader_a.template load<kShouldAdvance>(smem.stages[stage_id].a, mbar_ptr, stage_id);
-      loader_b.template load<kShouldAdvance>(smem.stages[stage_id].b, mbar_ptr);
+      loader_a.template load<kShouldAdvance>(stage_id, mbar_ptr);
+      loader_b.template load<kShouldAdvance>(stage_id, mbar_ptr);
       if constexpr (kIsGroupInputScale) {
-        loader_as.template load<kShouldAdvance>(smem.stages[stage_id].as, mbar_ptr);
+        loader_as.template load<kShouldAdvance>(stage_id, mbar_ptr);
       };
       if constexpr (kIsGroupWeightScale || kIsBlockWeightScale) {
-        loader_bs.template load<kShouldAdvance>(smem.stages[stage_id].bs, mbar_ptr);
+        loader_bs.template load<kShouldAdvance>(stage_id, mbar_ptr);
       };
       if constexpr (kHasZeroPoint && (kIsGroupWeightScale || kIsFirst)) {
-        if constexpr (kIsChannelWeightScale)
-          loader_bzp.template load<kShouldAdvance>(smem.bzp_c, mbar_ptr);
-        else
-          loader_bzp.template load<kShouldAdvance>(smem.stages[stage_id].bzp, mbar_ptr);
+        loader_bzp.template load<kShouldAdvance>(stage_id, mbar_ptr);
       }
     }
 
-    if constexpr (kIsFirst) {
-      commit_cp_async_load<kHasFirstStageCpAsyncMBarrier>(mbar_index, pred);
-    } else {
-      commit_cp_async_load<kHasStageCpAsyncMBarrier>(mbar_index, pred);
+    commit_stage<kIsFirst>(stage_id, pred);
+  }
+
+  // Non-UMMA callers finalize split loads together with commit_stage().
+  template <bool kShouldAdvance = true, bool kIsFirst = false>
+  CUDA_INLINE void load_weight_stage(uint32_t stage_id) {
+    if constexpr (kUseContinuousRing) stage_id = ring_stage;
+    constexpr bool kJoinActivation = !Ctx::kUseUmma ||
+        (Ctx::kUseUmmaCooperativeTma && !Ctx::kUseUmmaAsyncActivationLoads);
+    const uint32_t mbar_index = kIsFirst && !kUseContinuousRing ? kNumStages : stage_id;
+    uint64_t *weight_mbar = nullptr;
+    if constexpr (kUseMBarrier) {
+      if constexpr (kJoinActivation) weight_mbar = &ctx.smem.load_mbar[mbar_index];
+      else weight_mbar = &ctx.smem.umma_weight_ready[stage_id];
     }
+    loader_b.template load<kShouldAdvance>(stage_id, weight_mbar);
+    uint32_t bytes = SharedStorage::kStageLoadBytesB;
+    if constexpr (kIsGroupWeightScale || kIsBlockWeightScale) {
+      loader_bs.template load<kShouldAdvance, Ctx::kUseUmmaCooperativeTma ? 2 : 1>(stage_id, weight_mbar);
+      bytes += SharedStorage::kStageBytesBS;
+    }
+    if constexpr (kHasZeroPoint && (kIsGroupWeightScale || kIsFirst)) {
+      loader_bzp.template load<kShouldAdvance>(stage_id, weight_mbar);
+      if constexpr (kIsChannelWeightScale) {
+        bytes += SharedStorage::kChannelBytesBZP;
+      } else {
+        bytes += SharedStorage::kStageBytesBZP;
+      }
+    }
+    if constexpr (kUseMBarrier && Ctx::kUseUmma) {
+      if constexpr (Ctx::kUseUmmaCooperativeTma) {
+        if (ctx.load_thread_id() == 0 && blockIdx.x % Ctx::kUmmaCtaGroupSize == 0) tma_expect_tx(weight_mbar, bytes * 2);
+      } else if (ctx.load_thread_id() == 0) tma_expect_tx(weight_mbar, bytes);
+    }
+  }
+
+  template <bool kShouldAdvance = true, bool kIsFirst = false>
+  CUDA_INLINE void load_activation_stage(uint32_t stage_id) {
+    if constexpr (kUseContinuousRing) stage_id = ring_stage;
+    if constexpr (Ctx::kUseUmmaAsyncActivationLoads) {
+      loader_a.template load<kShouldAdvance>(stage_id, &ctx.smem.load_mbar[stage_id]);
+      if constexpr (kIsGroupInputScale) loader_as.template load<kShouldAdvance>(stage_id, &ctx.smem.load_mbar[stage_id]);
+      commit_cp_async_load<true>(stage_id);
+      if constexpr (kIsGroupInputScale && kUseTmaAS)
+        if (ctx.load_thread_id() == 32) tma_expect_tx(&ctx.smem.load_mbar[stage_id], SharedStorage::kStageTmaBytesAS);
+      return;
+    }
+    const uint32_t mbar_index = kIsFirst && !kUseContinuousRing ? kNumStages : stage_id;
+    uint64_t *activation_mbar = nullptr;
+    if constexpr (kUseMBarrier) activation_mbar = &ctx.smem.load_mbar[mbar_index];
+    loader_a.template load<kShouldAdvance>(stage_id, activation_mbar);
+    uint32_t bytes = SharedStorage::kStageBytesA;
+    if constexpr (kIsGroupInputScale) {
+      if constexpr (Ctx::kUseUmmaSeparateInputScale) {
+        auto *scale_mbar = &ctx.smem.umma_input_scale_ready[stage_id];
+        loader_as.template load<kShouldAdvance>(stage_id, scale_mbar);
+        if (ctx.load_thread_id() == 32) tma_expect_tx(scale_mbar, SharedStorage::kStageTmaBytesAS);
+      } else {
+        loader_as.template load<kShouldAdvance>(stage_id, activation_mbar);
+        bytes += SharedStorage::kStageTmaBytesAS;
+      }
+    }
+    if constexpr (kUseMBarrier && Ctx::kUseUmma) {
+      if constexpr (Ctx::kUseUmmaCooperativeTma) {
+        if (ctx.load_thread_id() == 32 && blockIdx.x % Ctx::kUmmaCtaGroupSize == 0) tma_expect_tx(activation_mbar, bytes * 2);
+      } else if (ctx.load_thread_id() == 32) tma_expect_tx(activation_mbar, bytes);
+    }
+  }
+
+  template <bool kIsFirst = false>
+  CUDA_INLINE void commit_stage(uint32_t stage_id, bool pred = true) {
+    if constexpr (kUseContinuousRing) stage_id = ring_stage;
+    const uint32_t mbar_index = kIsFirst && !kUseContinuousRing ? kNumStages : stage_id;
+    constexpr uint2 load_bytes = get_stage_load_bytes<kIsFirst>();
+    constexpr bool kHasCpAsyncMBarrier = kIsFirst ? kHasFirstStageCpAsyncMBarrier : kHasStageCpAsyncMBarrier;
+    constexpr bool kHasTmaMBarrier = kIsFirst ? kHasFirstStageTmaMBarrier : kHasStageTmaMBarrier;
+    commit_cp_async_load<kHasCpAsyncMBarrier>(mbar_index, pred);
+    uint64_t *mbar_ptr = nullptr;
+    if constexpr (kUseMBarrier) mbar_ptr = &ctx.smem.load_mbar[mbar_index];
     if (pred) expect_tma_load<kHasTmaMBarrier>(mbar_ptr, load_bytes.x);
     if constexpr (kUseContinuousRing) {
       if (++ring_stage == kNumStages) {
@@ -282,57 +351,16 @@ public:
     }
   }
 
-  template <bool kShouldAdvance = true>
-  CUDA_INLINE void load_weight_stage(uint32_t stage_id) {
-    auto &stage = ctx.smem.stages[stage_id];
-    constexpr bool kJoinActivation = Ctx::kUseUmmaCooperativeTma && !Ctx::kUseUmmaAsyncActivationLoads;
-    auto *weight_mbar = kJoinActivation ? &ctx.smem.load_mbar[stage_id] : &ctx.smem.umma_weight_ready[stage_id];
-    loader_b.template load<kShouldAdvance>(stage.b, weight_mbar);
-    uint32_t bytes = SharedStorage::kStageLoadBytesB;
-    if constexpr (kIsGroupWeightScale || kIsBlockWeightScale) {
-      loader_bs.template load<kShouldAdvance, Ctx::kUseUmmaCooperativeTma ? 2 : 1>(stage.bs, weight_mbar);
-      bytes += SharedStorage::kStageBytesBS;
-    }
-    if constexpr (kHasZeroPoint && !kIsChannelWeightScale) {
-      loader_bzp.template load<kShouldAdvance>(stage.bzp, weight_mbar);
-      bytes += SharedStorage::kStageBytesBZP;
-    }
-    if constexpr (Ctx::kUseUmmaCooperativeTma) {
-      if (ctx.load_thread_id() == 0 && blockIdx.x % Ctx::kUmmaCtaGroupSize == 0) tma_expect_tx(weight_mbar, bytes * 2);
-    } else if (ctx.load_thread_id() == 0) tma_expect_tx(weight_mbar, bytes);
-  }
-
-  template <bool kShouldAdvance = true>
-  CUDA_INLINE void load_activation_stage(uint32_t stage_id) {
-    auto &stage = ctx.smem.stages[stage_id];
-    auto *activation_mbar = &ctx.smem.load_mbar[stage_id];
-    loader_a.template load<kShouldAdvance>(stage.a, activation_mbar, stage_id);
-    uint32_t bytes = SharedStorage::kStageBytesA;
-    if constexpr (kIsGroupInputScale) {
-      if constexpr (Ctx::kUseUmmaSeparateInputScale) {
-        auto *scale_mbar = &ctx.smem.umma_input_scale_ready[stage_id];
-        loader_as.template load<kShouldAdvance>(stage.as, scale_mbar);
-        if (ctx.load_thread_id() == 32) tma_expect_tx(scale_mbar, SharedStorage::kStageTmaBytesAS);
-      } else {
-        loader_as.template load<kShouldAdvance>(stage.as, activation_mbar);
-        bytes += SharedStorage::kStageTmaBytesAS;
-      }
-    }
-    if constexpr (Ctx::kUseUmmaCooperativeTma) {
-      if (ctx.load_thread_id() == 32 && blockIdx.x % Ctx::kUmmaCtaGroupSize == 0) tma_expect_tx(activation_mbar, bytes * 2);
-    } else if (ctx.load_thread_id() == 32) tma_expect_tx(activation_mbar, bytes);
-  }
-
   CUDA_INLINE void load_channel() {
     auto &smem = ctx.smem;
     uint64_t *channel_mbar_ptr = nullptr;
     constexpr uint2 load_bytes = get_channel_load_bytes();
     if constexpr (kUseMBarrier) channel_mbar_ptr = &smem.load_mbar[kNumStages + 1];
-    if constexpr (kIsChannelInputScale) loader_as.load(smem.as_c, channel_mbar_ptr);
-    if constexpr (kIsChannelInputScale2) loader_as2.load(smem.as_c, channel_mbar_ptr);
-    if constexpr (kIsChannelWeightScale) loader_bs.load(smem.bs_c, channel_mbar_ptr);
-    if constexpr (kIsChannelWeightScale2) loader_bs2.load(smem.bs2_c, channel_mbar_ptr);
-    if constexpr (kHasBias) loader_bias.load(smem.bias, channel_mbar_ptr);
+    if constexpr (kIsChannelInputScale) loader_as.load_channel(channel_mbar_ptr);
+    if constexpr (kIsChannelInputScale2) loader_as2.load_channel(channel_mbar_ptr);
+    if constexpr (kIsChannelWeightScale) loader_bs.load_channel(channel_mbar_ptr);
+    if constexpr (kIsChannelWeightScale2) loader_bs2.load_channel(channel_mbar_ptr);
+    if constexpr (kHasBias) loader_bias.load_channel(channel_mbar_ptr);
 
     if constexpr (load_bytes.x > 0 || load_bytes.y > 0) {
       commit_cp_async_load<kHasChannelCpAsyncMBarrier>(kNumStages + 1);
@@ -405,17 +433,27 @@ public:
     advance_phase(kNumStages);
   }
 
-  CUDA_INLINE void seek(
-      uint32_t expert_id, uint32_t m_block_id, uint32_t n_block_id, uint32_t k_block_id,
+  CUDA_INLINE void seek_activation(
+      uint32_t expert_id, uint32_t m_block_id, uint32_t k_block_id,
       uint32_t current_shape_m, uint32_t m_offset) {
     loader_a.seek(m_block_id, k_block_id, current_shape_m, m_offset);
-    loader_b.seek(expert_id, n_block_id, k_block_id);
     if constexpr (kHasInputScale && !kIsTensorInputScale) loader_as.seek(expert_id, m_block_id, k_block_id, current_shape_m, m_offset);
     if constexpr (kIsChannelInputScale2) loader_as2.seek(expert_id, m_block_id, k_block_id, current_shape_m, m_offset);
+  }
+
+  CUDA_INLINE void seek_weight(uint32_t expert_id, uint32_t n_block_id, uint32_t k_block_id) {
+    loader_b.seek(expert_id, n_block_id, k_block_id);
     loader_bs.seek(expert_id, n_block_id, k_block_id);
     loader_bs2.seek(expert_id, n_block_id);
     loader_bzp.seek(expert_id, n_block_id, k_block_id);
     loader_bias.seek(expert_id, n_block_id);
+  }
+
+  CUDA_INLINE void seek(
+      uint32_t expert_id, uint32_t m_block_id, uint32_t n_block_id, uint32_t k_block_id,
+      uint32_t current_shape_m, uint32_t m_offset) {
+    seek_activation(expert_id, m_block_id, k_block_id, current_shape_m, m_offset);
+    seek_weight(expert_id, n_block_id, k_block_id);
   }
 };
 

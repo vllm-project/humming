@@ -10,7 +10,7 @@ CUDA_INLINE T reduce_add_f162(T &a, T &b) {
 
   PRAGMA_UNROLL
   for (uint32_t i = 0; i < sizeof(T) / 4; i++) {
-    a_half2_ptr[i] = __hadd2(a_half2_ptr[i], b_half2_ptr[i]);
+    a_half2_ptr[i] = add_f162(a_half2_ptr[i], b_half2_ptr[i]);
   };
   return a;
 };
@@ -40,12 +40,14 @@ private:
 
   static constexpr bool kUseStreamK = Ctx::kUseStreamK;
   static constexpr bool kUseTmaC = Ctx::kUseTmaC;
+  static constexpr uint32_t kClusterShapeN = BlockShape::N * Ctx::kMultiCastSizeA * Ctx::kUmmaCtaGroupSize;
 
   static constexpr bool kIsIndexedGemm = Ctx::kIsIndexedGemm;
   static constexpr bool kIsGroupedGemm = Ctx::kIsGroupedGemm;
 
   static constexpr uint32_t kNumMathThreads = Ctx::kNumMathThreads;
   static constexpr uint32_t kOutputRows = SharedStorage::kOutputRows;
+  static_assert(BlockShape::N >= 64);
   static constexpr bool kUseTma3d = (ProblemShape::N - PadShape::N) % 64 == 0;
   uint32_t descriptor_rows = 0;
 
@@ -58,6 +60,34 @@ public:
   static constexpr uint32_t kWarpgroupColumns = WarpShape::N * 4;
   static constexpr bool kUseWarpgroupEpilogue = SharedStorage::kUseWarpgroupOutput;
   static constexpr bool kHasNativeAtomicAdd = Ctx::kSmVersion >= 90 || !std::is_same<ElementC, BFloat16>::value;
+
+  static constexpr bool kCacheIndexedRows = Ctx::kUseUmmaSs && kIsIndexedGemm && Ctx::kOutputChunkRows == 32 && Ctx::kSmemReuseMode == SmemReuseMode::NONE;
+  uint32_t cached_row_indices[kCacheIndexedRows ? CEIL_DIV(BlockShape::M, 32) : 1];
+
+  CUDA_INLINE void cache_row_indices() {
+    if constexpr (kCacheIndexedRows) {
+      // Each warp keeps one index per lane per 32-row group. The producer can
+      // reuse the shared index slot once all output warps have taken this copy.
+      PRAGMA_UNROLL
+      for (uint32_t i = 0; i < CEIL_DIV(BlockShape::M, 32); i++) {
+        uint32_t row = i * 32 + ctx.lane_id();
+        cached_row_indices[i] = row < BlockShape::M ? ctx.get_wr_row_index()[row] : output_shape_m;
+      }
+      __syncwarp();
+    }
+  }
+
+  CUDA_INLINE uint32_t get_output_row_index(uint32_t row) {
+    if constexpr (kCacheIndexedRows) {
+      // Chunked writes select the same register group throughout a warp.
+      // Keep the selection unrolled instead of dynamically indexing an array.
+      uint32_t value = 0;
+      PRAGMA_UNROLL
+      for (uint32_t i = 0; i < CEIL_DIV(BlockShape::M, 32); i++)
+        if (row / 32 == i) value = cached_row_indices[i];
+      return __shfl_sync(0xffffffff, value, row % 32);
+    } else return ctx.get_wr_row_index()[row];
+  }
 
   Ctx &ctx;
   ArithClass &arith;
@@ -76,7 +106,8 @@ public:
     if constexpr (kUseTmaC) {
       tensor_map_ptr = reinterpret_cast<const CUtensorMap *>(ptr);
       if constexpr (SharedStorage::kUseDynamicOutputMap) {
-        if (ctx.math_thread_id() == 0) ctx.smem.tensor_map_buffer[0] = tensor_map_ptr[0];
+        if (ctx.is_math_thread() && ctx.math_thread_id() == 0)
+          ctx.smem.tensor_map_buffer[0] = tensor_map_ptr[0];
       }
     } else {
       gmem_ptr_raw = reinterpret_cast<int4 *>(const_cast<void *>(ptr));
@@ -156,10 +187,10 @@ public:
         uint32_t swizzled_col = smem_col ^ ((smem_row + smem_base) % 8);
         uint32_t smem_offset = buffer_offset + smem_row * 8 + swizzled_col;
         uint32_t gmem_row = first_row + local_row;
-        if constexpr (kIsIndexedGemm) gmem_row = ctx.get_wr_row_index()[gmem_row];
+        if constexpr (kIsIndexedGemm) gmem_row = get_output_row_index(gmem_row);
         uint32_t gmem_col = first_column / 8 + column_block * 8 + smem_col;
         bool valid_row = gmem_row < (kIsIndexedGemm ? output_shape_m : block_output_shape_m);
-        bool valid_column = PadShape::N == 0 || col_offset + gmem_col * 8 < ProblemShape::N - PadShape::N;
+        bool valid_column = (ProblemShape::N - PadShape::N) % kClusterShapeN == 0 || col_offset + gmem_col * 8 < ProblemShape::N - PadShape::N;
         if (!valid_row || !valid_column) continue;
 
         int4 val = ctx.smem.reduce[smem_offset];
@@ -236,6 +267,8 @@ public:
       uint32_t rows = output_shape_m;
       if constexpr (BlockShape::M % kOutputRows != 0) rows = MIN(rows, row_offset + BlockShape::M);
       if (rows != descriptor_rows) {
+        // PDL can overlap kernels that reuse the same descriptor allocation.
+        if constexpr (Ctx::kUsePdl) griddepcontrol_wait();
         // Each issuing thread drains its stores before the CTA descriptor is overwritten.
         tma_wait_store_group<0>();
         ctx.sync_math_threads();

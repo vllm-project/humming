@@ -1,3 +1,5 @@
+import json
+
 import pytest
 import torch
 
@@ -12,6 +14,7 @@ from humming.testing import (
     assert_kernel_test_shape_coverage,
     skip_if_unsupported,
 )
+from humming.testing.data import generate_random_tensor, generate_random_topk_ids
 from humming.tune import get_heuristics_config
 
 SHAPE_N = 1024
@@ -30,6 +33,7 @@ def _case(
     use_m_major_input_scale: bool = False,
     expert_max_tokens: int | None = None,
     shape_k: int = SHAPE_K,
+    shape_n: int = SHAPE_N,
     **layer_values,
 ) -> KernelTestCase:
     defaults = {
@@ -41,7 +45,7 @@ def _case(
     return KernelTestCase(
         name=name,
         layer_config=LayerConfig(
-            shape_n=SHAPE_N,
+            shape_n=shape_n,
             shape_k=shape_k,
             num_experts=NUM_EXPERTS,
             **(defaults | layer_values),
@@ -61,6 +65,61 @@ def _case(
 
 
 MOE_CASES = (
+    *(
+        _case(
+            f"partial-nk-{gemm_type.value}-{weight_mode}",
+            gemm_type,
+            shape_n=256,
+            pad_shape_n=64,
+            shape_k=256,
+            pad_shape_k=160 if weight_mode in ("fused", "group-zp-a8") else 64,
+            **layer_values,
+        )
+        for gemm_type in (GemmType.INDEXED, GemmType.GROUPED_CONTIGUOUS, GemmType.GROUPED_MASKED)
+        for weight_mode, layer_values in (
+            ("group-zp", dict(weight_scale_group_size=32, has_zero_point=True)),
+            ("secondary", dict(weight_scale_group_size=32, weight_scale_2_type="channel", has_bias=True)),
+            ("raw", dict(a_dtype=dtypes.float8e4m3, b_dtype=dtypes.float8e4m3)),
+            (
+                "group-zp-a8",
+                dict(
+                    a_dtype=dtypes.float8e4m3,
+                    b_dtype=dtypes.uint3,
+                    weight_scale_group_size=32,
+                    has_zero_point=True,
+                ),
+            ),
+            (
+                "fused",
+                dict(
+                    a_dtype=dtypes.int8,
+                    b_dtype=dtypes.float4e2m1,
+                    bs_dtype=dtypes.float8e8m0,
+                    weight_scale_group_size=32,
+                    use_fused_e8m0_scale=True,
+                ),
+            ),
+            (
+                "mx",
+                dict(
+                    a_dtype=dtypes.float4e2m1,
+                    b_dtype=dtypes.float4e2m1,
+                    bs_dtype=dtypes.float8e8m0,
+                    input_scale_group_size=32,
+                    weight_scale_group_size=32,
+                ),
+            ),
+        )
+    ),
+    _case("indexed-pad-nk", GemmType.INDEXED, pad_shape_n=96, pad_shape_k=352),
+    _case(
+        "grouped-contiguous-fp8-pad-nk",
+        GemmType.GROUPED_CONTIGUOUS,
+        a_dtype=dtypes.float8e4m3,
+        b_dtype=dtypes.float8e4m3,
+        pad_shape_n=96,
+        pad_shape_k=352,
+    ),
     _case(
         "m-major-raw-fp8-group128",
         GemmType.GROUPED_CONTIGUOUS,
@@ -89,6 +148,13 @@ MOE_CASES = (
         GemmType.INDEXED,
         b_dtype=dtypes.uint8,
         weight_scale_group_size=64,
+        has_zero_point=True,
+    ),
+    _case(
+        "indexed-w4a8-channel-zp",
+        GemmType.INDEXED,
+        a_dtype=dtypes.int8,
+        b_dtype=dtypes.uint4,
         has_zero_point=True,
     ),
     _case("grouped-masked-fp6", GemmType.GROUPED_MASKED, b_dtype=dtypes.float6e3m2),
@@ -197,6 +263,44 @@ MOE_CASES = (
         pad_shape_k=32,
     ),
     _case(
+        "indexed-mxfp4-mxfp8",
+        GemmType.INDEXED,
+        a_dtype=dtypes.float8e4m3,
+        b_dtype=dtypes.float4e2m1,
+        as_dtype=dtypes.float8e8m0,
+        bs_dtype=dtypes.float8e8m0,
+        input_quant_mode="dynamic_group",
+        input_scale_group_size=32,
+        weight_scale_group_size=32,
+        sm_version=BLOCK_SCALED_SM_VERSION,
+    ),
+    _case(
+        "indexed-mxfp4-mxfp8-short-k",
+        GemmType.INDEXED,
+        shape_k=256,
+        a_dtype=dtypes.float8e4m3,
+        b_dtype=dtypes.float4e2m1,
+        as_dtype=dtypes.float8e8m0,
+        bs_dtype=dtypes.float8e8m0,
+        input_quant_mode="dynamic_group",
+        input_scale_group_size=32,
+        weight_scale_group_size=32,
+        sm_version=BLOCK_SCALED_SM_VERSION,
+    ),
+    _case(
+        "indexed-mxfp4-mxfp8-two-ring-k",
+        GemmType.INDEXED,
+        shape_k=640,
+        a_dtype=dtypes.float8e4m3,
+        b_dtype=dtypes.float4e2m1,
+        as_dtype=dtypes.float8e8m0,
+        bs_dtype=dtypes.float8e8m0,
+        input_quant_mode="dynamic_group",
+        input_scale_group_size=32,
+        weight_scale_group_size=32,
+        sm_version=BLOCK_SCALED_SM_VERSION,
+    ),
+    _case(
         # 30 real input-scale groups leave half of the last packed word unused.
         "indexed-mxfp4-mxfp8-bias-pad-k",
         GemmType.INDEXED,
@@ -303,6 +407,183 @@ def test_moe(test_case):
     assert_kernel_test_shape_coverage(results)
 
 
+SPLIT_ASYNC_LOAD_CASE_NAMES = {
+    "indexed-mxfp4-mxfp8",
+    "indexed-mxfp4-mxfp8-short-k",
+    "indexed-mxfp4-mxfp8-two-ring-k",
+    "indexed-mxfp4-mxfp8-bias-pad-k",
+    "indexed-fp8-mxfp4-k288-pad32",
+    "partial-nk-indexed-raw",
+    "grouped-contiguous-fp8-pad-nk",
+    "partial-nk-indexed-mx",
+    "indexed-static-group-input",
+    "indexed-dynamic-group-token",
+    "grouped-contiguous-dynamic-group-token",
+    "grouped-masked-dynamic-group-token",
+    "indexed",
+    "indexed-uint8-zp",
+    "indexed-static-input",
+    "indexed-secondary-channel",
+    "indexed-bias-pad-k",
+    "grouped-contiguous-fp-zp",
+}
+
+SPLIT_ASYNC_LOAD_CASES = (
+    *(case for case in MOE_CASES if case.name in SPLIT_ASYNC_LOAD_CASE_NAMES),
+    _case(
+        "indexed-bf16-fp8",
+        GemmType.INDEXED,
+        a_dtype=dtypes.bfloat16,
+        b_dtype=dtypes.float8e4m3,
+        c_dtype=dtypes.bfloat16,
+        bs_dtype=dtypes.bfloat16,
+        weight_scale_group_size=128,
+    ),
+    _case(
+        "indexed-fp4-uint2-zp",
+        GemmType.INDEXED,
+        a_dtype=dtypes.float4e2m1,
+        b_dtype=dtypes.uint2,
+        as_dtype=dtypes.float8e8m0,
+        bs_dtype=dtypes.float8e8m0,
+        input_quant_mode="dynamic_group",
+        input_scale_group_size=32,
+        weight_scale_group_size=32,
+        has_zero_point=True,
+        sm_version=BLOCK_SCALED_SM_VERSION,
+    ),
+    _case(
+        "indexed-mxfp8-raw",
+        GemmType.INDEXED,
+        a_dtype=dtypes.float8e4m3,
+        b_dtype=dtypes.float8e4m3,
+        as_dtype=dtypes.float8e8m0,
+        bs_dtype=dtypes.float8e8m0,
+        input_quant_mode="dynamic_group",
+        input_scale_group_size=32,
+        weight_scale_group_size=32,
+        sm_version=BLOCK_SCALED_SM_VERSION,
+    ),
+    _case(
+        "indexed-mxfp8-mxfp6",
+        GemmType.INDEXED,
+        a_dtype=dtypes.float8e4m3,
+        b_dtype=dtypes.float6e3m2,
+        as_dtype=dtypes.float8e8m0,
+        bs_dtype=dtypes.float8e8m0,
+        input_quant_mode="dynamic_group",
+        input_scale_group_size=32,
+        weight_scale_group_size=32,
+        sm_version=BLOCK_SCALED_SM_VERSION,
+    ),
+)
+
+
+@pytest.mark.parametrize("cta_group_size", [1, 2])
+@pytest.mark.parametrize("test_case", SPLIT_ASYNC_LOAD_CASES, ids=str)
+def test_moe_split_async_loads(test_case, cta_group_size, monkeypatch):
+    import humming.testing.runner as runner_module
+    from humming.tune.sm100 import Sm100UmmaHeuristics
+
+    layer = test_case.layer_config
+    compute = test_case.compute_config
+    skip_if_unsupported(a_dtype=layer.a_dtype, mma_type="umma")
+    if not layer.supports_umma_split_async_loads:
+        pytest.skip("Layer does not support UMMA split async loads")
+
+    config = get_heuristics_config(
+        layer,
+        shape_m=512,
+        gemm_type=compute.gemm_type,
+        use_m_major_input_scale=compute.use_m_major_input_scale,
+    )
+    block_m = (128 if not layer.use_raw_weight else 112) if cta_group_size == 2 else 32
+    block_k = 64 if layer.a_dtype.num_bits == 16 or layer.shape_k % 128 != 0 else 128
+    stages = 8 if cta_group_size == 2 else 3
+    while not Sm100UmmaHeuristics._fits_resources(
+        layer,
+        (block_m, 128, block_k),
+        stages,
+        1,
+        compute.gemm_type,
+        cta_group_size,
+        32,
+        compute.use_m_major_input_scale,
+    ):
+        stages -= 1
+        assert stages >= 2
+    config.update(
+        mma_type="umma",
+        block_shape=(block_m, 128, block_k),
+        warp_shape=(block_m, 32, block_k),
+        num_stages=stages,
+        num_ctas_per_sm=1,
+        use_warp_spec=True,
+        use_tma=True,
+        use_tma_a=False,
+        umma_cta_group_size=cta_group_size,
+        umma_split_async_loads=True,
+        use_stream_k=cta_group_size == 1,
+        output_chunk_rows=32,
+        consumer_stage_unroll=8,
+        evict_weights_first=True,
+    )
+    if compute.gemm_type == GemmType.INDEXED:
+        config["use_tma_c"] = False
+        config["use_tma_as"] = False
+    monkeypatch.setenv("HUMMING_TEST_TUNING_SOURCE", "sampled1")
+    monkeypatch.setattr(runner_module, "sample_test_tuning_configs", lambda *_args, **_kwargs: [config])
+    results = KernelTestRunner(test_case).run()
+    assert all(result.tuning_config.umma_split_async_loads for result in results)
+    assert_kernel_test_shape_coverage(results)
+
+
+def test_umma_split_async_loads_validation():
+    base_kwargs = dict(
+        shape_n=256,
+        shape_k=256,
+        num_experts=NUM_EXPERTS,
+        a_dtype=dtypes.bfloat16,
+        b_dtype=dtypes.uint4,
+        c_dtype=dtypes.bfloat16,
+        bs_dtype=dtypes.bfloat16,
+        sm_version=103,
+    )
+    assert LayerConfig(**base_kwargs, weight_scale_group_size=128).supports_umma_split_async_loads
+    assert LayerConfig(
+        **base_kwargs, weight_scale_group_size=128, has_zero_point=True
+    ).supports_umma_split_async_loads
+    assert not LayerConfig(**base_kwargs, has_zero_point=True).supports_umma_split_async_loads
+    assert not LayerConfig(**(base_kwargs | {"sm_version": 90})).supports_umma_split_async_loads
+
+    if current_device.sm_version // 10 not in (10, 11):
+        return
+    device_kwargs = base_kwargs | {"sm_version": current_device.sm_version}
+    layer_group = LayerConfig(**device_kwargs, weight_scale_group_size=128)
+    common = dict(
+        gemm_type=GemmType.INDEXED,
+        mma_type="umma",
+        block_shape=(32, 128, 64),
+        warp_shape=(32, 32, 64),
+        num_stages=2,
+        use_warp_spec=True,
+        use_tma=True,
+        use_tma_a=False,
+        use_tma_c=False,
+        umma_split_async_loads=True,
+    )
+    with pytest.raises(AssertionError, match="non-TMA activation"):
+        HummingKernel(
+            **layer_group.to_dict(),
+            **(common | {"gemm_type": GemmType.GROUPED_CONTIGUOUS, "use_tma_a": True}),
+        )
+    with pytest.raises(AssertionError, match="TMA weight"):
+        HummingKernel(**layer_group.to_dict(), **(common | {"use_tma_bs": False}))
+    layer_channel_zp = LayerConfig(**device_kwargs, has_zero_point=True)
+    with pytest.raises(AssertionError, match="unsupported"):
+        HummingKernel(**layer_channel_zp.to_dict(), **common)
+
+
 def test_moe_case_coverage():
     assert {case.compute_config.gemm_type for case in MOE_CASES} == {
         GemmType.INDEXED,
@@ -394,3 +675,177 @@ def test_grouped_skips_unused_capacity(use_stream_k, offset_dtype, raster_group_
             reference = (expert_input @ runner.weight_ref[expert].float().T).bfloat16()
             torch.testing.assert_close(output[start : start + count], reference, atol=0.01, rtol=0.01)
         assert (output[~valid_rows] == -123).all()
+
+
+@pytest.mark.parametrize("use_pdl", [False, True])
+def test_grouped_reuses_output_descriptors(use_pdl):
+    if current_device.sm_version != 120:
+        pytest.skip("Regression uses SM120 warp-specialized MMA launch geometries")
+    shape_m = 4096
+    compute = ComputeConfig(gemm_type=GemmType.GROUPED_CONTIGUOUS)
+    launches, references, runners = [], [], []
+    for shape_n in (512, 1024):
+        layer = LayerConfig(
+            shape_n=shape_n,
+            shape_k=4096,
+            num_experts=8,
+            a_dtype=dtypes.bfloat16,
+            b_dtype=dtypes.uint4,
+            c_dtype=dtypes.bfloat16,
+            bs_dtype=dtypes.bfloat16,
+            weight_scale_group_size=128,
+            has_bias=True,
+        )
+        test_case = KernelTestCase(
+            name="grouped-pdl-descriptors", layer_config=layer, compute_config=compute, top_k=2, seed=219
+        )
+        runner = KernelTestRunner(test_case)
+        torch.manual_seed(test_case.seed + shape_m)
+        inputs = generate_random_tensor((shape_m, layer.shape_k), dtype=layer.param_dtype, device="cuda")
+        topk_ids = generate_random_topk_ids(shape_m, layer.num_experts, test_case.top_k, device="cuda")
+        routed, routing, _ = runner._prepare_problem(shape_m, inputs, topk_ids, 128)
+        _, inputs, input_scale, input_scale_2 = runner.prepare_inputs(routed)
+        outputs = torch.empty((routed.shape[0], shape_n), dtype=layer.param_dtype, device="cuda")
+        is_narrow_output = shape_n == 512
+        tuning = dict(
+            mma_type="mma",
+            block_shape=[128, 128 if is_narrow_output else 256, 64],
+            warp_shape=[128, 32, 32 if is_narrow_output else 64],
+            num_stages=4 if is_narrow_output else 3,
+            use_stream_k=not is_narrow_output,
+            use_pdl=use_pdl,
+            use_tma=True,
+            use_warp_spec=True,
+            evict_weights_first=False,
+        )
+        launch_args = dict(
+            layer_config=runner.layer_config.to_str(),
+            compute_config=compute.to_str(),
+            tuning_config=json.dumps(tuning),
+            inputs=inputs,
+            input_scale=input_scale,
+            input_scale_2=input_scale_2,
+            outputs=outputs,
+            locks=torch.zeros(2048, dtype=torch.int32, device="cuda"),
+            top_k=test_case.top_k,
+            valid_shape_m=shape_m * test_case.top_k,
+            **routing,
+            **runner.kernel_tensors,
+        )
+
+        def launch(launch_args=launch_args):
+            return ops.humming_gemm(**launch_args)
+
+        references.append(launch().clone())
+        torch.cuda.synchronize()
+        launches.append(launch)
+        runners.append(runner)
+
+    # Alternate descriptors with different output strides and addresses. A host
+    # synchronization between launches would hide reuse of an in-flight descriptor.
+    for _ in range(20):
+        for _ in range(20):
+            narrow_output = launches[0]()
+            wide_output = launches[1]()
+        torch.cuda.synchronize()
+        runners[0]._assert_close(narrow_output, references[0], use_stream_k=False)
+        runners[1]._assert_close(wide_output, references[1], use_stream_k=True)
+
+
+@pytest.mark.parametrize("use_warp_spec", [False, True])
+def test_indexed_pdl_waits_for_routing_metadata(use_warp_spec):
+    if current_device.sm_version < 90:
+        pytest.skip("PDL requires SM90+")
+    skip_if_unsupported(a_dtype=dtypes.bfloat16)
+
+    shape_m = 64
+    layer = LayerConfig(
+        shape_n=512,
+        shape_k=512,
+        num_experts=8,
+        a_dtype=dtypes.bfloat16,
+        b_dtype=dtypes.uint4,
+        c_dtype=dtypes.bfloat16,
+        bs_dtype=dtypes.bfloat16,
+        weight_scale_group_size=128,
+    )
+    compute = ComputeConfig(gemm_type=GemmType.INDEXED)
+    test_case = KernelTestCase(
+        name="indexed-pdl-routing-metadata",
+        layer_config=layer,
+        compute_config=compute,
+        top_k=2,
+        seed=230,
+    )
+    runner = KernelTestRunner(test_case)
+    if current_device.sm_version == 120:
+        tuning = dict(
+            mma_type="mma",
+            block_shape=[64, 128, 64],
+            warp_shape=[64, 32, 64],
+            num_stages=3,
+            num_ctas_per_sm=1,
+            use_stream_k=False,
+            use_pdl=True,
+            use_tma=True,
+            use_tma_a=False,
+            use_tma_c=False,
+            use_warp_spec=use_warp_spec,
+        )
+    else:
+        if use_warp_spec:
+            pytest.skip("Explicit warp-spec toggle is covered on SM120")
+        tuning = get_heuristics_config(layer, shape_m=shape_m, gemm_type=compute.gemm_type)
+        tuning["use_pdl"] = True
+
+    kernel = HummingKernel.prepare_kernels(
+        layer.to_str(), compute.to_str(), tuning, device=torch.device("cuda", 0)
+    )
+    torch.manual_seed(test_case.seed + shape_m)
+    inputs_orig = generate_random_tensor((shape_m, layer.shape_k), dtype=layer.param_dtype, device="cuda")
+    topk_ids = generate_random_topk_ids(shape_m, layer.num_experts, test_case.top_k, device="cuda")
+    block_m = tuning["block_shape"][0]
+    routed, routing, _ = runner._prepare_problem(shape_m, inputs_orig, topk_ids, block_m)
+    _, inputs, input_scale, input_scale_2 = runner.prepare_inputs(routed)
+    outputs = torch.empty((shape_m * test_case.top_k, layer.shape_n), dtype=layer.param_dtype, device="cuda")
+    locks = torch.zeros(2048, dtype=torch.int32, device="cuda")
+
+    valid_expert_ids = routing["expert_ids"].clone()
+    valid_num_tokens_padded = routing["num_tokens_padded"].clone()
+    live_routing = dict(routing)
+    live_routing["expert_ids"] = valid_expert_ids.clone()
+    live_routing["num_tokens_padded"] = valid_num_tokens_padded.clone()
+
+    def launch():
+        ops.launch_kernel(
+            configs=kernel,
+            inputs=inputs,
+            input_scale=input_scale,
+            input_scale_2=input_scale_2,
+            outputs=outputs,
+            locks=locks,
+            top_k=test_case.top_k,
+            valid_shape_m=shape_m * test_case.top_k,
+            **live_routing,
+            **runner.kernel_tensors,
+        )
+
+    launch()
+    torch.cuda.synchronize()
+    reference = outputs.clone()
+
+    # Overwrite routing metadata with sentinel values and restore them immediately
+    # before the PDL-enabled indexed MoE kernel inside a CUDA Graph. Reading
+    # expert_ids=-1 before griddepcontrol.wait triggers an illegal memory access.
+    graph = torch.cuda.CUDAGraph()
+    with torch.cuda.graph(graph):
+        live_routing["expert_ids"].fill_(-1)
+        live_routing["num_tokens_padded"].zero_()
+        live_routing["expert_ids"].copy_(valid_expert_ids)
+        live_routing["num_tokens_padded"].copy_(valid_num_tokens_padded)
+        launch()
+
+    for _ in range(500):
+        graph.replay()
+    torch.cuda.synchronize()
+    runner._assert_close(outputs, reference, use_stream_k=tuning.get("use_stream_k", False))

@@ -360,6 +360,8 @@ def _analyze_geometry(
         reasons.append(f"shape_k={layer_config.shape_k} is not divisible by block_k={block_shape[2]}")
     if block_shape[0] > 256:
         reasons.append(f"block_m={block_shape[0]} exceeds 256")
+    if block_shape[1] < 64:
+        reasons.append(f"block_n={block_shape[1]} is smaller than minimum 64")
     for name, size in (
         ("block_n", block_shape[1]),
         ("block_k", block_shape[2]),
@@ -390,11 +392,6 @@ def _analyze_geometry(
         reasons.append(f"warp_k={warp_shape[2]} is smaller than minimum {min_warp_k}")
 
     mma_type = mma_type or get_default_mma_type(layer_config)
-    is_low_bit_mma = mma_type == MmaType.MMA and layer_config.a_dtype.num_bits < 16
-    has_regular_group_scales = layer_config.is_group_weight_scale and not layer_config.use_fused_e8m0_scale
-    uses_layout1 = has_regular_group_scales and not layer_config.should_apply_bs_on_c
-    if is_low_bit_mma and uses_layout1 and block_shape[1] < 64:
-        reasons.append("MMA group scales require block_n >= 64")
     if mma_type == MmaType.WGMMA and ratios is not None:
         if ratios[1] % 4:
             reasons.append(

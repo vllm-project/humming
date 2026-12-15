@@ -206,7 +206,7 @@ public:
         const uint32_t scale_iter = (kUsePackedKLayout || Ctx::kUseWgmmaSsKBatch) ? 0 : iter_id;
         S2RMemoryLoaderAS<Ctx> loader(ctx);
         loader.seek(m_scale_offset);
-        loader.load(ctx.smem.stages[stage_id].as, arith.regs_as_as_ptr(iter_id % 2), scale_iter);
+        loader.load(stage_id, arith.regs_as_as_ptr(iter_id % 2), scale_iter);
       }
     }
 

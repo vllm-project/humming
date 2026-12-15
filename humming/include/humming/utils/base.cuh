@@ -73,6 +73,10 @@ CUDA_INLINE uint32_t cast_smem_ptr_to_uint(T *smem_ptr) {
   return static_cast<uint32_t>(__cvta_generic_to_shared(smem_ptr));
 };
 
+CUDA_INLINE uint32_t cast_smem_ptr_to_uint(uint32_t smem_addr) {
+  return smem_addr;
+};
+
 constexpr uint32_t static_next_power_of_2(uint32_t v) {
   if (v <= 1) return 1;
   v--;

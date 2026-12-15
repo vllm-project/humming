@@ -1,4 +1,5 @@
 import dataclasses
+import warnings
 
 import torch
 
@@ -8,6 +9,45 @@ from humming.device import DeviceInfo, current_device
 from humming.schema import HummingInputSchema, HummingWeightSchema
 from humming.utils.math import round_up
 from humming.utils.weight import decode_e5m3_scale
+
+
+def get_kernel_weight_scale_group_size(
+    weight_schema: HummingWeightSchema,
+    input_schema: HummingInputSchema,
+    a_dtype: dtypes.DataType,
+) -> int:
+    group_size = weight_schema.weight_scale_group_size
+    if weight_schema.weight_scale_type != WeightScaleType.GROUP or group_size & (group_size - 1) == 0:
+        return group_size
+    # Kernel K tiles are powers of two, so split each group into equal
+    # power-of-two subgroups whose boundaries line up with every tile.
+    split_size = group_size & -group_size
+    unsupported = f"weight scale group size {group_size} is not a power of two"
+    if input_schema.input_scale_group_size > 0:
+        raise ValueError(f"{unsupported}, which group input scales do not support")
+    min_group_size = 256 // a_dtype.num_bits
+    if split_size < min_group_size:
+        raise ValueError(
+            f"{unsupported} and only splits into groups of {split_size}, "
+            f"below the minimum of {min_group_size} for {a_dtype} activations"
+        )
+    warnings.warn(
+        f"{unsupported}; splitting into groups of {split_size}, "
+        f"which uses {group_size // split_size}x more scale memory",
+        stacklevel=2,
+    )
+    return split_size
+
+
+def regroup_weight_scale_tensors(config: LayerConfig, tensors: dict[str, torch.Tensor]) -> None:
+    if config.weight_scale_type != WeightScaleType.GROUP or config.use_fused_e8m0_scale:
+        return
+    num_groups = (config.shape_k - config.pad_shape_k) // config.weight_scale_group_size
+    for key in ("weight_scale", "zero_point"):
+        tensor = tensors.get(key)
+        if tensor is None or tensor.size(-1) in (0, num_groups) or num_groups % tensor.size(-1) != 0:
+            continue
+        tensors[key] = tensor.repeat_interleave(num_groups // tensor.size(-1), dim=-1)
 
 
 def prepare_layer_config(
@@ -22,6 +62,7 @@ def prepare_layer_config(
     torch_dtype: torch.dtype | None = None,
     device: int | torch.device | None = None,
     tensors: dict[str, torch.Tensor] | None = None,
+    allow_inplace: bool = False,
 ) -> LayerConfig:
     info = DeviceInfo(device)
     sm_version = info.sm_version
@@ -47,10 +88,12 @@ def prepare_layer_config(
         if tensors is None:
             raise ValueError("tensors are required to prepare E0M weights for integer activations")
         midpoint = 1 << (b_dtype.num_bits - 1)
-        weight = ops.unpack_weight(tensors["weight"], b_dtype.num_bits)
-        magnitude = weight & (midpoint - 1)
-        signed_weight = torch.where(weight & midpoint != 0, -magnitude, magnitude)
-        tensors["weight"] = ops.pack_weight(signed_weight + midpoint, b_dtype.num_bits)
+        tensors["weight"] = ops.convert_weight(
+            tensors["weight"],
+            str(b_dtype),
+            f"uint{b_dtype.num_bits}",
+            inplace=allow_inplace,
+        )
         if weight_schema.has_zero_point:
             tensors["zero_point"] = tensors["zero_point"] + midpoint
         b_dtype = dtypes.IntegerType(num_bits=b_dtype.num_bits)
@@ -65,7 +108,7 @@ def prepare_layer_config(
     if use_channel_scale_2:
         weight_scale_2_type = WeightScale2Type.CHANNEL
 
-    return LayerConfig(
+    config_kwargs = dict(
         sm_version=sm_version,
         a_dtype=input_schema.a_dtype or f16_dtype,
         b_dtype=b_dtype,
@@ -80,13 +123,48 @@ def prepare_layer_config(
         num_experts=num_experts or 0,
         has_bias=has_bias,
         input_scale_group_size=input_schema.input_scale_group_size,
-        weight_scale_group_size=weight_schema.weight_scale_group_size,
+        weight_scale_group_size=get_kernel_weight_scale_group_size(weight_schema, input_schema, a_dtype),
         weight_scale_group_size_n=weight_schema.weight_scale_group_size_n,
         weight_scale_type=weight_schema.weight_scale_type,
         weight_scale_2_type=weight_scale_2_type,
         has_zero_point=weight_schema.has_zero_point,
         is_fp_zero_point=weight_schema.is_fp_zero_point,
     )
+    config = LayerConfig(**config_kwargs)
+    if config.use_fused_e8m0_scale and tensors is not None:
+        config = fit_fused_e8m0_scale_range(config, config_kwargs, tensors)
+    return config
+
+
+def fit_fused_e8m0_scale_range(
+    config: LayerConfig,
+    config_kwargs: dict,
+    tensors: dict[str, torch.Tensor],
+) -> LayerConfig:
+    """Use per-row E8M0 ranges when a per-tensor range would round blocks.
+
+    The fused E8M0 path only represents scales within 11 (FP8) or 3 (INT8)
+    binades of the largest scale of the tensor, or of each row with a channel
+    weight_scale_2. Shards of a fused projection (e.g. q, k and v) can differ
+    by more than that; a per-row range gives each shard its own range at the
+    cost of a per-channel scale in the epilogue.
+    """
+    weight_scale = tensors["weight_scale"]
+    is_channel_scale_2 = config.weight_scale_2_type == WeightScale2Type.CHANNEL
+    has_e8m0_codes = weight_scale.dtype in (torch.uint8, torch.float8_e8m0fnu)
+    if is_channel_scale_2 or not has_e8m0_codes or config.weight_scale_group_size_n > 1:
+        return config
+
+    max_range = 11 if config.a_dtype == dtypes.float8e4m3 else 3
+    num_groups = weight_scale.size(-1)
+    codes = weight_scale.view(torch.uint8).view(config.num_experts or 1, -1, num_groups).short()
+    weight_bytes = tensors["weight"].view(torch.uint8).view(*codes.shape, -1)
+    # 0x77 masks the sign bit of both packed E2M1 values.
+    has_value = ((weight_bytes & 0x77) != 0).any(-1)
+    scale_max = codes.amax(dim=(-2, -1), keepdim=True)
+    if not (has_value & (codes < scale_max - max_range)).any():
+        return config
+    return LayerConfig(**{**config_kwargs, "weight_scale_2_type": WeightScale2Type.CHANNEL})
 
 
 def prepare_and_transform_humming_tensors(
@@ -101,6 +179,7 @@ def prepare_and_transform_humming_tensors(
     has_bias: bool = False,
     torch_dtype: torch.dtype | None = None,
     device: int | torch.device | None = None,
+    allow_inplace: bool = False,
 ) -> tuple[LayerConfig, dict[str, torch.Tensor]]:
     tensors = tensors.copy()
     config = prepare_layer_config(
@@ -115,12 +194,14 @@ def prepare_and_transform_humming_tensors(
         torch_dtype=torch_dtype,
         device=device,
         tensors=tensors,
+        allow_inplace=allow_inplace,
     )
-    return config, transform_humming_tensors(config, tensors)
+    return config, transform_humming_tensors(config, tensors, allow_inplace=allow_inplace)
 
 
 def check_and_pad_tensors(config: LayerConfig, tensors: dict[str, torch.Tensor]) -> dict[str, torch.Tensor]:
     tensors = tensors.copy()
+    regroup_weight_scale_tensors(config, tensors)
     schema = HummingWeightSchema(
         b_dtype=config.b_dtype,
         bs_dtype=config.bs_dtype,
@@ -189,6 +270,12 @@ def check_and_pad_tensors(config: LayerConfig, tensors: dict[str, torch.Tensor])
     for key, attrs in tensors_attrs.items():
         shape = attrs["shape"]
         tensor = tensors[key]
+        if key == "weight":
+            shape = (
+                *shape[:-2],
+                config.weight_shape_n,
+                config.weight_shape_k * config.b_dtype.num_bits // 32,
+            )
         if (
             key == "weight_scale"
             and config.use_fused_e8m0_scale
@@ -199,6 +286,19 @@ def check_and_pad_tensors(config: LayerConfig, tensors: dict[str, torch.Tensor])
             scale_max = tensor.view(torch.uint8).amax(-1, keepdim=True)
             scale_pad = scale_max.expand(*tensor.shape[:-1], pad_size)
             tensor = torch.cat((tensor.view(torch.uint8), scale_pad), dim=-1)
+            tensor = tensor.view(torch.float8_e8m0fnu)
+        if (
+            key == "weight_scale"
+            and config.use_fused_e8m0_scale
+            and tensor.dtype == torch.float8_e8m0fnu
+            and tensor.shape[-2] < shape[-2]
+        ):
+            # Padding rows with 2^0 would raise the range that
+            # process_fused_e8m0_scale keeps above every real scale.
+            pad_size = shape[-2] - tensor.shape[-2]
+            scale_max = tensor.view(torch.uint8).amax((-2, -1), keepdim=True)
+            scale_pad = scale_max.expand(*tensor.shape[:-2], pad_size, tensor.shape[-1])
+            tensor = torch.cat((tensor.view(torch.uint8), scale_pad), dim=-2)
             tensor = tensor.view(torch.float8_e8m0fnu)
         padding: list[int] = []
         value = 0 if tensor.dtype != torch.float8_e8m0fnu else 1
@@ -244,6 +344,7 @@ def process_fused_e8m0_scale(
     weight: torch.Tensor,
     weight_scale: torch.Tensor,
     weight_scale_2: torch.Tensor | None = None,
+    allow_inplace: bool = False,
 ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
     origin_dtype = weight_scale.dtype
     origin_shape = weight_scale.shape
@@ -267,12 +368,24 @@ def process_fused_e8m0_scale(
     scale_range = scale_range.minimum(max_range)
     scale_min_new = scale_max - scale_range
     delta_scale_offsets = weight_scale.maximum(scale_min_new) - weight_scale
-    delta_scale_offsets = delta_scale_offsets.view(num_experts, -1)
+    weight_n = weight.size(-2)
+    weight_k = weight.size(-1) * 32 // config.b_dtype.num_bits
+    num_weight_groups = weight_k // config.weight_scale_group_size
+    delta_scale_offsets = delta_scale_offsets.reshape(num_experts, config.shape_n, -1)
+    delta_scale_offsets = delta_scale_offsets[:, :weight_n, :num_weight_groups]
+    # Repacking can store more rows or K groups than the scale tensor used by GEMM.
+    missing_rows = weight_n - delta_scale_offsets.size(-2)
+    missing_groups = num_weight_groups - delta_scale_offsets.size(-1)
+    if missing_rows or missing_groups:
+        delta_scale_offsets = torch.nn.functional.pad(
+            delta_scale_offsets, (0, missing_groups, 0, missing_rows)
+        )
+    delta_scale_offsets = delta_scale_offsets.contiguous().view(num_experts, -1)
     weight_scale = weight_scale.maximum(scale_min_new) - scale_min_new
     if config.a_dtype == dtypes.float8e4m3:
         weight_scale = weight_scale + 1
     weight_scale = weight_scale.view(origin_dtype).view(origin_shape)
-    ops.process_mxfp4_w4a8_weight(weight, delta_scale_offsets, inplace=True)
+    weight = ops.process_mxfp4_w4a8_weight(weight, delta_scale_offsets, inplace=allow_inplace)
 
     scale_factor = 2 ** (scale_min_new.view(num_experts, num_rows).float() - 127)
     scale_factor = scale_factor / 2
@@ -304,6 +417,7 @@ def transform_humming_weight(
     use_raw_weight: bool = False,
     use_flat_weight: bool = False,
     use_ldmatrix_dequant: bool = False,
+    allow_inplace: bool = False,
 ) -> torch.Tensor:
     is_moe = weight.ndim == 3
     weight = weight.unsqueeze(0) if not is_moe else weight
@@ -320,32 +434,30 @@ def transform_humming_weight(
     padded_shape_k = shape_k if padded_shape_k is None else padded_shape_k
     packed_block_size_k = 256 // a_dtype.num_bits
 
-    assert padded_shape_n % 64 == 0
-    assert padded_shape_k % (2 * packed_block_size_k) == 0
+    if use_raw_weight:
+        assert padded_shape_n % 8 == 0
+    else:
+        assert padded_shape_n % 64 == 0
+    if use_raw_weight or use_flat_weight:
+        assert padded_shape_k * b_dtype.num_bits % 128 == 0
+    else:
+        assert padded_shape_k % (2 * packed_block_size_k) == 0
 
-    if a_dtype == dtypes.int8 and b_dtype in [dtypes.int8, dtypes.uint8]:
+    has_matching_integer_operands = a_dtype in (dtypes.int4, dtypes.int8) and b_dtype in (
+        a_dtype,
+        dtypes.IntegerType(num_bits=a_dtype.num_bits, is_signed=False),
+    )
+    if has_matching_integer_operands or use_ldmatrix_dequant:
+        # Humming stores integer weights as offset-binary codes.
         if not packed:
             weight = ops.pack_weight(weight, b_dtype.num_bits)
-            packed = True
-        # Both TS and SS consume signed INT8 instead of offset-binary weight codes.
-        weight = (weight.view(torch.int8) - 128).view(torch.int32)
-
-    if a_dtype == dtypes.int4 and b_dtype in [dtypes.int4, dtypes.uint4]:
-        if not packed:
-            weight = ops.pack_weight(weight, b_dtype.num_bits)
-            packed = True
-        weight = weight.view(torch.uint8)
-        weight1 = (weight & 0xF) - 8
-        weight1 = weight1 & 0xF
-        weight2 = (weight & 0xF0) - 8 * 16
-        weight = (weight1 | weight2).view(torch.int32)
-
-    if use_ldmatrix_dequant:
-        if not packed:
-            weight = ops.pack_weight(weight, b_dtype.num_bits)
-            packed = True
-        sign_mask = sum(1 << bit for bit in range(b_dtype.num_bits - 1, 32, b_dtype.num_bits))
-        weight = weight ^ (sign_mask - (1 << 32))
+        weight = ops.convert_weight(
+            weight,
+            f"uint{b_dtype.num_bits}",
+            f"int{b_dtype.num_bits}",
+            inplace=allow_inplace,
+        )
+        packed = True
 
     if use_raw_weight or use_flat_weight or a_dtype.num_bits == b_dtype.num_bits:
         if not use_ldmatrix_dequant and a_dtype.num_bits == 8 and b_dtype.num_bits < 8:
@@ -403,7 +515,12 @@ def transform_humming_weight(
         if should_preprocess_with_zp:
             # Repacking subtracts the zero point before converting int weights.
             # Match the permuted weight rows while keeping the caller's ZP intact.
-            unpacked_zp = ops.unpack_weight(zero_point.transpose(-1, -2).contiguous(), b_dtype.num_bits)
+            unpack_dtype = torch.uint8 if b_dtype.num_bits <= 8 else torch.int32
+            unpacked_zp = ops.unpack_weight(
+                zero_point.transpose(-1, -2).contiguous(),
+                b_dtype.num_bits,
+                dtype=unpack_dtype,
+            )
             unpacked_zp = unpacked_zp.view(*unpacked_zp.shape[:-1], shape_n // 8, 8)
             unpacked_zp = unpacked_zp[..., ppu_perm].flatten(-2).contiguous()
             zero_point = ops.pack_weight(unpacked_zp, b_dtype.num_bits).transpose(-1, -2).contiguous()
@@ -421,8 +538,13 @@ def transform_humming_weight(
         group_size_zp=group_size_zp,
         use_packed_k_layout=use_packed_k_layout,
         use_native_dequant=use_native_dequant,
+        inplace=allow_inplace and packed,
     )
     return repacked_weight if is_moe else repacked_weight.squeeze(0)
+
+
+def _has_native_weight_scale(config: LayerConfig) -> bool:
+    return config.use_block_scaled_mma and (config.is_group_weight_scale or config.is_block_weight_scale)
 
 
 def prepare_fp16_e8m0_scale(
@@ -430,7 +552,8 @@ def prepare_fp16_e8m0_scale(
 ) -> tuple[LayerConfig, dict[str, torch.Tensor]]:
     """Extract a tensor scale only when E8M0 exceeds the padded E5M0 range."""
     use_e5m0 = config.bs_dtype == dtypes.float8e8m0 and config.c_dtype == dtypes.float16
-    use_e5m0 &= not config.use_fused_e8m0_scale and not config.use_block_scaled_mma
+    has_native_weight_scale = _has_native_weight_scale(config)
+    use_e5m0 &= not config.use_fused_e8m0_scale and not has_native_weight_scale
     if not use_e5m0 or config.is_tensor_weight_scale:
         return config, tensors
 
@@ -539,7 +662,8 @@ def transform_humming_zero_point(
     if packed:
         zero_point = zero_point.transpose(-1, -2).contiguous()
         zero_point = zero_point.squeeze().view(*zero_point.shape)
-        zero_point = ops.unpack_weight(zero_point, dtype.num_bits)
+        unpack_dtype = torch.uint8 if dtype.num_bits <= 8 else torch.int32
+        zero_point = ops.unpack_weight(zero_point, dtype.num_bits, dtype=unpack_dtype)
         zero_point = zero_point.transpose(-1, -2).contiguous()
 
     num_zp_bits = 4 if dtype.num_bits <= 4 else 8
@@ -576,6 +700,7 @@ def transform_humming_tensors(
     config: LayerConfig,
     tensors: dict[str, torch.Tensor],
     already_padded: bool = False,
+    allow_inplace: bool = False,
 ) -> dict[str, torch.Tensor]:
     if not already_padded:
         tensors = check_and_pad_tensors(config, tensors)
@@ -583,6 +708,8 @@ def transform_humming_tensors(
         tensors = tensors.copy()
 
     weight = tensors["weight"]
+    weight_words = config.weight_shape_k * config.b_dtype.num_bits // 32
+    weight = weight[..., : config.weight_shape_n, :weight_words].contiguous()
     zero_point = tensors["zero_point"] if config.has_zero_point else None
     bias = tensors["bias"] if config.has_bias else None
     weight_scale = None
@@ -602,17 +729,30 @@ def transform_humming_tensors(
             weight=weight,
             weight_scale=weight_scale,
             weight_scale_2=weight_scale_2,
+            allow_inplace=allow_inplace,
         )
 
     interleave_mode = 3
     if config.use_fused_e8m0_scale and config.a_dtype == dtypes.float8e4m3:
         interleave_mode = 2
 
+    repack_zero_point = zero_point
+    if zero_point is not None:
+        zero_point_rows = config.weight_shape_n
+        if not config.is_fp_zero_point:
+            zero_point_rows = zero_point_rows * config.b_dtype.num_bits // 32
+        group_size = config.weight_scale_group_size or config.weight_shape_k
+        num_groups = (config.weight_shape_k + group_size - 1) // group_size
+        repack_zero_point = zero_point[..., :zero_point_rows, :num_groups].contiguous()
+        missing_groups = num_groups - repack_zero_point.size(-1)
+        if missing_groups:
+            repack_zero_point = torch.nn.functional.pad(repack_zero_point, (0, missing_groups))
+
     weight = transform_humming_weight(
         weight=weight,
         b_dtype=config.b_dtype,
         a_dtype=config.a_dtype,
-        zero_point=zero_point,
+        zero_point=repack_zero_point,
         use_fused_e8m0_scale=config.use_fused_e8m0_scale,
         packed=True,
         interleave_mode=interleave_mode,
@@ -621,28 +761,27 @@ def transform_humming_tensors(
         use_raw_weight=config.use_raw_weight,
         use_flat_weight=config.use_flat_weight,
         use_ldmatrix_dequant=config.use_ldmatrix_dequant,
+        allow_inplace=allow_inplace,
     )
 
+    has_native_weight_scale = _has_native_weight_scale(config)
     if weight_scale is not None and config.bs_dtype == dtypes.float8e8m0:
-        uses_software_scale = not config.use_fused_e8m0_scale and not config.use_block_scaled_mma
+        uses_software_scale = not config.use_fused_e8m0_scale and not has_native_weight_scale
         if config.c_dtype == dtypes.float16 and uses_software_scale:
             weight_scale = pack_e8m0_scale_for_fp16(weight_scale)
 
     if weight_scale is not None:
-        is_mxmma = config.use_block_scaled_mma and (
-            config.is_group_weight_scale or config.is_block_weight_scale
-        )
         mxmma_scale_vec = None
-        if is_mxmma:
+        if has_native_weight_scale:
             mxmma_scale_vec = 256 // config.a_dtype.num_bits // config.weight_scale_group_size
 
         weight_scale = transform_humming_weight_scale(
             weight_scale,
             to_apply_on_c=config.should_apply_bs_on_c,
             is_blockwise=config.weight_scale_type == WeightScaleType.BLOCK,
-            is_mxmma=is_mxmma,
+            is_mxmma=has_native_weight_scale,
             mxmma_scale_vec=mxmma_scale_vec,
-            is_umma=is_mxmma and config.sm_version // 10 in (10, 11),
+            is_umma=has_native_weight_scale and config.sm_version // 10 in (10, 11),
         )
 
     if zero_point is not None:

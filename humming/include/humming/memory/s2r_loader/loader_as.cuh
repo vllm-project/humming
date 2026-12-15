@@ -42,8 +42,8 @@ public:
   }
 
   CUDA_INLINE
-  void load_sf(const int4 *smem_ptr, uint32_t *regs_ptr, int32_t iter_id) {
-    const uint32_t *smem_ptr_load = reinterpret_cast<const uint32_t *>(smem_ptr);
+  void load_sf(uint32_t stage_id, uint32_t *regs_ptr, int32_t iter_id) {
+    const uint32_t stage_addr = ctx.smem_stage_as_addr(stage_id);
     uint32_t lane_id = threadIdx.x % 32;
 
     uint32_t k_warp_base = ctx.k_warp_offset() + iter_id * kPartMmaShapeK;
@@ -56,17 +56,17 @@ public:
     PRAGMA_UNROLL
     for (uint32_t m = 0; m < kNumLoadsPart1; m++) {
       uint32_t m_index = lane_id / 4 + lane_id % 4 * 8 + 32 * m;
-      regs_ptr[m] = smem_ptr_load[base + m_index];
+      regs_ptr[m] = ld_shared_val<uint32_t>(stage_addr + (base + m_index) * sizeof(uint32_t));
     }
 
     if constexpr (kNumLoadsPart2 == 1) {
       uint32_t m_index = lane_id / 4 + lane_id % 2 * 8 + kNumLoadsPart1 * 32;
-      regs_ptr[kNumLoadsPart1] = smem_ptr_load[base + m_index];
+      regs_ptr[kNumLoadsPart1] = ld_shared_val<uint32_t>(stage_addr + (base + m_index) * sizeof(uint32_t));
     }
   }
 
   CUDA_INLINE
-  void load(const int4 *smem_ptr, uint32_t *regs_ptr, int32_t iter_id) {
+  void load_at(uint32_t smem_addr, uint32_t *regs_ptr, int32_t iter_id) {
     uint32_t lane_id = ctx.lane_id();
     uint32_t sub_row;
 
@@ -84,9 +84,6 @@ public:
       group_index = k_index / kGroupSize;
     };
 
-    uint32_t *reg_ptr_load = reinterpret_cast<uint32_t *>(regs_ptr);
-    const uint32_t *smem_ptr_load = reinterpret_cast<const uint32_t *>(smem_ptr);
-
     PRAGMA_UNROLL
     for (uint32_t i = 0; i < WarpShape::M / 8; i++) {
       PRAGMA_UNROLL
@@ -101,8 +98,20 @@ public:
           smem_idx = m_index * kSmemStride + group_index;
         }
         uint32_t reg_idx = i * kNumLinesPerBlock + j;
-        reg_ptr_load[reg_idx] = smem_ptr_load[smem_idx];
+        regs_ptr[reg_idx] = ld_shared_val<uint32_t>(smem_addr + smem_idx * sizeof(uint32_t));
       }
+    }
+  }
+
+  CUDA_INLINE
+  void load(uint32_t stage_id, uint32_t *regs_ptr, int32_t iter_id) {
+    load_at(ctx.smem_stage_as_addr(stage_id), regs_ptr, iter_id);
+  }
+
+  CUDA_INLINE
+  void load_channel(uint32_t *regs_ptr) {
+    if constexpr (kIsChannelScale) {
+      load_at(ctx.smem_channel_as_addr(), regs_ptr, -1);
     }
   }
 };

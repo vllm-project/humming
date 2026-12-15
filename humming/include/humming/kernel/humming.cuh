@@ -1,27 +1,6 @@
 #pragma once
 
-#include <humming/scheduler.cuh>
-#include <humming/utils/all.cuh>
-
-#include <humming/arith/epilogue_arith.cuh>
-#include <humming/arith/mainloop_arith.cuh>
-
-#include <humming/epilogue/pipeline.cuh>
-#include <humming/memory/g2s_pipeline.cuh>
-#include <humming/memory/s2r_pipeline.cuh>
-#include <humming/mma/all.cuh>
-
-#include <humming/datatype/dequant.cuh>
-
-
-template <bool kUseTma>
-class KernelTensorParamType {
-public:
-  using Type = std::conditional_t<kUseTma, CUtensorMap const, void *const>;
-};
-
-CUDA_INLINE const void *param_to_ptr(const CUtensorMap &x) { return &x; }
-CUDA_INLINE const void *param_to_ptr(void *const &x) { return x; }
+#include <humming/kernel/common.cuh>
 
 
 template <
@@ -81,7 +60,6 @@ __global__ __launch_bounds__(TuningConfig::kNumThreads, TuningConfig::kNumCtasPe
       tensor_map_buffer, locks};
   auto ctx = Ctx(smem, params);
 
-  auto scheduler = Scheduler(ctx);
   auto mainloop_arith = MainloopArithmetic();
   auto epilogue_arith = EpilogueArithmetic();
   auto mma = MMA(ctx, mainloop_arith);
@@ -93,23 +71,36 @@ __global__ __launch_bounds__(TuningConfig::kNumThreads, TuningConfig::kNumCtasPe
   producer.init_mbarrier();
   mbarrier_init_sync<((TuningConfig::kMultiCastSizeA * TuningConfig::kMultiCastSizeB) > 1)>();
 
+  // Indexed/grouped MoE schedulers read device-side routing metadata produced
+  // by the preceding kernel, so wait on PDL before constructing Scheduler.
+  constexpr bool kWaitPdlBeforeScheduler = kUsePdl && (Ctx::kIsIndexedGemm || Ctx::kIsGroupedGemm);
+  if constexpr (kWaitPdlBeforeScheduler) {
+    griddepcontrol_wait();
+  }
+  auto scheduler = Scheduler(ctx);
+
   bool pdl_waited = false;
-  while (scheduler.get_next_block()) {
+  while (scheduler.template get_next_block<Ctx::kIsIndexedGemm>()) {
     debug_kernel_timeout_check(debug_start_clock);
     mma.zero_accum();
     __syncthreads();
 
     uint32_t &slice_iters = scheduler.slice_iters;
     constexpr bool kSkipPaddedK = [] {
-      if constexpr (Ctx::kUseWgmma) return MMA::should_skip_padded_k();
+      if constexpr (Ctx::kUseWgmma || Ctx::kUseWmma) return MMA::should_skip_padded_k();
       else return false;
     }();
     constexpr uint32_t kValidK = ProblemShape::K - PadShape::K;
-    constexpr uint32_t kStaticSliceIters = kSkipPaddedK ? CEIL_DIV(kValidK, BlockShape::K) : ProblemShape::K / BlockShape::K;
+    constexpr uint32_t kStaticSliceIters = Ctx::kNumKBlocks;
     constexpr bool kHasPartialKBlock = kSkipPaddedK && kValidK % BlockShape::K != 0;
     const uint32_t num_slice_iters = Ctx::kUseStreamK ? slice_iters : kStaticSliceIters;
     const uint32_t num_loop_iters = num_slice_iters - (kHasPartialKBlock ? 1 : 0);
-    producer.seek(scheduler.expert_id, scheduler.m_block_id, scheduler.n_block_id, scheduler.k_block_id, scheduler.current_shape_m, scheduler.m_offset);
+    if constexpr (Ctx::kIsIndexedGemm) {
+      scheduler.prefetch_moe_indices();
+      producer.seek_weight(scheduler.expert_id, scheduler.n_block_id, scheduler.k_block_id);
+    } else {
+      producer.seek(scheduler.expert_id, scheduler.m_block_id, scheduler.n_block_id, scheduler.k_block_id, scheduler.current_shape_m, scheduler.m_offset);
+    }
     s2r_pipe.seek(scheduler.m_offset);
     if constexpr (Ctx::kUseTmaA) producer.prefetch_stage();
     epilogue.seek(scheduler.expert_id, scheduler.m_block_id, scheduler.n_block_id, scheduler.current_shape_m, scheduler.m_offset);
@@ -119,14 +110,26 @@ __global__ __launch_bounds__(TuningConfig::kNumThreads, TuningConfig::kNumCtasPe
       tma_wait_store_group<0, true>();
       __syncthreads();
     }
+    if constexpr (Ctx::kIsIndexedGemm) {
+      producer.template load_weight_stage<true, true>(0);
+      scheduler.store_moe_indices();
+      producer.seek_activation(
+          scheduler.expert_id, scheduler.m_block_id, scheduler.k_block_id,
+          scheduler.current_shape_m, scheduler.m_offset);
+    }
     if constexpr (kUsePdl) {
       if (!pdl_waited) {
-        griddepcontrol_wait();
+        if constexpr (!kWaitPdlBeforeScheduler) griddepcontrol_wait();
         if (threadIdx.x == 0) griddepcontrol_launch_dependents();
         pdl_waited = true;
       }
     }
-    producer.template load_stage<true, true>(0);
+    if constexpr (Ctx::kIsIndexedGemm) {
+      producer.template load_activation_stage<true, true>(0);
+      producer.template commit_stage<true>(0);
+    } else {
+      producer.template load_stage<true, true>(0);
+    }
     unroll_for<1, MAX(kNumStages - 1, 2), TuningConfig::kProducerStageUnroll>([&](uint32_t stage_id) {
       producer.load_stage(stage_id, stage_id < num_slice_iters);
     });
@@ -138,7 +141,7 @@ __global__ __launch_bounds__(TuningConfig::kNumThreads, TuningConfig::kNumCtasPe
     auto consume_stage = [&](uint32_t stage_id, uint32_t slice_iter, auto is_partial_k_block) {
       constexpr bool kInPartialKBlock = decltype(is_partial_k_block)::value != 0;
       auto run_mma = [&](uint32_t warp_iter_id) {
-        if constexpr (Ctx::kUseWgmma) mma.template run<kInPartialKBlock>(stage_id, warp_iter_id);
+        if constexpr (Ctx::kUseWgmma || Ctx::kUseWmma) mma.template run<kInPartialKBlock>(stage_id, warp_iter_id);
         else mma.run(stage_id, warp_iter_id);
       };
       debug_kernel_timeout_check(debug_start_clock);

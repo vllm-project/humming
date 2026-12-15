@@ -491,7 +491,8 @@ inline void launch_process_input_impl(
     std::optional<Tensor> token_scales,
     std::optional<Tensor> expert_tokens,
     std::optional<Tensor> scatter_idx,
-    std::optional<Tensor> num_valid_tokens) {
+    std::optional<Tensor> num_valid_tokens,
+    bool is_inplace) {
   DeviceContextGuard context_guard(inputs.get_device());
   ASSERT_CHECK(configs_tensor.scalar_type() == ScalarType::Long, "configs must be int64");
   ASSERT_CHECK(configs_tensor.is_contiguous() && configs_tensor.get_device() < 0, "configs must be CPU");
@@ -500,7 +501,8 @@ inline void launch_process_input_impl(
   CUcontext context = get_current_context();
   ProcessInputKernelData base = find_process_input_kernel_data(configs[2]);
   check_process_input_tensor(inputs, "inputs", inputs.get_device(), dtype_id_to_tensor_dtype(base.source_dtype_id));
-  if (inputs.data_ptr() == outputs.data_ptr()) {
+  bool has_aliased_storage = inputs.numel() > 0 && outputs.numel() > 0 && inputs.data_ptr() == outputs.data_ptr();
+  if (is_inplace || has_aliased_storage) {
     ASSERT_CHECK(base.quant_mode == InputQuantizationMode::Disabled, "inplace does not support quantization");
     ASSERT_CHECK(base.input_row_size == base.hidden_size, "inplace does not support binary activation");
     ASSERT_CHECK(base.layout == 0 || base.layout == 3, "inplace supports normal and grouped-mask layouts only");
@@ -575,7 +577,8 @@ inline void launch_process_input(
     std::optional<Tensor> scatter_idx,
     std::optional<Tensor> num_valid_tokens) {
   if (inputs.is_cuda()) {
-    launch_process_input_impl(configs_tensor, inputs, outputs, group_scales, token_scales, expert_tokens, scatter_idx, num_valid_tokens);
+    launch_process_input_impl(
+        configs_tensor, inputs, outputs, group_scales, token_scales, expert_tokens, scatter_idx, num_valid_tokens, false);
   }
 }
 
@@ -586,6 +589,7 @@ inline void launch_process_input_inplace(
     std::optional<Tensor> scatter_idx,
     std::optional<Tensor> num_valid_tokens) {
   if (inputs.is_cuda()) {
-    launch_process_input_impl(configs_tensor, inputs, inputs, std::nullopt, std::nullopt, expert_tokens, scatter_idx, num_valid_tokens);
+    launch_process_input_impl(
+        configs_tensor, inputs, inputs, std::nullopt, std::nullopt, expert_tokens, scatter_idx, num_valid_tokens, true);
   }
 }

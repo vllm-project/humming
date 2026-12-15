@@ -1,27 +1,6 @@
 #pragma once
 
-#include <humming/scheduler.cuh>
-#include <humming/utils/all.cuh>
-
-#include <humming/arith/epilogue_arith.cuh>
-#include <humming/arith/mainloop_arith.cuh>
-
-#include <humming/epilogue/pipeline.cuh>
-#include <humming/memory/g2s_pipeline.cuh>
-#include <humming/memory/s2r_pipeline.cuh>
-#include <humming/mma/all.cuh>
-
-#include <humming/datatype/dequant.cuh>
-
-
-template <bool kUseTma>
-class KernelTensorParamType {
-public:
-  using Type = std::conditional_t<kUseTma, CUtensorMap const, void *const>;
-};
-
-CUDA_INLINE const void *param_to_ptr(const CUtensorMap &x) { return &x; }
-CUDA_INLINE const void *param_to_ptr(void *const &x) { return x; }
+#include <humming/kernel/common.cuh>
 
 template <
     class MmaOpClass,
@@ -81,10 +60,17 @@ __global__ __launch_bounds__(TuningConfig::kNumThreads, TuningConfig::kNumCtasPe
       tensor_map_buffer, locks};
   auto ctx = Ctx(smem, params);
 
-  auto scheduler = Scheduler(ctx);
   if (ctx.is_load_thread()) ProducerPipeline::init_mbarrier(ctx);
 
   mbarrier_init_sync<((TuningConfig::kMultiCastSizeA * TuningConfig::kMultiCastSizeB) > 1)>();
+
+  // Wait before constructing Scheduler so both producer and consumer warp groups
+  // observe routing metadata written by the preceding kernel.
+  constexpr bool kWaitPdlBeforeScheduler = kUsePdl && (Ctx::kIsIndexedGemm || Ctx::kIsGroupedGemm);
+  if constexpr (kWaitPdlBeforeScheduler) {
+    griddepcontrol_wait();
+  }
+  auto scheduler = Scheduler(ctx);
 
   bool pdl_waited = false;
 
@@ -93,30 +79,47 @@ __global__ __launch_bounds__(TuningConfig::kNumThreads, TuningConfig::kNumCtasPe
 
     auto producer = ProducerPipeline(ctx);
     if constexpr (Ctx::kIsIndexedGemm) producer.wait_math_epilogue();
-    while (scheduler.get_next_block()) {
+    while (scheduler.template get_next_block<Ctx::kIsIndexedGemm>()) {
       debug_kernel_timeout_check(debug_start_clock);
       uint32_t &slice_iters = scheduler.slice_iters;
 
-      producer.seek(scheduler.expert_id, scheduler.m_block_id, scheduler.n_block_id, scheduler.k_block_id, scheduler.current_shape_m, scheduler.m_offset);
+      if constexpr (Ctx::kIsIndexedGemm) {
+        producer.seek_weight(scheduler.expert_id, scheduler.n_block_id, scheduler.k_block_id);
+      } else {
+        producer.seek(scheduler.expert_id, scheduler.m_block_id, scheduler.n_block_id, scheduler.k_block_id, scheduler.current_shape_m, scheduler.m_offset);
+      }
       if constexpr (!Ctx::kIsIndexedGemm) {
         producer.prefetch_stage();
         producer.wait_math_epilogue();
       }
+      if constexpr (Ctx::kIsIndexedGemm) {
+        producer.wait_stage(0, ProducerPipeline::kUseContinuousRing);
+        producer.template load_weight_stage<true, true>(0);
+        scheduler.fetch_moe_index_block();
+        producer.seek_activation(
+            scheduler.expert_id, scheduler.m_block_id, scheduler.k_block_id,
+            scheduler.current_shape_m, scheduler.m_offset);
+      }
       if constexpr (kUsePdl) {
         if (!pdl_waited) {
-          griddepcontrol_wait();
+          if constexpr (!kWaitPdlBeforeScheduler) griddepcontrol_wait();
           if (threadIdx.x == Ctx::kLoadThreadOffset) griddepcontrol_launch_dependents();
           pdl_waited = true;
         }
       }
-      producer.wait_stage(0, ProducerPipeline::kUseContinuousRing);
-      producer.load_stage<true, true>(0);
+      if constexpr (Ctx::kIsIndexedGemm) {
+        producer.template load_activation_stage<true, true>(0);
+        producer.template commit_stage<true>(0);
+      } else {
+        producer.wait_stage(0, ProducerPipeline::kUseContinuousRing);
+        producer.template load_stage<true, true>(0);
+      }
       unroll_for<1, MAX(kNumStages - 1, 2), TuningConfig::kProducerStageUnroll>([&](uint32_t stage_id) {
         producer.wait_stage(stage_id, ProducerPipeline::kUseContinuousRing && stage_id < slice_iters);
         producer.load_stage(stage_id, stage_id < slice_iters);
       });
 
-      constexpr uint32_t kStaticSliceIters = ProblemShape::K / BlockShape::K;
+      constexpr uint32_t kStaticSliceIters = Ctx::kNumKBlocks;
       const uint32_t num_slice_iters = Ctx::kUseStreamK ? slice_iters : kStaticSliceIters;
       auto produce_stage = [&](uint32_t stage_id, uint32_t slice_iter) {
         debug_kernel_timeout_check(debug_start_clock);
@@ -173,7 +176,7 @@ __global__ __launch_bounds__(TuningConfig::kNumThreads, TuningConfig::kNumCtasPe
       s2r_pipe.load_stage_iter<true>(consumer.get_stage_id(0), 0);
       mma.transform_b(0, 0);
 
-      constexpr uint32_t kStaticSliceIters = ProblemShape::K / BlockShape::K;
+      constexpr uint32_t kStaticSliceIters = Ctx::kNumKBlocks;
       const uint32_t num_slice_iters = Ctx::kUseStreamK ? slice_iters : kStaticSliceIters;
       auto consume_stage = [&](uint32_t logical_stage_id, uint32_t slice_iter) {
         const uint32_t stage_id = consumer.get_stage_id(logical_stage_id);

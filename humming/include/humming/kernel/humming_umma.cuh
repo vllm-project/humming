@@ -1,27 +1,6 @@
 #pragma once
 
-#include <humming/scheduler.cuh>
-#include <humming/utils/all.cuh>
-
-#include <humming/arith/epilogue_arith.cuh>
-#include <humming/arith/mainloop_arith.cuh>
-
-#include <humming/epilogue/pipeline.cuh>
-#include <humming/memory/g2s_pipeline.cuh>
-#include <humming/memory/s2r_pipeline.cuh>
-#include <humming/mma/all.cuh>
-
-#include <humming/datatype/dequant.cuh>
-
-
-template <bool kUseTma>
-class KernelTensorParamType {
-public:
-  using Type = std::conditional_t<kUseTma, CUtensorMap const, void *const>;
-};
-
-CUDA_INLINE const void *param_to_ptr(const CUtensorMap &x) { return &x; }
-CUDA_INLINE const void *param_to_ptr(void *const &x) { return x; }
+#include <humming/kernel/common.cuh>
 
 template <
     class MmaOpClass,
@@ -56,6 +35,7 @@ __global__ __launch_bounds__(TuningConfig::kNumThreads, TuningConfig::kNumCtasPe
   using EpilogueArith = EpilogueArithmetic<Ctx>;
   using MMA = UMMA<Ctx, MainloopArith>;
   using Epilogue = EpiloguePipeline<Ctx, MMA, EpilogueArith>;
+  using GmemWriter = EpilogueGmemWriter<Ctx, EpilogueArith>;
   using Producer = ProducerPipeline<Ctx>;
   using Consumer = ConsumerPipeline<Ctx>;
 
@@ -68,11 +48,18 @@ __global__ __launch_bounds__(TuningConfig::kNumThreads, TuningConfig::kNumCtasPe
   static_assert(TuningConfig::kNumThreads == 256 + kNumDequantThreads);
   constexpr bool kCooperative = Ctx::kUmmaCtaGroupSize == 2;
   constexpr bool kHasChannelZeroPoint = Ctx::kHasZeroPoint && Ctx::kIsChannelWeightScale;
-  constexpr bool kEarlyAsyncScales = Ctx::kUseUmmaAsyncActivationLoads && Ctx::kCanPrepareScalesBeforeWeights &&
+  constexpr bool kEarlyAsyncScales = Ctx::kUseUmmaSs && Ctx::kUseUmmaAsyncActivationLoads &&
+                                     Ctx::kCanPrepareScalesBeforeWeights &&
                                      (Ctx::kUmmaCtaGroupSize == 1 || Ctx::kUseUmmaCooperativeTma);
-  constexpr bool kOverlapIndexedEpilogue = Ctx::kIsIndexedGemm && MMA::kCanOverlapAccumulators;
   constexpr bool kSeparateOutputStorage = Ctx::kSmemReuseMode == SmemReuseMode::NONE;
+  // Short reductions need the next tile in flight even with eight output rows.
+  // Keep the eight-row path free of extra row-index waits for long reductions.
+  constexpr bool kShortReduction = ProblemShape::K <= 2 * BlockShape::K * kNumStages;
+  constexpr bool kOverlapFullIndexedOutput = Ctx::kUseUmmaSs && (BlockShape::M > 8 || kShortReduction) &&
+                                             !Ctx::kOutputChunkRows && kSeparateOutputStorage;
+  constexpr bool kOverlapIndexedEpilogue = Ctx::kIsIndexedGemm && (MMA::kCanOverlapAccumulators || kOverlapFullIndexedOutput);
   constexpr bool kNeedsEpilogueGate = !kSeparateOutputStorage || Consumer::kHasChannelData;
+  static_assert(!GmemWriter::kCacheIndexedRows || kOverlapIndexedEpilogue);
 
   extern __shared__ int4 shared_memory[];
   auto &smem = *reinterpret_cast<SharedStorage *>(shared_memory);
@@ -84,7 +71,6 @@ __global__ __launch_bounds__(TuningConfig::kNumThreads, TuningConfig::kNumCtasPe
       param_to_ptr(BZP), param_to_ptr(Bias), param_to_ptr(C), param_to_ptr(BS2),
       sorted_ids_ptr, expert_ids_ptr, num_tokens_padded_ptr, expert_layout_ptr, tensor_map_buffer, locks};
   Ctx ctx(smem, params);
-  Scheduler<Ctx> scheduler(ctx);
 
   // An operand-ring wrap must retire the old stage before dequantization can
   // contribute to that stage's next ready phase.
@@ -132,6 +118,7 @@ __global__ __launch_bounds__(TuningConfig::kNumThreads, TuningConfig::kNumCtasPe
     griddepcontrol_wait();
     if (threadIdx.x == 0) griddepcontrol_launch_dependents();
   }
+  Scheduler<Ctx> scheduler(ctx);
 
   // Every role advances the same stage ring, including across output tiles.
   uint32_t pipeline_stage = 0;
@@ -310,10 +297,12 @@ __global__ __launch_bounds__(TuningConfig::kNumThreads, TuningConfig::kNumCtasPe
             PRAGMA_UNROLL
             for (uint32_t fragment_index = 0; fragment_index < kFragmentsPerGroup; fragment_index += kPreparedFragments) {
               uint32_t fragment = first_fragment + fragment_index;
+              bool has_valid_k = MMA::is_valid_k_offset(scheduler.k_block_id + iter, fragment * Ctx::kPartMmaShapeK);
               // Prepare a wider store while UMMA still owns the TMEM buffer.
               uint32_t prepared[kPreparedFragments][kFragmentWords];
               PRAGMA_UNROLL
               for (uint32_t part = 0; part < kPreparedFragments; part++) {
+                if (!has_valid_k) continue;
                 uint32_t register_buffer = (fragment + part) % 2;
                 s2r.template load_stage_iter<true>(stage, fragment + part);
                 mma.transform_b(register_buffer, fragment + part);
@@ -323,9 +312,10 @@ __global__ __launch_bounds__(TuningConfig::kNumThreads, TuningConfig::kNumCtasPe
                   prepared[part][word] = values[word];
                 }
               }
+              // Padding-only dequant warpgroups still participate in operand-buffer synchronization.
               if (group_index == 0 && fragment_index == 0) wait_for_operand();
               if (fragment_index == 0) mma.store_weight_scales(stage, scheduler.k_block_id + iter, scheduler.n_block_id);
-              mma.store_b(prepared, fragment);
+              if (has_valid_k) mma.store_b(prepared, fragment);
               if constexpr (kEarlyWeightReuse) {
                 if (group_index + 1 == kGroupsPerWarpgroup && fragment_index + kPreparedFragments >= kFragmentsPerGroup) {
                   // Include scale reads and native operand stores before
@@ -345,21 +335,29 @@ __global__ __launch_bounds__(TuningConfig::kNumThreads, TuningConfig::kNumCtasPe
             mbarrier_wait(&smem.umma_operand_free[buffer], free_phase);
             tcgen05_fence_after_thread_sync();
           };
+          constexpr bool kWaitActivationBeforeDequant =
+              Ctx::kUseUmmaSplitLoads && Ctx::kIsGroupInputScale && !Ctx::kUseBlockScaledMma;
+          constexpr bool kWaitActivationAfterDequant =
+              Ctx::kUseUmmaSplitLoads && !kWaitActivationBeforeDequant &&
+              (Ctx::kUseBlockScaledMma || kNumReadinessThreads == 0);
           if constexpr (Ctx::kUseUmmaSplitLoads) {
             mbarrier_wait(&smem.umma_weight_ready[pipeline_stage], pipeline_phase);
           } else if constexpr (kHasChannelZeroPoint) {
             if (iter == 0) consumer.template wait_stage<true>(pipeline_stage);
             else consumer.wait_stage(pipeline_stage);
           } else mbarrier_wait(&smem.load_mbar[pipeline_stage], pipeline_phase);
-          if constexpr (Ctx::kUseUmmaSplitLoads && Ctx::kIsGroupInputScale && !Ctx::kUseBlockScaledMma)
+          if constexpr (kWaitActivationBeforeDequant)
             mbarrier_wait(&smem.load_mbar[pipeline_stage], pipeline_phase);
 
-          // With three loading warps, the combined load barrier already covers A.
-          if constexpr (kNumReadinessThreads == 0 && !Ctx::kUseTmaA) tma_fence_async_shared();
+          // With three loading warps, fence A once its load barrier has completed.
+          if constexpr (kNumReadinessThreads == 0 && !Ctx::kUseTmaA && !kWaitActivationAfterDequant)
+            tma_fence_async_shared();
           convert_weight_stage(pipeline_stage, buffer, iter, wait_for_operand);
+          if constexpr (kWaitActivationAfterDequant) {
+            mbarrier_wait(&smem.load_mbar[pipeline_stage], pipeline_phase);
+            if constexpr (kNumReadinessThreads == 0 && !Ctx::kUseTmaA) tma_fence_async_shared();
+          }
           if constexpr (Ctx::kUseBlockScaledMma) {
-            if constexpr (Ctx::kUseUmmaSplitLoads)
-              mbarrier_wait(&smem.load_mbar[pipeline_stage], pipeline_phase);
             PRAGMA_UNROLL
             for (uint32_t group_index = 0; group_index < kGroupsPerWarpgroup; group_index++) {
               ctx.math_group = first_group + group_index * kGroupStride;
@@ -382,6 +380,13 @@ __global__ __launch_bounds__(TuningConfig::kNumThreads, TuningConfig::kNumCtasPe
         if constexpr (Ctx::kUseTmaC && !Ctx::kOutputChunkRows) tma_wait_store_group<0, true>();
         ctx.sync_math_threads();
         consumer.wait_channel();
+        if constexpr (GmemWriter::kCacheIndexedRows) {
+          // Scatter no longer needs the shared indices after the warp-local copy.
+          // Let the producer prepare the next tile while this epilogue drains.
+          epilogue.gmem_writer.cache_row_indices();
+          ctx.sync_math_threads();
+          if (ctx.math_thread_id() == 0) mbarrier_arrive(&smem.umma_row_index_free[tile_index % 2]);
+        }
 
         epilogue.set_streamk_state(scheduler.slice_count, scheduler.slice_id, scheduler.locks_offset);
         if (scheduler.slice_count > 1) epilogue.acquire_gmem_barrier();
@@ -408,17 +413,19 @@ __global__ __launch_bounds__(TuningConfig::kNumThreads, TuningConfig::kNumCtasPe
           epilogue.smem_writer.write_umma(mma, scheduler.slice_id, scheduler.slice_count, write_chunk);
         }
 
-        if constexpr (!Ctx::kOutputChunkRows && !Ctx::kIsIndexedGemm) release_accumulator();
+        // Once the full output is in SMEM, the next tile can reuse TMEM while
+        // this tile scatters its output using its own row-index buffer.
+        if constexpr (!Ctx::kOutputChunkRows && (!Ctx::kIsIndexedGemm || kOverlapIndexedEpilogue)) release_accumulator();
         if constexpr (Ctx::kUseTmaC) tma_fence_async_shared();
         ctx.sync_math_threads();
         if constexpr (!Ctx::kOutputChunkRows)
           epilogue.gmem_writer.write(scheduler.slice_id, scheduler.slice_count, 0);
-        if constexpr (kOverlapIndexedEpilogue) {
+        if constexpr (kOverlapIndexedEpilogue && !GmemWriter::kCacheIndexedRows) {
           // Accumulators may be reused before output scatter finishes. Return
           // the row-index slot only after all epilogue threads stop reading it.
           ctx.sync_math_threads();
           if (ctx.math_thread_id() == 0) mbarrier_arrive(&smem.umma_row_index_free[tile_index % 2]);
-        } else if constexpr (Ctx::kIsIndexedGemm) release_accumulator();
+        } else if constexpr (Ctx::kIsIndexedGemm && !kOverlapIndexedEpilogue) release_accumulator();
         if (scheduler.slice_count > 1) epilogue.release_gmem_barrier();
         if constexpr (!kSeparateOutputStorage) {
           if constexpr (Ctx::kUseTmaC) tma_wait_store_group<0, true>();

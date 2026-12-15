@@ -7,6 +7,7 @@ class Scheduler {
 private:
   using ProblemShape = typename Ctx::ProblemShape;
   using BlockShape = typename Ctx::BlockShape;
+  using PadShape = typename Ctx::PadShape;
 
   static constexpr bool kUseCpAsync = Ctx::kUseCpAsync;
   static constexpr bool kUseWarpSpec = Ctx::kUseWarpSpec;
@@ -19,7 +20,6 @@ private:
   static constexpr uint32_t kNumThreads = Ctx::kNumThreads;
   static constexpr uint32_t kNumMathThreads = Ctx::kNumMathThreads;
   static constexpr uint32_t kNumLoadThreads = Ctx::kNumLoadThreads;
-  static constexpr uint32_t kLoadThreadOffset = Ctx::kLoadThreadOffset;
   // Multicast shares A; cooperative UMMA loads distinct halves of A.
   // Both group adjacent output tiles along N.
   static constexpr uint32_t kNumCtasDimN = Ctx::kMultiCastSizeA * Ctx::kUmmaCtaGroupSize;
@@ -33,8 +33,8 @@ private:
   static constexpr bool kUseBlockScaledMma = Ctx::kUseBlockScaledMma;
   static constexpr uint32_t kAsBlocksPerWord = kUseBlockScaledMma ? MAX(1u, 4 * kInputScaleGroupSize / BlockShape::K) : 1;
 
-  static constexpr uint32_t N_BLOCKS = ProblemShape::N / BlockShape::N / kNumCtasDimN;
-  static constexpr uint32_t K_BLOCKS = ProblemShape::K / BlockShape::K;
+  static constexpr uint32_t N_BLOCKS = CEIL_DIV(ProblemShape::N - PadShape::N, BlockShape::N * kNumCtasDimN);
+  static constexpr uint32_t K_BLOCKS = Ctx::kNumKBlocks;
   static constexpr uint32_t kStreamKBlockAlignment = MAX(1u, MAX(kMaxGroupSize / BlockShape::K, kAsBlocksPerWord));
   // Pad the scheduling space so every output tile starts at a complete input-scale word.
   // The padding contributes no MMA iterations.
@@ -42,9 +42,9 @@ private:
 
   static constexpr uint32_t kRasterGroupM = Ctx::kRasterGroupM;
   static constexpr bool kUseGroupedRaster = kIsGroupedGemm && kRasterGroupM > 1;
-  static constexpr uint32_t kNumStages = Ctx::TuningConfig::kNumStages;
 
-  static constexpr int32_t ct_gcd(int32_t a, int32_t b) { return b == 0 ? a : ct_gcd(b, a % b); }
+  static constexpr uint32_t kRowsPerThread = CEIL_DIV(BlockShape::M, kNumLoadThreads);
+  uint32_t row_ids[kRowsPerThread];
 
   uint32_t m_blocks;
   uint32_t mn_blocks;
@@ -90,7 +90,7 @@ public:
   Scheduler(Ctx &ctx) : ctx(ctx) {
 
     current_shape_m = ctx.params.shape_m;
-    expert_max_num_tokens = ctx.params.shape_m / Ctx::kNumExperts;
+    if constexpr (kIsGroupedGemm) expert_max_num_tokens = ctx.params.shape_m / kNumExperts;
     calc_m_blocks();
     if constexpr (kIsGroupedGemm) {
       current_expert_num_tokens = ctx.smem.expert_tokens[0];
@@ -122,14 +122,12 @@ public:
       // A tile can start in the last iteration of a CTA's work interval.
       // Include that partial first slice when bounding the total slice count.
       constexpr uint32_t kMaxSlices = 10;
-      constexpr uint32_t kMinSliceIters = CEIL_DIV(kStreamKBlocks - 1, kMaxSlices - 1);
+      constexpr uint32_t kMinSliceIters = MAX(MIN(kStreamKBlocks, 2u), CEIL_DIV(kStreamKBlocks - 1, kMaxSlices - 1));
       streamk_mnk_total_iters = MAX(streamk_mnk_total_iters, kMinSliceIters);
 
-      constexpr int32_t bpg = kStreamKBlockAlignment;
-      constexpr int32_t align_iters = bpg / ct_gcd(bpg, kNumStages) * kNumStages;
-      if constexpr (align_iters > 1) {
-        streamk_mnk_total_iters = align_iters * CEIL_DIV(streamk_mnk_total_iters, align_iters);
-      };
+      if constexpr (kStreamKBlockAlignment > 1) {
+        streamk_mnk_total_iters = kStreamKBlockAlignment * CEIL_DIV(streamk_mnk_total_iters, kStreamKBlockAlignment);
+      }
 
       streamk_mnk_next_index = kNumCtaGroups * dp_mn_iters * kStreamKBlocks + streamk_mnk_total_iters * (blockIdx.x / kCtaGroupSize);
 
@@ -250,6 +248,7 @@ public:
     }
   }
 
+  template <bool kDeferMoeIndexFetch = false>
   CUDA_INLINE
   bool get_next_block() {
     bool has_next_block = false;
@@ -274,7 +273,10 @@ public:
     }
 
     if constexpr (kIsIndexedGemm) {
-      if (has_next_block) fetch_moe_index_block();
+      if (has_next_block) {
+        expert_id = ctx.params.expert_ids_ptr[m_block_id];
+        if constexpr (!kDeferMoeIndexFetch) fetch_moe_index_block();
+      }
     }
     if constexpr (kIsGroupedGemm) {
       if (has_next_block) fetch_moe_group_block();
@@ -391,33 +393,32 @@ public:
   };
 
   CUDA_INLINE
-  void fetch_moe_index_block() {
-    expert_id = ctx.params.expert_ids_ptr[m_block_id];
-    if (kUseWarpSpec && !ctx.is_load_thread()) return;
-
-    const uint32_t *gmem_ptr = ctx.params.sorted_ids_ptr + m_block_id * BlockShape::M;
-    const int4 *gmem_ptr_load = reinterpret_cast<const int4 *>(gmem_ptr);
-    uint32_t *wr_row_index = ctx.get_wr_row_index();
-    uint32_t *rd_row_index = ctx.get_rd_row_index();
-    int4 *smem_ptr_load = reinterpret_cast<int4 *>(wr_row_index);
-
-    legacy_load_1d<kUseCpAsync, BlockShape::M / 4, kNumLoadThreads, kLoadThreadOffset>(gmem_ptr_load, smem_ptr_load);
-    if constexpr (kUseCpAsync) cp_async_commit_group();
-    if constexpr (kUseCpAsync) cp_async_wait_group<0>();
-
-    ctx.sync_load_threads();
-
-    uint32_t thread_id = threadIdx.x;
-    if constexpr (kUseWarpSpec) thread_id = ctx.load_thread_id();
+  void prefetch_moe_indices() {
+    const uint32_t *ids = ctx.params.sorted_ids_ptr + m_block_id * BlockShape::M;
     PRAGMA_UNROLL
-    for (uint32_t i = 0; i < CEIL_DIV(BlockShape::M, kNumLoadThreads); i++) {
-      uint32_t index = kNumLoadThreads * i + thread_id;
-      if (index < BlockShape::M) {
-        uint32_t idx = wr_row_index[index];
-        rd_row_index[index] = idx / ctx.params.top_k;
-      };
+    for (uint32_t i = 0; i < kRowsPerThread; i++) {
+      uint32_t index = i * kNumLoadThreads + ctx.load_thread_id();
+      if (index < BlockShape::M) row_ids[i] = ids[index];
     }
+  }
 
+  CUDA_INLINE
+  void store_moe_indices() {
+    PRAGMA_UNROLL
+    for (uint32_t i = 0; i < kRowsPerThread; i++) {
+      uint32_t index = i * kNumLoadThreads + ctx.load_thread_id();
+      if (index < BlockShape::M) {
+        ctx.get_wr_row_index()[index] = row_ids[i];
+        ctx.get_rd_row_index()[index] = row_ids[i] / ctx.params.top_k;
+      }
+    }
     ctx.sync_load_threads();
+  }
+
+  CUDA_INLINE
+  void fetch_moe_index_block() {
+    if (kUseWarpSpec && !ctx.is_load_thread()) return;
+    prefetch_moe_indices();
+    store_moe_indices();
   };
 };

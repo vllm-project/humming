@@ -33,7 +33,9 @@ It affects weight layout, dequantization, and available instructions. A transfor
 
 - The effective output feature count is `shape_n - pad_shape_n`.
 - The effective input feature count is `shape_k - pad_shape_k`.
-- Input and output tensors use the effective feature counts; transformed weights use the padded shapes.
+- Input and output tensors use the effective feature counts. Transformed weights use `weight_shape_n` and `weight_shape_k`, which retain only the alignment required by their storage layout.
+
+`shape_n` and `shape_k` retain the padding requested through `pad_n_to_multiple` and `pad_k_to_multiple`. They must remain divisible by the CTA's `block_shape_n` and `block_shape_k`, respectively. Compact weight storage is independent of these logical padded dimensions: the final tiles are masked and out-of-range operands are zero-filled. Input/output vector alignment, parameter layout, and weight packing constraints still apply.
 
 For example, `shape_n=1024` and `pad_shape_n=24` represent 1000 output channels.
 Padding satisfies layout and kernel alignment requirements, but also increases storage and some computation. Use the values established by weight transformation rather than changing the configuration without updating storage.
@@ -261,6 +263,7 @@ Usually retain the backend's recommended values. Try smaller warp M/N dimensions
 Main shape constraints:
 
 - For ordinary MMA/WGMMA, each block dimension must be a power-of-two multiple of the corresponding warp dimension, with the required instruction, quantization group, and layout alignment.
+- `block_shape_n` must be a power of two of at least `64` (matching the 64-column epilogue swizzle and packing tiles).
 - WGMMA requires complete groups of four warps along N: `block_shape_n / warp_shape_n` must be a multiple of `4`.
 - UMMA requires block M/K to equal warp M/K, warp N to be `32`, and block N to be `128`, `256`, or `512`. Each activation row must contain at least 64 bytes across block K.
 - Packed-K requires warp K to be `128`. Input scale groups must cover warp K, as must weight scale groups unless fused E8M0 conversion is enabled.
