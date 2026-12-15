@@ -5,6 +5,7 @@
 #include <cstring>
 #include <cuda.h>
 #include <initializer_list>
+#include <vector>
 
 #if CUDA_VERSION < 12080
 // CUDA 12.8 added these Driver API values. Wheels built with older headers can
@@ -100,7 +101,9 @@ inline CUtensorMap encode_tma_desc_cached(
     key.strides[i] = gmem_strides[i];
   }
 
-  constexpr size_t CACHE_SIZE = 128;
+  // A model step encodes a few thousand distinct descriptors (several per GEMM, hundreds of
+  // GEMMs), so the cache must hold all of them or entries are evicted before they are reused.
+  constexpr size_t CACHE_SIZE = 8192;
   static_assert(sizeof(CUtensorMap) == 16 * sizeof(uint64_t));
   // Store descriptor bytes with 8-byte alignment to avoid 64-byte over-aligned
   // thread_local storage in dynamically loaded Windows DLLs.
@@ -109,7 +112,7 @@ inline CUtensorMap encode_tma_desc_cached(
     std::array<uint64_t, 16> desc;
     bool valid = false;
   };
-  thread_local std::array<CacheEntry, CACHE_SIZE> cache{};
+  thread_local std::vector<CacheEntry> cache(CACHE_SIZE);
 
   size_t slot = hash_tma_desc_key(key) & (CACHE_SIZE - 1);
   CacheEntry &entry = cache[slot];
