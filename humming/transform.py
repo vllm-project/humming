@@ -63,6 +63,7 @@ def prepare_layer_config(
     device: int | torch.device | None = None,
     tensors: dict[str, torch.Tensor] | None = None,
     allow_inplace: bool = False,
+    use_flat_weight: bool | None = None,
 ) -> LayerConfig:
     info = DeviceInfo(device)
     sm_version = info.sm_version
@@ -129,6 +130,7 @@ def prepare_layer_config(
         weight_scale_2_type=weight_scale_2_type,
         has_zero_point=weight_schema.has_zero_point,
         is_fp_zero_point=weight_schema.is_fp_zero_point,
+        use_flat_weight=use_flat_weight,
     )
     config = LayerConfig(**config_kwargs)
     if config.use_fused_e8m0_scale and tensors is not None:
@@ -447,7 +449,12 @@ def transform_humming_weight(
         a_dtype,
         dtypes.IntegerType(num_bits=a_dtype.num_bits, is_signed=False),
     )
-    if has_matching_integer_operands or use_ldmatrix_dequant:
+    has_integer_operands = a_dtype.is_integer_type and b_dtype.is_integer_type
+    # Same-width integer MMA and all flat integer layouts consume two's-complement codes.
+    should_store_signed_codes = (
+        has_matching_integer_operands or use_ldmatrix_dequant or (use_flat_weight and has_integer_operands)
+    )
+    if should_store_signed_codes:
         # Humming stores integer weights as offset-binary codes.
         if not packed:
             weight = ops.pack_weight(weight, b_dtype.num_bits)
@@ -460,7 +467,7 @@ def transform_humming_weight(
         packed = True
 
     if use_raw_weight or use_flat_weight or a_dtype.num_bits == b_dtype.num_bits:
-        if not use_ldmatrix_dequant and a_dtype.num_bits == 8 and b_dtype.num_bits < 8:
+        if use_raw_weight and a_dtype.num_bits == 8 and b_dtype.num_bits < 8:
             padded_shape_k = round_up(padded_shape_k, 128)
         if not packed:
             weight = ops.pack_weight(weight, b_dtype.num_bits)

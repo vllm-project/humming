@@ -48,7 +48,17 @@ public:
 
   CUDA_INLINE
   void transform_b(uint32_t buffer_id, uint32_t iter_id) {
-    if constexpr (Ctx::kUseLdmatrixDequant || (!kNativeMixed && std::is_same<ElementB, ElementQB>::value)) {
+    if constexpr (Ctx::kUseFlatInt2ToInt8Dequant) {
+      static_assert(!kHasZeroPoint);
+      static_assert(MmaShape::N == 8 && kPartMmaShapeK == 32 && sizeof(regs_b[0][0]) == 2 * sizeof(uint32_t));
+      uint32_t byte_index = ctx.lane_id() & 3u;
+      uint32_t *regs_b_cur = reinterpret_cast<uint32_t *>(regs_b[buffer_id]);
+      PRAGMA_UNROLL
+      for (uint32_t i = 0; i < WarpShape::N / 4; ++i) {
+        regs_b_cur[i] = unpack_flat_int2x4_to_int8x4(regs_b_cur[i], byte_index);
+      }
+      return;
+    } else if constexpr (Ctx::kUseLdmatrixDequant || (!kNativeMixed && std::is_same<ElementB, ElementQB>::value)) {
       return;
     } else if constexpr (kNativeMixed) {
       PRAGMA_UNROLL
@@ -112,7 +122,8 @@ public:
 
   template <class T = uint32_t>
   CUDA_INLINE T *regs_qb_as_ptr(uint32_t buffer_id) {
-    if constexpr (Ctx::kUseLdmatrixDequant || (!kNativeMixed && std::is_same<ElementB, ElementQB>::value)) {
+    if constexpr (Ctx::kUseLdmatrixDequant || Ctx::kUseFlatInt2ToInt8Dequant ||
+                  (!kNativeMixed && std::is_same<ElementB, ElementQB>::value)) {
       return reinterpret_cast<T *>(regs_b[buffer_id]);
     } else {
       return reinterpret_cast<T *>(regs_qb[buffer_id]);
