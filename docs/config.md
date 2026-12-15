@@ -152,6 +152,15 @@ Some preprocessing paths automatically extract a secondary scale, so the resulti
 
 The zero-point type and layout must match weight quantization and preprocessing. These options cannot be changed only at kernel invocation time.
 
+#### `weight_encoding`
+
+The stored format of the weights, which the kernel decodes into `b_dtype` codes: `none` (default, plain packed `b_dtype` weights), `prq2` or `prq3`. Dequantization, weight scales and MMA selection follow `b_dtype`; the encoding changes only the bits stored per weight and their layout.
+
+- `prq2` and `prq3` store `float4e2m1` weights as PRQ seeds at 2 and 3 bits per weight. They require FP16/BF16 activations, no zero point, and K divisible by 32 without padding.
+- The weight tensor holds each row's stored stream, `[E?, N, K * storage_bits / 32]` int32; scales are unchanged.
+
+See [weight_encoding.md](weight_encoding.md) for the formats and how to add an encoding.
+
 ### Preprocessing and Other Options
 
 #### `use_int_weight_scale`

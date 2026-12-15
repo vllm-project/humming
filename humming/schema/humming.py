@@ -5,7 +5,7 @@ import torch
 
 from humming import dtypes, ops
 from humming.config import InputQuantizationMode
-from humming.config.enum import WeightScale2Type, WeightScaleType
+from humming.config.enum import WeightEncoding, WeightScale2Type, WeightScaleType
 from humming.config.mma import (
     get_dtype_compatibility_error,
     get_mma_b_dtype,
@@ -13,6 +13,7 @@ from humming.config.mma import (
     uses_undocumented_fp_operand,
 )
 from humming.device import current_device
+from humming.encoding import get_weight_encoding
 from humming.schema.base import BaseInputSchema, BaseWeightSchema
 from humming.utils.weight import decode_e5m3_scale, dequantize_weight, quantize_weight
 
@@ -29,6 +30,7 @@ class HummingWeightSchema(BaseWeightSchema):
     has_zero_point: bool = False
     is_fp_zero_point: bool = False
     hadamard_block_size: int = 0
+    weight_encoding: WeightEncoding | str = WeightEncoding.NONE
 
     KWARGS_ALIAS: ClassVar[dict[str, list[str]]] = {
         "b_dtype": ["weight_dtype", "dtype"],
@@ -62,6 +64,7 @@ class HummingWeightSchema(BaseWeightSchema):
             self.weight_scale_2_type = WeightScale2Type(self.weight_scale_2_type)
         if self.weight_scale_2_type is None:
             self.weight_scale_2_type = WeightScale2Type.NONE
+        self.weight_encoding = WeightEncoding(self.weight_encoding)
         if self.weight_scale_2_type != WeightScale2Type.NONE:
             has_group_scale = self.weight_scale_type == WeightScaleType.GROUP
             has_channel_and_tensor_scale = (
@@ -82,6 +85,11 @@ class HummingWeightSchema(BaseWeightSchema):
             or self.weight_scale_2_type == WeightScale2Type.TENSOR
         )
 
+    @property
+    def weight_storage_bits(self) -> int:
+        spec = get_weight_encoding(self.weight_encoding)
+        return spec.storage_bits if spec else self.b_dtype.num_bits
+
     def get_tensors_attrs(
         self,
         shape_n: int,
@@ -91,7 +99,7 @@ class HummingWeightSchema(BaseWeightSchema):
         has_bias: bool = False,
         stack_size: int = 1,
     ) -> dict[str, dict[str, Any]]:
-        num_bits = self.b_dtype.num_bits
+        num_bits = self.weight_storage_bits
         group_size = self.weight_scale_group_size or shape_k
 
         scale_torch_dtype = param_dtype
@@ -188,7 +196,7 @@ class HummingWeightSchema(BaseWeightSchema):
         return tensor_meta
 
     def infer_shape(self, tensors: dict[str, torch.Tensor]) -> tuple[int, int, int | None, bool]:
-        num_bits = self.b_dtype.num_bits
+        num_bits = self.weight_storage_bits
         shape_n = tensors["weight"].size(-2)
         shape_k = tensors["weight"].size(-1) * 32 // num_bits
         has_bias = "bias" in tensors
@@ -265,13 +273,17 @@ class HummingWeightSchema(BaseWeightSchema):
             if self.bs_dtype == dtypes.float8e5m3:
                 weight_scale = decode_e5m3_scale(weight_scale)
             weight_scale_2 = tensors.get("weight_scale_2")
+        weight = tensors["weight"]
+        spec = get_weight_encoding(self.weight_encoding)
+        if spec:
+            weight = spec.decode_codes(weight).to(torch.int32)
         tensor = dequantize_weight(
-            tensors["weight"],
+            weight,
             weight_scale=weight_scale,
             zero_point=zero_point,
             weight_scale_2=weight_scale_2,
             dtype=self.b_dtype,
-            packed=True,
+            packed=spec is None,
         )
         if self.hadamard_block_size > 1:
             from humming import ops

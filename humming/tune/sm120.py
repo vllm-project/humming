@@ -368,9 +368,9 @@ class Sm120Heuristics(Sm89Heuristics):
 
         can_narrow_mixed_tile = layer_config.shape_n % 128 == 0 and layer_config.shape_k % 128 == 0
         if is_mixed_mxmma and block_n > 128 and can_narrow_mixed_tile:
-            weight_tile_bytes = block_n * layer_config.shape_k * layer_config.b_dtype.num_bits // 8
+            weight_tile_bytes = block_n * layer_config.shape_k * layer_config.weight_storage_bits // 8
             resident_ctas = config.get("num_sms", current_device.sm_count)
-            weight_bytes = layer_config.shape_n * layer_config.shape_k * layer_config.b_dtype.num_bits // 8
+            weight_bytes = layer_config.shape_n * layer_config.shape_k * layer_config.weight_storage_bits // 8
             has_large_expert_weights = 2 * weight_bytes > current_device.l2_cache_size
             if has_large_expert_weights and weight_tile_bytes * resident_ctas > current_device.l2_cache_size:
                 base_configs.append(base_config | {"block_shape": (block_m, 128, 128)})
@@ -440,7 +440,9 @@ class Sm120Heuristics(Sm89Heuristics):
                     has_repeated_weights = m_tiles >= 2 * layer_config.num_experts
                     has_wider_n = block_n > base_configs[0]["block_shape"][1]
                     if has_repeated_weights and has_wider_n:
-                        weight_tile_bytes = block_n * layer_config.shape_k * layer_config.b_dtype.num_bits / 8
+                        weight_tile_bytes = (
+                            block_n * layer_config.shape_k * layer_config.weight_storage_bits / 8
+                        )
                         resident_ctas = candidate.get("num_sms", current_device.sm_count)
                         resident_ctas *= candidate.get("num_ctas_per_sm", 1)
                         if weight_tile_bytes * resident_ctas > current_device.l2_cache_size:
@@ -468,7 +470,7 @@ class Sm120Heuristics(Sm89Heuristics):
             block_m, block_n, _ = config["block_shape"]
             if is_mixed_mxmma and block_n < raster_block_n:
                 block_m, block_n = raster_block_m, raster_block_n
-            weight_tile_bytes = block_n * layer_config.shape_k * layer_config.b_dtype.num_bits // 8
+            weight_tile_bytes = block_n * layer_config.shape_k * layer_config.weight_storage_bits // 8
             num_sms = config.get("num_sms", current_device.sm_count)
             # Keep adjacent M tiles close when concurrent weight reads exceed L2 capacity.
             if weight_tile_bytes * num_sms > current_device.l2_cache_size:
@@ -483,7 +485,7 @@ class Sm120Heuristics(Sm89Heuristics):
         resident_ctas *= config.get("num_ctas_per_sm", 1)
         concurrent_experts = 1 + resident_ctas * layer_config.num_experts / (m_tiles * n_tiles)
         concurrent_experts = min(layer_config.num_experts, concurrent_experts)
-        weight_bytes = layer_config.shape_n * layer_config.shape_k * layer_config.b_dtype.num_bits / 8
+        weight_bytes = layer_config.shape_n * layer_config.shape_k * layer_config.weight_storage_bits / 8
         return concurrent_experts * weight_bytes
 
     @classmethod

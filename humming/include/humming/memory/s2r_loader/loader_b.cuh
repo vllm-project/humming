@@ -1,5 +1,6 @@
 #pragma once
 
+#include <humming/encoding/decoder.cuh>
 #include <humming/utils/all.cuh>
 
 
@@ -17,15 +18,18 @@ private:
   static constexpr bool kIsWarpHalfGroup = WarpShape::N == ElementA::kBits * 2;
   static constexpr bool kLoadHalfGroup = ElementQB::kBits % 2 == 0 && kIsWarpHalfGroup && !Ctx::kUsePackedKLayout;
   static constexpr uint32_t TRUE_N_WARPS = kIsWarpHalfGroup ? N_WARPS / 2 : N_WARPS;
-  static constexpr uint32_t kSmemStride = BlockShape::N * Ctx::kPartMmaShapeK * ElementQB::kBits / 32 / 4 * (Ctx::kUsePackedKLayout ? 2 : 1);
+  static constexpr uint32_t kSmemStride = BlockShape::N * Ctx::kPartMmaShapeK * Ctx::kWeightStorageBits / 32 / 4 * (Ctx::kUsePackedKLayout ? 2 : 1);
   static constexpr uint32_t kNumIntsPerThread = ElementQB::kBits / (kLoadHalfGroup ? 2 : 1);
   using LoadType = typename LoadTypeChooser<kNumIntsPerThread * 4>::Type;
   static constexpr uint32_t kLoadIters = kNumIntsPerThread / (sizeof(LoadType) / 4);
 
+  static constexpr bool kIsEncodedWeight = Ctx::kWeightEncoding != WeightEncoding::NONE;
+  using Decoder = WeightDecoder<Ctx::kWeightEncoding>;
+
   static constexpr bool kHasDynamicWarpGroup = Ctx::kUseUmma && N_WARPS > 4;
   static constexpr bool kUseCachedDefaultAddr =
       !kHasDynamicWarpGroup && !Ctx::kUseLdmatrixDequant && !Ctx::kUseRawWeight &&
-      !Ctx::kUseFlatWeight && !Ctx::kUsePackedKLayout && !Ctx::kUseWgmmaSs;
+      !Ctx::kUseFlatWeight && !Ctx::kUsePackedKLayout && !Ctx::kUseWgmmaSs && !kIsEncodedWeight;
   static constexpr bool kUseCachedPackedKAddr =
       !Ctx::kUseLdmatrixDequant && !Ctx::kUseRawWeight && !Ctx::kUseFlatWeight &&
       Ctx::kUsePackedKLayout && !Ctx::kUseWgmmaSs;
@@ -46,6 +50,35 @@ private:
     uint32_t smem_start_idx = idx * kLoadIters;
     uint32_t elem_offset = kLoadHalfGroup ? (smem_start_idx * 2 + (warp_id % 2) * kLoadIters) : smem_start_idx;
     return elem_offset * sizeof(LoadType);
+  }
+
+  // Encoded weights: each lane loads its Decoder::kLaneBytes of every weight block (half of
+  // them for a half group) and expands them into the plain ElementQB words.
+  CUDA_INLINE
+  void load_encoded(uint32_t stage_id, uint32_t *regs_ptr, uint32_t iter_id) {
+    static_assert(ElementA::kBits == 16 && Decoder::kStorageBits == Ctx::kWeightStorageBits);
+    constexpr uint32_t warp_weight_blocks = MAX(WarpShape::N / (ElementA::kBits * 4), 1);
+    constexpr uint32_t kBlockBytes = Ctx::kWeightStorageBits * 128;
+    constexpr uint32_t kLoadBytes = kLoadHalfGroup ? Decoder::kLaneBytes / 2 : Decoder::kLaneBytes;
+    using EncodedLoadType = typename LoadTypeChooser<kLoadBytes>::Type;
+    constexpr uint32_t kLoads = kLoadBytes / sizeof(EncodedLoadType);
+
+    uint32_t n_warp_id = kIsWarpHalfGroup ? ctx.n_warp_id() / 2 : ctx.n_warp_id();
+    uint32_t block = warp_weight_blocks * n_warp_id;
+    if constexpr (K_WARPS > 1) block += TRUE_N_WARPS * warp_weight_blocks * Ctx::kWarpIters * ctx.k_warp_id();
+    uint32_t offset = block * kBlockBytes + Decoder::lane_byte_offset(ctx.lane_id());
+    if constexpr (kLoadHalfGroup) offset += ctx.warp_id() % 2 * kLoadBytes;
+    const uint32_t base_addr = ctx.smem_stage_b_addr(stage_id) + offset + iter_id * kSmemStride * sizeof(int4);
+
+    PRAGMA_UNROLL
+    for (uint32_t i = 0; i < warp_weight_blocks; i++) {
+      EncodedLoadType units[kLoads];
+      PRAGMA_UNROLL
+      for (uint32_t j = 0; j < kLoads; j++) {
+        units[j] = ld_shared_val<EncodedLoadType>(base_addr + i * kBlockBytes + j * sizeof(EncodedLoadType));
+      }
+      Decoder::template decode<kNumIntsPerThread>(reinterpret_cast<const uint32_t *>(units), regs_ptr + i * kNumIntsPerThread, ctx.lane_id());
+    }
   }
 
 public:
@@ -146,6 +179,7 @@ public:
     if constexpr (Ctx::kUseLdmatrixDequant) return load_dequant(stage_id, regs_ptr, iter_id);
     if constexpr (Ctx::kUseRawWeight || Ctx::kUseFlatWeight) return load_native(stage_id, regs_ptr, iter_id);
     if constexpr (Ctx::kUsePackedKLayout) return load_packed_k(stage_id, regs_ptr, iter_id);
+    if constexpr (kIsEncodedWeight) return load_encoded(stage_id, regs_ptr, iter_id);
 
     constexpr uint32_t warp_weight_blocks = MAX(WarpShape::N / (ElementA::kBits * 4), 1);
     constexpr uint32_t stride = kLoadHalfGroup ? (64 * kLoadIters) : (32 * kLoadIters);

@@ -39,7 +39,7 @@ def _stage_storage_bytes(
 ) -> int:
     block_m, block_n, block_k = block_shape
     a_bits = layer_config.a_dtype.num_bits
-    b_bits = layer_config.b_dtype.num_bits
+    b_bits = layer_config.weight_storage_bits
     bs_bits = (layer_config.bs_dtype or layer_config.c_dtype).num_bits
 
     has_input_scale = layer_config.has_input_scale
