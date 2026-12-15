@@ -465,6 +465,16 @@ def test_sm8x_expert_padding_and_large_m_table(int_heuristics, activation, weigh
         assert matches[0]["block_shape"][0] == (64 if m < boundary else 128)
 
 
+@pytest.mark.parametrize("experts", [32, 128, 512])
+def test_sm8x_moe_padding_at_the_second_tile(int_heuristics, experts):
+    layer = _int_layer(int_heuristics, n=1536, k=768, num_experts=experts)
+    gemm = GemmType.GROUPED_CONTIGUOUS
+    # One extra row in total should not be charged to every expert.
+    for extra, expected_m in ((0, 64), (1, 64), (experts, 48), (2 * experts, 48)):
+        config = int_heuristics.get_config(layer, 64 * experts + extra, gemm_type=gemm)
+        assert config["block_shape"][0] == expected_m
+
+
 def test_sm8x_moe_uses_shared_tile_estimates(int_heuristics, monkeypatch):
     layer = _int_layer(int_heuristics, n=1536, k=2048, num_experts=128)
     for skew, expected in ((0.0, 48), (1.0, 32)):

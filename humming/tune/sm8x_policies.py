@@ -40,9 +40,17 @@ def select_sm8x_int_block_m(problem: TuningProblem, max_block_m: int) -> int:
     sizes = [size for size in (16, 32, 48, 64) if size < max_block_m]
     sizes.append(max_block_m)
 
-    # As in select_sm90_block_m, charge 32 rows of fixed work per tile.
-    # The shared estimator accounts for expert skew and empty experts.
-    return min(sizes, key=lambda size: problem.estimate_num_blocks_m(size) * (size + 32))
+    def tile_cost(size: int) -> int:
+        tiles = problem.estimate_num_blocks_m(size)
+        # With balanced routing, one extra row per expert needs a second
+        # tile on every expert. Uniform sampling can smooth out this step.
+        extra_rows = problem.shape_m - size * experts
+        if problem.expert_probability_cv == 0 and extra_rows > 0:
+            tiles = max(tiles, experts + min(extra_rows, experts))
+        # As in select_sm90_block_m, charge 32 rows of fixed work per tile.
+        return tiles * (size + 32)
+
+    return min(sizes, key=tile_cost)
 
 
 def _is_nested(tile: int, group: int) -> bool:
