@@ -279,16 +279,18 @@ inline ProcessInputShape process_input_shape(
   return shape;
 }
 
+inline ScalarType process_input_output_dtype(const ProcessInputKernelData &data) {
+  bool quantized = data.quant_mode != InputQuantizationMode::Disabled;
+  return dtype_id_to_tensor_dtype(quantized ? data.target_dtype_id : data.source_dtype_id);
+}
+
 inline void check_process_input_output(
     const ProcessInputKernelData &data,
     const Tensor &inputs,
     const ProcessInputShape &shape,
     const Tensor &outputs) {
   int64_t columns = data.hidden_size / data.output_packing;
-  ScalarType dtype = dtype_id_to_tensor_dtype(data.source_dtype_id);
-  if (data.quant_mode != InputQuantizationMode::Disabled)
-    dtype = dtype_id_to_tensor_dtype(data.target_dtype_id);
-  check_process_input_tensor(outputs, "outputs", inputs.get_device(), dtype);
+  check_process_input_tensor(outputs, "outputs", inputs.get_device(), process_input_output_dtype(data));
   if (data.layout == 0) {
     ASSERT_CHECK(outputs.dim() == inputs.dim(), "invalid output rank");
     for (int64_t dimension = 0; dimension + 1 < inputs.dim(); dimension++)
@@ -305,7 +307,8 @@ inline std::optional<Tensor> prepare_process_input_group_scales(
     const ProcessInputKernelData &data,
     const Tensor &inputs,
     const ProcessInputShape &shape,
-    std::optional<Tensor> scales) {
+    std::optional<Tensor> scales,
+    bool allocate) {
   bool used = has_dynamic_group_scale(data.quant_mode);
   if (!used) {
     ASSERT_CHECK(!scales.has_value(), "group_scales is not used by quant_mode");
@@ -321,6 +324,7 @@ inline std::optional<Tensor> prepare_process_input_group_scales(
     columns = shape.group_scale_stride;
   }
   ScalarType dtype = packed_scales ? ScalarType::Int : dtype_id_to_tensor_dtype(data.group_scale_dtype_id);
+  if (allocate) scales = torch_empty({rows, columns}, dtype, inputs.device());
   ASSERT_CHECK(scales.has_value(), "group_scales must be allocated by prepare_process_input");
   check_process_input_tensor(*scales, "group_scales", inputs.get_device(), dtype);
   ASSERT_CHECK(scales->dim() == 2 && scales->size(0) == rows && scales->size(1) == columns, "invalid group_scales shape");
@@ -331,7 +335,8 @@ inline std::optional<Tensor> prepare_process_input_token_scales(
     const ProcessInputKernelData &data,
     const Tensor &inputs,
     const ProcessInputShape &shape,
-    std::optional<Tensor> scales) {
+    std::optional<Tensor> scales,
+    bool allocate) {
   bool static_scale = has_static_tensor_scale(data.quant_mode);
   bool dynamic_scale = has_dynamic_token_scale(data.quant_mode);
   if (!static_scale && !dynamic_scale) {
@@ -339,6 +344,12 @@ inline std::optional<Tensor> prepare_process_input_token_scales(
     return std::nullopt;
   }
   int64_t elements = static_scale ? 1 : shape.num_output_rows;
+  if (allocate && dynamic_scale) {
+    Tensor storage = torch_empty({CEIL_DIV(elements, 4) * 4}, ScalarType::Float, inputs.device());
+    Tensor narrowed = torch_narrow(storage, 0, 0, elements);
+    scales = data.use_m_major_input_scale ? torch_view_shape(narrowed, {1, elements})
+                                          : torch_view_shape(narrowed, {elements, 1});
+  }
   ASSERT_CHECK(scales.has_value(), "token_scales must be allocated by prepare_process_input");
   check_process_input_tensor(*scales, "token_scales", inputs.get_device(), ScalarType::Float);
   ASSERT_CHECK(scales->numel() == elements, "invalid token_scales size");
@@ -488,10 +499,13 @@ inline int64_t process_input_config_index(IntArrayRef configs, int64_t rows) {
   ASSERT_CHECK(false, "no process-input kernel covers M=", rows);
 }
 
-inline void launch_process_input_impl(
+using ProcessInputResult = std::tuple<Tensor, std::optional<Tensor>, std::optional<Tensor>>;
+
+// Allocates outputs and scales when outputs is not given.
+inline ProcessInputResult launch_process_input_impl(
     Tensor configs_tensor,
     Tensor inputs,
-    Tensor outputs,
+    std::optional<Tensor> maybe_outputs,
     std::optional<Tensor> group_scales,
     std::optional<Tensor> token_scales,
     std::optional<Tensor> expert_tokens,
@@ -508,6 +522,13 @@ inline void launch_process_input_impl(
   bool has_base_kernel = false;
   ProcessInputKernelData base = find_process_input_kernel_data(configs[2], context, base_kernel, has_base_kernel);
   check_process_input_tensor(inputs, "inputs", inputs.get_device(), dtype_id_to_tensor_dtype(base.source_dtype_id));
+  bool allocate = !maybe_outputs.has_value();
+  if (allocate) {
+    int64_t rows = base.layout == 4 && scatter_idx.has_value() ? scatter_idx->numel() : inputs.size(0);
+    int64_t columns = base.hidden_size / base.output_packing;
+    maybe_outputs = torch_empty({rows, columns}, process_input_output_dtype(base), inputs.device());
+  }
+  Tensor outputs = *maybe_outputs;
   bool has_aliased_storage = inputs.numel() > 0 && outputs.numel() > 0 && inputs.data_ptr() == outputs.data_ptr();
   if (is_inplace || has_aliased_storage) {
     ASSERT_CHECK(base.quant_mode == InputQuantizationMode::Disabled, "inplace does not support quantization");
@@ -533,10 +554,11 @@ inline void launch_process_input_impl(
     ASSERT_CHECK(num_valid_tokens->numel() == 1, "num_valid_tokens must contain one element");
   }
   check_process_input_output(primary, inputs, shape, outputs);
-  group_scales = prepare_process_input_group_scales(primary, inputs, shape, group_scales);
-  token_scales = prepare_process_input_token_scales(primary, inputs, shape, token_scales);
+  group_scales = prepare_process_input_group_scales(primary, inputs, shape, group_scales, allocate);
+  token_scales = prepare_process_input_token_scales(primary, inputs, shape, token_scales, allocate);
+  ProcessInputResult result{outputs, group_scales, token_scales};
 
-  if (shape.num_work_rows == 0) return;
+  if (shape.num_work_rows == 0) return result;
 
   void *public_group_scales = group_scales.has_value() ? group_scales->data_ptr() : nullptr;
   void *public_token_scales = token_scales.has_value() ? token_scales->data_ptr() : nullptr;
@@ -575,6 +597,7 @@ inline void launch_process_input_impl(
           expert_tokens, scatter_idx, num_valid_tokens, shape);
     }
   }
+  return result;
 }
 
 inline void launch_process_input(
@@ -590,6 +613,16 @@ inline void launch_process_input(
     launch_process_input_impl(
         configs_tensor, inputs, outputs, group_scales, token_scales, expert_tokens, scatter_idx, num_valid_tokens, false);
   }
+}
+
+inline ProcessInputResult launch_process_input_alloc(
+    Tensor configs_tensor,
+    Tensor inputs,
+    std::optional<Tensor> expert_tokens,
+    std::optional<Tensor> scatter_idx,
+    std::optional<Tensor> num_valid_tokens) {
+  return launch_process_input_impl(
+      configs_tensor, inputs, std::nullopt, std::nullopt, std::nullopt, expert_tokens, scatter_idx, num_valid_tokens, false);
 }
 
 inline void launch_process_input_inplace(
