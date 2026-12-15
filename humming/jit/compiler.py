@@ -82,7 +82,7 @@ class Compiler:
                 if cached_dir == dirname and now - cached_at < _CUH_MTIME_TTL_SECONDS:
                     return cached_snapshot
         data = {}
-        for filename in sorted(glob.glob(f"{dirname}/**/*.cuh", recursive=True)):
+        for filename in sorted(glob.glob(f"{glob.escape(dirname)}/**/*.cuh", recursive=True)):
             data[filename] = os.stat(filename).st_mtime
         snapshot = json.dumps(data, ensure_ascii=False)
         with _CUH_MTIME_LOCK:
