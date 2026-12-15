@@ -143,8 +143,10 @@ public:
   void load_legacy_swizzled_128B(uint32_t smem_addr, uint32_t stage_id) {
     static_assert(BlockShape::K * ElementA::kBits >= 1024);
     uint32_t thread_id = get_async_load_thread_id();
-    uint32_t smem_uint = offsetof(SharedStorage, stages) + stage_id * Ctx::kStageStride;
-    uint32_t smem_base = smem_uint / 128 % 8;
+    (void)stage_id;
+    static_assert(alignof(typename SharedStorage::StageStorage) >= 1024);
+    static_assert(sizeof(typename SharedStorage::StageStorage) % 1024 == 0);
+    constexpr uint32_t smem_base = 0;
 
     PRAGMA_UNROLL
     for (uint32_t i = 0; i < kLoadIters; i++) {
@@ -177,8 +179,10 @@ public:
   void load_legacy_swizzled_64B(uint32_t smem_addr, uint32_t stage_id) {
     static_assert(BlockShape::K * ElementA::kBits == 512);
     uint32_t thread_id = get_async_load_thread_id();
-    uint32_t smem_uint = offsetof(SharedStorage, stages) + stage_id * Ctx::kStageStride;
-    uint32_t smem_base = smem_uint / 128 % 4;
+    (void)stage_id;
+    static_assert(alignof(typename SharedStorage::StageStorage) >= 1024);
+    static_assert(sizeof(typename SharedStorage::StageStorage) % 1024 == 0);
+    constexpr uint32_t smem_base = 0;
 
     PRAGMA_UNROLL
     for (uint32_t i = 0; i < kLoadIters; i++) {

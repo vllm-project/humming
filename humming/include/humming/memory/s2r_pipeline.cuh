@@ -74,46 +74,56 @@ public:
   }
 
   template <bool kIsFirst = false>
+  CUDA_INLINE void load_stage_iter_direct(uint32_t target_stage, uint32_t iter_id) {
+    load_stage_iter_data_direct(target_stage, iter_id);
+    load_stage_iter_scales_direct<kIsFirst>(target_stage, iter_id);
+  }
+
+  CUDA_INLINE void load_stage_iter_data_direct(uint32_t target_stage, uint32_t iter_id) {
+    uint32_t buffer_id = iter_id % 2;
+    if constexpr (!Ctx::kUseWgmmaSs)
+      loader_b.load(target_stage, mma.regs_qb_as_ptr(buffer_id), iter_id);
+    if constexpr (!kUseWgmma && !Ctx::kUseUmma)
+      loader_a.load(target_stage, mma.regs_a_as_ptr(buffer_id), iter_id);
+  }
+
+  template <bool kIsFirst = false>
+  CUDA_INLINE void load_stage_iter_scales_direct(uint32_t target_stage, uint32_t iter_id) {
+    uint32_t buffer_id = iter_id % 2;
+    uint32_t k_iter_id = Ctx::kUsePackedKLayout ? 0 : iter_id;
+    uint32_t bs_iter_id = Ctx::kUsePackedKLayout && Ctx::kUseFusedE8m0Scale ? iter_id : k_iter_id;
+
+    if constexpr (USE_PPU && !kUseMxmma && kIsGroupOrBlockWeightScale)
+      loader_bs.load(target_stage, mma.arith.regs_bs_as_ptr(buffer_id), bs_iter_id);
+    if constexpr (kUseMxmma) {
+      if constexpr (kIsGroupInputScale)
+        loader_as.load_sf(target_stage, mma.regs_sfa_as_ptr(buffer_id), k_iter_id);
+      if constexpr (kIsGroupOrBlockWeightScale)
+        loader_bs.load_sf(target_stage, mma.regs_sfb_as_ptr(buffer_id), k_iter_id);
+    } else if constexpr (!Ctx::kUseBlockScaledMma) {
+      if constexpr (kIsGroupInputScale && !Ctx::kWgmmaUseLateAS)
+        loader_as.load(target_stage, mma.arith.regs_as_as_ptr(buffer_id), k_iter_id);
+      if constexpr (!USE_PPU && kIsGroupOrBlockWeightScale)
+        loader_bs.load(target_stage, mma.arith.regs_bs_as_ptr(buffer_id), bs_iter_id);
+    }
+    if constexpr (kHasZeroPoint && (kIsGroupOrBlockWeightScale || kIsFirst)) {
+      loader_bzp.load(target_stage, mma.arith.regs_zp_as_ptr(buffer_id), k_iter_id);
+    }
+  }
+
+  template <bool kIsFirst = false>
   CUDA_INLINE void load_stage_iter(uint32_t stage_id, uint32_t iter_id) {
     load_stage_iter_data(stage_id, iter_id);
     load_stage_iter_scales<kIsFirst>(stage_id, iter_id);
   }
 
   CUDA_INLINE void load_stage_iter_data(uint32_t stage_id, uint32_t iter_id) {
-    stage_id = get_fragment_stage(stage_id, iter_id);
-    iter_id = iter_id % Ctx::kWarpIters;
-    uint32_t buffer_id = iter_id % 2;
-
-    if constexpr (!Ctx::kUseWgmmaSs)
-      loader_b.load(stage_id, mma.regs_qb_as_ptr(buffer_id), iter_id);
-    if constexpr (!kUseWgmma && !Ctx::kUseUmma)
-      loader_a.load(stage_id, mma.regs_a_as_ptr(buffer_id), iter_id);
+    load_stage_iter_data_direct(get_fragment_stage(stage_id, iter_id), iter_id % Ctx::kWarpIters);
   }
 
   template <bool kIsFirst = false>
   CUDA_INLINE void load_stage_iter_scales(uint32_t stage_id, uint32_t iter_id) {
-    stage_id = get_fragment_stage(stage_id, iter_id);
-    iter_id = iter_id % Ctx::kWarpIters;
-    uint32_t buffer_id = iter_id % 2;
-    uint32_t k_iter_id = Ctx::kUsePackedKLayout ? 0 : iter_id;
-    uint32_t bs_iter_id = Ctx::kUsePackedKLayout && Ctx::kUseFusedE8m0Scale ? iter_id : k_iter_id;
-
-    if constexpr (USE_PPU && !kUseMxmma && kIsGroupOrBlockWeightScale)
-      loader_bs.load(stage_id, mma.arith.regs_bs_as_ptr(buffer_id), bs_iter_id);
-    if constexpr (kUseMxmma) {
-      if constexpr (kIsGroupInputScale)
-        loader_as.load_sf(stage_id, mma.regs_sfa_as_ptr(buffer_id), k_iter_id);
-      if constexpr (kIsGroupOrBlockWeightScale)
-        loader_bs.load_sf(stage_id, mma.regs_sfb_as_ptr(buffer_id), k_iter_id);
-    } else if constexpr (!Ctx::kUseBlockScaledMma) {
-      if constexpr (kIsGroupInputScale && !Ctx::kWgmmaUseLateAS)
-        loader_as.load(stage_id, mma.arith.regs_as_as_ptr(buffer_id), k_iter_id);
-      if constexpr (!USE_PPU && kIsGroupOrBlockWeightScale)
-        loader_bs.load(stage_id, mma.arith.regs_bs_as_ptr(buffer_id), bs_iter_id);
-    }
-    if constexpr (kHasZeroPoint && (kIsGroupOrBlockWeightScale || kIsFirst)) {
-      loader_bzp.load(stage_id, mma.arith.regs_zp_as_ptr(buffer_id), k_iter_id);
-    }
+    load_stage_iter_scales_direct<kIsFirst>(get_fragment_stage(stage_id, iter_id), iter_id % Ctx::kWarpIters);
   }
 
   CUDA_INLINE void load_channel(uint32_t slice_id) {

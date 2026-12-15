@@ -13,6 +13,7 @@ class DataType:
     exponent_bits: int = 0
     mantissa_bits: int = 0
     dtype_str: str = dataclasses.field(init=False, repr=False, compare=False, default="")
+    _hash: int = dataclasses.field(init=False, repr=False, compare=False, default=0)
 
     def __post_init__(self):
         assert self.__class__ is not DataType
@@ -21,6 +22,7 @@ class DataType:
         # forward path, and tracing a dataclass integer field as a symbolic
         # int is not supported by Dynamo.
         self.dtype_str = self.to_str()
+        self._hash = hash(self.dtype_str)
 
     @classmethod
     def from_str(cls, s):
@@ -60,7 +62,7 @@ class DataType:
         raise NotImplementedError
 
     def __hash__(self):
-        return hash(str(self))
+        return self._hash
 
     def __eq__(self, other):
         return str(self) == str(other)

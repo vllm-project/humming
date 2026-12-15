@@ -224,12 +224,14 @@ public:
     init_mbarrier(ctx);
   }
 
-  template <bool kShouldAdvance = true, bool kIsFirst = false>
+  template <bool kShouldAdvance = true, bool kIsFirst = false, bool kWrapStage = true>
   CUDA_INLINE void load_stage(uint32_t stage_id, bool pred = true) {
     if constexpr (kUseContinuousRing) {
       if (!pred) return;
       stage_id = ring_stage;
-    } else stage_id = stage_id % kNumStages;
+    } else if constexpr (kWrapStage) {
+      stage_id = stage_id % kNumStages;
+    }
     auto &smem = ctx.smem;
     if constexpr (Ctx::kUseUmmaAsyncActivationLoads) {
       // All loading threads gather A/AS; only the elected TMA loading thread
@@ -479,6 +481,7 @@ private:
   static constexpr bool kHasBias = Ctx::kHasBias;
 
   static constexpr uint32_t kNumStages = Ctx::kNumStages;
+  static constexpr bool kPow2Stages = (kNumStages & (kNumStages - 1)) == 0;
   static constexpr uint32_t kMultiCastSizeA = Ctx::kMultiCastSizeA;
   static constexpr uint32_t kMultiCastSizeB = Ctx::kMultiCastSizeB;
   static constexpr uint32_t kMultiCastSize = kMultiCastSizeA * kMultiCastSizeB;
@@ -489,36 +492,71 @@ public:
       kIsChannelWeightScale2 || kHasBias;
 
   Ctx &ctx;
-  uint32_t phases[kNumStages + 2] = {0};
+  uint32_t phase_bits = 0;
 
 private:
   uint32_t ring_stage = 0;
   uint32_t ring_phase = 0;
+  uint32_t ring_step = 0;
 
 public:
+  CUDA_INLINE static uint32_t next_stage_id(uint32_t stage_id) {
+    if constexpr (kPow2Stages) {
+      return (stage_id + 1) & (kNumStages - 1);
+    } else {
+      return stage_id + 1 == kNumStages ? 0 : stage_id + 1;
+    }
+  }
+
+  CUDA_INLINE static uint32_t prev_stage_id(uint32_t stage_id) {
+    if constexpr (kPow2Stages) {
+      return (stage_id + kNumStages - 1) & (kNumStages - 1);
+    } else {
+      return stage_id == 0 ? (kNumStages - 1) : (stage_id - 1);
+    }
+  }
+
   CUDA_INLINE uint32_t get_stage_id(uint32_t stage_id) const {
-    if constexpr (kUseContinuousRing) return ring_stage;
-    else return stage_id;
+    if constexpr (kUseContinuousRing) {
+      if constexpr (kPow2Stages) return ring_step & (kNumStages - 1);
+      else return ring_stage;
+    } else {
+      return stage_id;
+    }
   }
 
   CUDA_INLINE
   ConsumerPipeline(Ctx &ctx) : ctx(ctx) {
   }
 
-  template <bool kIsFirst = false>
+  template <bool kIsFirst = false, bool kWrapStage = true>
   CUDA_INLINE void wait_stage(uint32_t stage_id) {
     if constexpr (kUseContinuousRing) {
-      const uint32_t next_stage = ring_stage + 1 == kNumStages ? 0 : ring_stage + 1;
-      const uint32_t wait_stage = kIsFirst ? ring_stage : next_stage;
-      const uint32_t wait_phase = ring_phase ^ (!kIsFirst && wait_stage == 0);
-      mbarrier_wait(&ctx.smem.load_mbar[wait_stage], wait_phase, "Humming consumer waiting for ring stage");
+      if constexpr (kPow2Stages) {
+        const uint32_t step = kIsFirst ? ring_step : (ring_step + 1);
+        const uint32_t wait_stage = step & (kNumStages - 1);
+        const uint32_t wait_phase = (step / kNumStages) & 1u;
+        mbarrier_wait(&ctx.smem.load_mbar[wait_stage], wait_phase, "Humming consumer waiting for ring stage");
+      } else {
+        const uint32_t next_stage = next_stage_id(ring_stage);
+        const uint32_t wait_stage = kIsFirst ? ring_stage : next_stage;
+        const uint32_t wait_phase = ring_phase ^ (!kIsFirst && wait_stage == 0);
+        mbarrier_wait(&ctx.smem.load_mbar[wait_stage], wait_phase, "Humming consumer waiting for ring stage");
+      }
       return;
     }
-    stage_id = kIsFirst ? kNumStages : (stage_id % kNumStages);
     if constexpr (kUseMBarrier) {
-      mbarrier_wait(&ctx.smem.load_mbar[stage_id], phases[stage_id], "Humming consumer waiting for load stage");
-      phases[stage_id] ^= 1;
+      static_assert(kNumStages + 2 <= 32);
+      if constexpr (kIsFirst) {
+        stage_id = kNumStages;
+      } else if constexpr (kWrapStage) {
+        stage_id = stage_id % kNumStages;
+      }
+      const uint32_t phase_bit = 1u << stage_id;
+      mbarrier_wait(&ctx.smem.load_mbar[stage_id], (phase_bits & phase_bit) != 0, "Humming consumer waiting for load stage");
+      phase_bits ^= phase_bit;
     } else {
+      (void)stage_id;
       if constexpr (kUseCpAsync) cp_async_wait_group<kNumStages - 2>();
       __syncthreads();
     }
@@ -527,12 +565,35 @@ public:
   CUDA_INLINE void wait_channel() {
     if constexpr (kHasChannelData) {
       if constexpr (kUseMBarrier) {
-        mbarrier_wait(&ctx.smem.load_mbar[kNumStages + 1], phases[kNumStages + 1], "Humming consumer waiting for channel data");
-        phases[kNumStages + 1] ^= 1;
+        static_assert(kNumStages + 2 <= 32);
+        constexpr uint32_t phase_bit = 1u << (kNumStages + 1);
+        mbarrier_wait(&ctx.smem.load_mbar[kNumStages + 1], (phase_bits & phase_bit) != 0, "Humming consumer waiting for channel data");
+        phase_bits ^= phase_bit;
       } else {
         if constexpr (kUseCpAsync) cp_async_wait_group<0>();
         __syncthreads();
       }
+    }
+  }
+
+  CUDA_INLINE void arrive_stage(uint32_t stage_id, uint32_t next_stage) {
+    auto &smem = ctx.smem;
+    mbarrier_arrive(&smem.math_mbar[stage_id]);
+    if constexpr (kMultiCastSize > 1) {
+      if (ctx.cluster_rank() >= 1) {
+        void *aa = __cluster_map_shared_rank(&smem.math_mbar[stage_id], 0);
+        mbarrier_arrive<true>(aa);
+      }
+    }
+    if constexpr (kUseContinuousRing) {
+      if constexpr (kPow2Stages) {
+        ++ring_step;
+      } else {
+        ring_stage = next_stage;
+        if (next_stage == 0) ring_phase ^= 1;
+      }
+    } else {
+      (void)next_stage;
     }
   }
 
@@ -549,9 +610,13 @@ public:
       }
     }
     if constexpr (kUseContinuousRing) {
-      if (stage_id < kNumStages && ++ring_stage == kNumStages) {
-        ring_stage = 0;
-        ring_phase ^= 1;
+      if (stage_id < kNumStages) {
+        if constexpr (kPow2Stages) {
+          ++ring_step;
+        } else if (++ring_stage == kNumStages) {
+          ring_stage = 0;
+          ring_phase ^= 1;
+        }
       }
     }
   }

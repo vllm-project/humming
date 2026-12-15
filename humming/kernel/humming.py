@@ -512,6 +512,13 @@ class HummingKernel(KernelRuntime, LayerConfig, ComputeConfig, TuningConfig):
         )
         if register_error is not None:
             raise ValueError(register_error)
+        is_fp8_mma = (
+            self.mma_type == MmaType.MMA
+            and self.a_dtype.is_floating_point_type
+            and self.a_dtype.num_bits == 8
+        )
+        if is_fp8_mma:
+            assert self.warp_shape[0] % 16 == 0, "FP8 MMA requires warp_m divisible by 16"
         if self.use_block_scaled_mma:
             assert not self.use_f16_accum, "block-scaled layers require FP32 accumulation"
             expected_mma = MmaType.MXMMA if self.sm_version // 10 == 12 else MmaType.UMMA
