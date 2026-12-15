@@ -1,4 +1,5 @@
 import importlib.util
+import multiprocessing
 import os
 import shutil
 import subprocess
@@ -856,6 +857,35 @@ def test_nvrtc_worker_pool_reaps_idle_workers():
         assert not zero_pool._idle
     finally:
         zero_pool.shutdown()
+
+
+@pytest.mark.skipif("fork" not in multiprocessing.get_all_start_methods(), reason="requires fork")
+@pytest.mark.parametrize("lock_name", ("_CUH_MTIME_LOCK", "_FILE_HASH_LOCK", "_NEXT_WORKER_ID_LOCK"))
+def test_compiler_locks_reset_after_fork(tmp_path, lock_name):
+    source = tmp_path / "helper.cpp"
+    source.write_text("native source\n")
+
+    def use_compiler_state():
+        if lock_name == "_CUH_MTIME_LOCK":
+            Compiler.cuh_last_update_time()
+        elif lock_name == "_FILE_HASH_LOCK":
+            compiler_module._get_cached_file_hash(source)
+        else:
+            compiler_module._allocate_worker_id()
+
+    process = multiprocessing.get_context("fork").Process(target=use_compiler_state)
+    # A lock held at fork stays locked in the child unless the fork handler resets it.
+    with getattr(compiler_module, lock_name):
+        process.start()
+        try:
+            process.join(timeout=5.0)
+            assert not process.is_alive(), f"child blocked on inherited {lock_name}"
+            assert process.exitcode == 0
+        finally:
+            if process.is_alive():
+                process.terminate()
+                process.join(timeout=5.0)
+            process.close()
 
 
 def test_nvrtc_split_flags_for_ptxas():
