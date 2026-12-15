@@ -155,11 +155,24 @@ def fit_sm8x_int_candidate(problem: TuningProblem, candidate: ScheduleCandidate)
     warps = math.prod(candidate.block_shape) // math.prod(candidate.warp_shape)
     target_ctas = 2 if warps < _TARGET_WARPS_PER_SM else 1
     stages = _pipeline_limit(problem, candidate)
+    layer, device = problem.layer_config, problem.device
+    block_m, block_n, block_k = candidate.block_shape
+
+    # A sparse decode grid may not have enough work for a full pipeline
+    # on every SM. Bound prefetch by the average Stream-K slice length.
+    slice_iters = None
+    if block_m == 16 and problem.gemm_type == GemmType.DENSE and device.num_sms:
+        tiles = ceil_div(problem.shape_m, block_m) * (layer.shape_n // block_n)
+        if tiles < device.num_sms:
+            if candidate.use_stream_k:
+                slice_iters = tiles * (layer.shape_k // block_k) // device.num_sms
+                stages = min(stages, max(2, slice_iters))
+            else:
+                target_ctas = 1
+
     # Skip depths that cannot fit even the raw operands. StageStorage
     # starts on a 1 KiB boundary, so even one extra byte of group scales
     # requires the next aligned size. The analyzer checks the full layout.
-    layer, device = problem.layer_config, problem.device
-    block_m, block_n, block_k = candidate.block_shape
     stage_bytes = block_k * (block_m * layer.a_dtype.num_bits + block_n * layer.b_dtype.num_bits) // 8
     if layer.input_scale_group_size or layer.weight_scale_group_size:
         stage_bytes = round_up(stage_bytes + 1, 1024)
@@ -170,13 +183,8 @@ def fit_sm8x_int_candidate(problem: TuningProblem, candidate: ScheduleCandidate)
             analysis = analyze_candidate(problem, trial)
             if not analysis.legal:
                 continue
-            # On a sparse decode grid two CTAs may not have enough K
-            # iterations per split to fill even one pipeline each.
-            if ctas > 1 and block_m == 16 and device.num_sms and problem.gemm_type == GemmType.DENSE:
-                work = analysis.num_output_tiles * (layer.shape_k // block_k)
-                can_split = candidate.use_stream_k and work >= device.num_sms * ctas * depth
-                if analysis.num_output_tiles < device.num_sms and not can_split:
-                    break
+            if ctas > 1 and slice_iters is not None and slice_iters < ctas * depth:
+                break
             return analysis
     return None
 
@@ -331,8 +339,13 @@ def _build_group_scale(ctx: _IntMmaTiles) -> None:
     )
 
     if ctx.is_dense and ctx.tiles_n128 < ctx.num_sms:
-        if 2 * ctx.tiles_n128 < ctx.num_sms and tile_k == 128 and layer.shape_k % 256 == 0:
-            ctx.add("split_k", (block_m, 64, 256), (block_m, 16, 128))
+        if 2 * ctx.tiles_n128 < ctx.num_sms and tile_k == 128:
+            # Narrow N for grid coverage. Keep eight warps even if K
+            # cannot fit two whole groups by partitioning M instead.
+            if layer.shape_k % (2 * tile_k) == 0:
+                ctx.add("split_k", (block_m, 64, 2 * tile_k), (block_m, 16, tile_k))
+            else:
+                ctx.add("split_m", (block_m, 64, tile_k), (block_m // 2, 16, tile_k))
         elif block_m >= 64 and not _has_dual_scales(layer) and (ctx.has_same_width or ctx.b_bits > 4):
             large_m, warp_m = ctx.get_large_m_tile()
             ctx.add("reuse_m", (large_m, 64, 128), (warp_m, 16, 128))
@@ -443,7 +456,8 @@ def _select_tile(ctx: _IntMmaTiles, fitted: list[CandidateAnalysis]) -> Candidat
         tile for tile in resident if 2 * tile.num_output_tiles >= ctx.num_sms * tile.candidate.num_ctas_per_sm
     ]
     if not covered and ctx.has_groups and not ctx.problem.use_batch_invariant:
-        return max(resident, key=lambda tile: tile.candidate.block_shape[2])
+        # For equal K work, prefer more independent output tiles.
+        return max(resident, key=lambda tile: (tile.candidate.block_shape[2], tile.num_output_tiles))
     tiles = covered or resident
     if ctx.block_m == 16 and not ctx.problem.use_batch_invariant:
         return max(tiles, key=lambda tile: tile.candidate.num_stages > 2)

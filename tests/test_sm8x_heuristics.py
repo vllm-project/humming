@@ -396,9 +396,32 @@ def test_sm8x_sparse_grid_can_split_k_between_warps(monkeypatch, int_heuristics,
     assert sparse["block_shape"][2] > sparse["warp_shape"][2] == 128
     assert _resident_warps(sparse) >= 8
 
+    # An odd number of groups cannot be split along K. Exercise both
+    # a half wave and a grid where all candidates fall below half a wave.
+    for m, n in ((32, 4096), (48, 2048), (64, 2048)):
+        odd_groups = _int_layer(int_heuristics, activation, dtypes.uint3, n=n, k=1920)
+        config = int_heuristics.get_config(odd_groups, m)
+        assert config["block_shape"][1:] == (64, 128)
+        assert config["warp_shape"][0] < config["block_shape"][0]
+        assert config["warp_shape"][2] == 128
+        assert _resident_warps(config) >= 8
+
     monkeypatch.setattr(DeviceInfo, "sm_count", 16)
     full = int_heuristics.get_config(layer, 48)
     assert full["block_shape"][2] == full["warp_shape"][2] == 128
+
+
+@pytest.mark.parametrize("group", [0, 128])
+def test_sm8x_decode_limits_prefetch_to_stream_k_work(monkeypatch, int_heuristics, group):
+    monkeypatch.setattr(DeviceInfo, "sm_count", 96)
+    layer = _int_layer(int_heuristics, n=3072, k=1792, group=group)
+    short = int_heuristics.get_config(layer, 8)
+    long = int_heuristics.get_config(dataclasses.replace(layer, shape_k=4096), 8)
+    assert short["use_stream_k"] and long["use_stream_k"]
+    _, block_n, block_k = short["block_shape"]
+    iterations = (layer.shape_n // block_n) * (layer.shape_k // block_k)
+    assert short["num_stages"] <= iterations // short["num_sms"]
+    assert long["num_stages"] > short["num_stages"]
 
 
 def test_sm8x_ungrouped_pipeline_limits_live_fragments(monkeypatch, int_heuristics):
