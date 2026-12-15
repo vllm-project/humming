@@ -1032,8 +1032,8 @@ def test_launcher_tma_cache_handles_shape_and_non_contiguous_inputs():
     from humming.device import current_device
     from humming.layer import HummingLayer
 
-    if current_device.sm_version < 90:
-        pytest.skip("TMA requires SM90+")
+    if current_device.sm_version != 90:
+        pytest.skip("the tuning config below uses WGMMA, which is SM90-only")
 
     torch.manual_seed(0)
     layer = HummingLayer(
