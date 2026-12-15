@@ -53,6 +53,8 @@ private:
       kIsChannelWeightScale2 || kHasBias;
 
   static constexpr uint32_t kNumStages = Ctx::kNumStages;
+  // Load threads that store expanded scale codes arrive on the stage barriers themselves.
+  static constexpr uint32_t kNumScaleStoreArrivals = Ctx::kExpandWeightScaleCodes ? kNumLoadThreads : 0;
 
   template <bool kIsFirst = false>
   static constexpr uint2 get_stage_load_bytes() {
@@ -72,7 +74,7 @@ private:
 
     if constexpr (kIsGroupWeightScale || kIsBlockWeightScale) {
       if constexpr (kUseTmaBS) tma_load_bytes += SharedStorage::kStageBytesBS;
-      else legacy_load_bytes += SharedStorage::kStageBytesBS;
+      else if constexpr (!Ctx::kExpandWeightScaleCodes) legacy_load_bytes += SharedStorage::kStageBytesBS;
     }
 
     if constexpr (kHasZeroPoint && (kIsGroupWeightScale || kIsFirst)) {
@@ -198,11 +200,11 @@ public:
         if constexpr (Ctx::kUseUmmaAsyncActivationLoads) {
           constexpr uint32_t async_load_threads = Ctx::kUseUmmaSplitLoads ? (kNumLoadThreads - 32) : kNumLoadThreads;
           count = async_load_threads + (kIsGroupInputScale && kUseTmaAS ? 1 : 0);
-        } else count = Ctx::kUseUmmaCooperativeTma ? 2 : cp_async_thread_count + tma_thread_count;
+        } else count = Ctx::kUseUmmaCooperativeTma ? 2 : cp_async_thread_count + tma_thread_count + kNumScaleStoreArrivals;
       } else if (thread_id == kNumStages) {
         constexpr uint32_t cp_async_thread_count = kHasFirstStageCpAsyncMBarrier ? kNumLoadThreads : 0;
         constexpr uint32_t tma_thread_count = kHasFirstStageTmaMBarrier ? 1 : 0;
-        count = cp_async_thread_count + tma_thread_count;
+        count = cp_async_thread_count + tma_thread_count + kNumScaleStoreArrivals;
       } else if (thread_id == kNumStages + 1) {
         constexpr uint32_t cp_async_thread_count = kHasChannelCpAsyncMBarrier ? kNumLoadThreads : 0;
         constexpr uint32_t tma_thread_count = kHasChannelTmaMBarrier ? 1 : 0;
@@ -351,6 +353,10 @@ public:
     }
   }
 
+  CUDA_INLINE void flush_stage() {
+    loader_bs.flush();
+  }
+
   CUDA_INLINE void load_channel() {
     auto &smem = ctx.smem;
     uint64_t *channel_mbar_ptr = nullptr;
@@ -412,6 +418,7 @@ public:
   CUDA_INLINE void wait_stage(uint32_t stage_id, bool pred = true) {
     if (!pred) return;
     if constexpr (kUseContinuousRing) stage_id = ring_stage;
+    loader_bs.flush_before_wait(stage_id);
     const uint32_t phase = kUseContinuousRing ? ring_phase : get_phase(stage_id);
     mbarrier_wait(&ctx.smem.math_mbar[stage_id], phase, "Humming producer waiting for math stage");
     if constexpr (Ctx::kUseWarpSpec) ctx.sync_load_threads();
