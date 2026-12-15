@@ -1024,3 +1024,55 @@ def test_nvrtc_strip_unused_ptx_globals(tmp_path):
         )
         assert res_ptxas.returncode == 0, res_ptxas.stderr
         assert cubin_path.is_file() and cubin_path.stat().st_size > 0
+
+
+def test_get_optional_module_attr_matches_getattr(monkeypatch):
+    from types import SimpleNamespace
+
+    from humming.layer import _get_optional_module_attr
+
+    class StandardModule(torch.nn.Module):
+        def __init__(self):
+            super().__init__()
+            self.param = torch.nn.Parameter(torch.ones(2))
+            self.register_parameter("none_param", None)
+            self.register_buffer("buf", torch.zeros(2))
+            self.register_buffer("none_buf", None)
+            self.sub = torch.nn.Identity()
+            self.plain = 42
+
+        @property
+        def computed(self):
+            return "prop-value"
+
+    class CustomGetAttrModule(torch.nn.Module):
+        def __getattr__(self, name):
+            if name == "lazy_scale":
+                return "lazy-value"
+            return super().__getattr__(name)
+
+    class CustomGetAttributeModule(torch.nn.Module):
+        def __getattribute__(self, name):
+            if name == "intercepted":
+                return "intercepted-value"
+            return super().__getattribute__(name)
+
+    mod = StandardModule()
+    for name in ("param", "none_param", "buf", "none_buf", "sub", "plain", "computed", "missing"):
+        assert _get_optional_module_attr(mod, name) is getattr(mod, name, None)
+
+    custom_getattr = CustomGetAttrModule()
+    assert _get_optional_module_attr(custom_getattr, "lazy_scale") == "lazy-value"
+    assert _get_optional_module_attr(custom_getattr, "missing") is None
+
+    custom_getattribute = CustomGetAttributeModule()
+    assert _get_optional_module_attr(custom_getattribute, "intercepted") == "intercepted-value"
+    assert _get_optional_module_attr(custom_getattribute, "missing") is None
+
+    duck = SimpleNamespace(weight_scale="duck-scale")
+    assert _get_optional_module_attr(duck, "weight_scale") == "duck-scale"
+    assert _get_optional_module_attr(duck, "missing") is None
+
+    monkeypatch.setattr(torch.compiler, "is_compiling", lambda: True)
+    assert _get_optional_module_attr(mod, "param") is mod.param
+    assert _get_optional_module_attr(mod, "missing") is None
