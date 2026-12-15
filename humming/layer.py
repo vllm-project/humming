@@ -23,27 +23,6 @@ from humming.transform import (
 from humming.tune import get_heuristics_config
 
 
-def _get_optional_module_attr(module: torch.nn.Module, name: str) -> Any:
-    """Read an optional parameter, buffer, or attribute without AttributeError."""
-    if (
-        torch.compiler.is_compiling()
-        or getattr(type(module), "__getattr__", None) is not torch.nn.Module.__getattr__
-        or type(module).__getattribute__ is not object.__getattribute__
-    ):
-        return getattr(module, name, None)
-    if name in module._parameters:
-        return module._parameters[name]
-    if name in module._buffers:
-        return module._buffers[name]
-    if name in module.__dict__:
-        return module.__dict__[name]
-    if name in module._modules:
-        return module._modules[name]
-    if hasattr(type(module), name):
-        return getattr(module, name, None)
-    return None
-
-
 @dataclasses.dataclass(kw_only=True, unsafe_hash=True)
 class HummingLayerMeta(LayerConfig):
     sublayer_name: str = ""
@@ -307,17 +286,17 @@ class HummingLayerMethod:
     ):
         meta = cls._get_meta(layer, sublayer_name)
         if input_scale is None:
-            input_scale = _get_optional_module_attr(layer, meta.input_scale_name)
+            input_scale = getattr(layer, meta.input_scale_name, None)
         if input_scale_2 is None:
-            input_scale_2 = _get_optional_module_attr(layer, meta.input_scale_2_name)
+            input_scale_2 = getattr(layer, meta.input_scale_2_name, None)
         return humming_forward(
             meta,
             inputs=inputs,
             weight=getattr(layer, meta.weight_name),
-            weight_scale=_get_optional_module_attr(layer, meta.weight_scale_name),
-            zero_point=_get_optional_module_attr(layer, meta.zero_point_name),
-            bias=_get_optional_module_attr(layer, meta.bias_name),
-            weight_scale_2=_get_optional_module_attr(layer, meta.weight_scale_2_name),
+            weight_scale=getattr(layer, meta.weight_scale_name, None),
+            zero_point=getattr(layer, meta.zero_point_name, None),
+            bias=getattr(layer, meta.bias_name, None),
+            weight_scale_2=getattr(layer, meta.weight_scale_2_name, None),
             outputs=outputs,
             input_scale=input_scale,
             input_scale_2=input_scale_2,
@@ -325,7 +304,7 @@ class HummingLayerMethod:
             expert_ids=expert_ids,
             num_tokens_padded=num_tokens_padded,
             expert_layout=expert_layout,
-            locks=_get_optional_module_attr(layer, "locks"),
+            locks=getattr(layer, "locks", None),
             top_k=top_k,
             valid_shape_m=valid_shape_m,
             compute_config=compute_config,
@@ -717,17 +696,17 @@ class HummingLayer(torch.nn.Module):
     ) -> torch.Tensor:
         assert self.humming_config is not None, "call transform() before forward()"
         if input_scale is None:
-            input_scale = _get_optional_module_attr(self, "input_scale")
+            input_scale = getattr(self, "input_scale", None)
         if input_scale_2 is None:
-            input_scale_2 = _get_optional_module_attr(self, "input_scale_2")
+            input_scale_2 = getattr(self, "input_scale_2", None)
         return humming_forward(
             self.humming_config,
             inputs=inputs,
             weight=self.weight,
-            weight_scale=_get_optional_module_attr(self, "weight_scale"),
-            zero_point=_get_optional_module_attr(self, "zero_point"),
-            bias=_get_optional_module_attr(self, "bias"),
-            weight_scale_2=_get_optional_module_attr(self, "weight_scale_2"),
+            weight_scale=getattr(self, "weight_scale", None),
+            zero_point=getattr(self, "zero_point", None),
+            bias=getattr(self, "bias", None),
+            weight_scale_2=getattr(self, "weight_scale_2", None),
             outputs=outputs,
             input_scale=input_scale,
             input_scale_2=input_scale_2,
