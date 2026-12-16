@@ -30,12 +30,15 @@ class DeviceContextGuard {
 public:
   explicit DeviceContextGuard(int64_t dev) {
     check_curesult(cuDeviceGet(&device_, dev), "cuDeviceGet");
-    CUcontext current_context;
+    CUcontext current_context = nullptr;
     check_curesult(cuCtxGetCurrent(&current_context), "cuCtxGetCurrent");
     if (current_context != nullptr) {
       CUdevice current_device;
       check_curesult(cuCtxGetDevice(&current_device), "cuCtxGetDevice");
-      if (current_device == device_) return;
+      if (current_device == device_) {
+        context_ = current_context;
+        return;
+      }
     }
     check_curesult(cuDevicePrimaryCtxRetain(&context_, device_), "cuDevicePrimaryCtxRetain");
     check_curesult(cuCtxPushCurrent(context_), "cuCtxPushCurrent");
@@ -49,17 +52,13 @@ public:
     cuDevicePrimaryCtxRelease(device_);
   }
 
+  CUcontext context() const { return context_; }
+
 private:
   CUdevice device_;
-  CUcontext context_;
+  CUcontext context_ = nullptr;
   bool active_ = false;
 };
-
-inline CUcontext get_current_context() {
-  CUcontext context;
-  check_curesult(cuCtxGetCurrent(&context), "cuCtxGetCurrent");
-  return context;
-}
 
 inline CUstream get_current_cuda_stream(int64_t dev) {
 #if USE_TORCH_STABLE_API
@@ -149,6 +148,7 @@ struct KernelData {
   uint32_t output_tile_rows;
   uint32_t output_tile_columns;
   uint32_t num_stream_k_locks_per_tile;
+  uint32_t stream_k_merge_divisor;
   uint32_t multi_cast_size_a;
   uint32_t multi_cast_size_b;
   uint32_t gemm_type_id;
@@ -186,9 +186,11 @@ struct KernelData {
   bool use_block_scaled_mma;
 };
 
+template <class Metadata>
 struct LoadedKernel {
   CUmodule module;
   CUfunction func;
+  Metadata metadata;
 };
 
 struct KernelLaunchData {

@@ -1,8 +1,8 @@
 import math
 
 from humming import dtypes
-from humming.config import GemmType, MmaType, TuningConfig
-from humming.config.mma import get_default_mma_type, get_register_budget_error
+from humming.config import GemmType, MmaType
+from humming.config.mma import get_default_mma_type
 from humming.device import current_device
 from humming.tune.raster import get_moe_raster_group_m
 from humming.tune.sm8x import Sm89Heuristics
@@ -31,15 +31,27 @@ class Sm120Heuristics(Sm89Heuristics):
         return layer_config.shape_n >= 4096 and shape_m <= 32
 
     @classmethod
+    def _prefers_warp_spec(cls, layer_config, use_f16_accum: bool, use_batch_invariant: bool) -> bool:
+        if use_batch_invariant:
+            return False
+        a = layer_config.a_dtype
+        is_fp8_or_fp4 = a.is_floating_point_type and a.num_bits <= 8 and not layer_config.use_fused_e8m0_scale
+        is_wna16 = a.is_floating_point_type and a.num_bits == 16 and not use_f16_accum
+        return is_fp8_or_fp4 or is_wna16
+
+    @classmethod
     def _fit_dense_block_m_to_grid(
         cls,
-        block_shape: tuple[int, int],
+        block_shape: tuple[int, int, int],
+        warp_shape: tuple[int, int, int],
         layer_config,
         shape_m: int,
         gemm_type: GemmType,
         num_ctas_per_sm: int,
+        use_f16_accum: bool = False,
+        use_batch_invariant: bool = False,
     ) -> int:
-        block_shape_m, block_shape_n = block_shape
+        block_shape_m, block_shape_n, block_shape_k = block_shape
         mma_type = get_default_mma_type(layer_config)
         unsupported = gemm_type != GemmType.DENSE or mma_type not in (MmaType.MMA, MmaType.MXMMA)
         unsuitable_m = block_shape_m <= 16 or shape_m <= block_shape_m <= 32
@@ -60,6 +72,15 @@ class Sm120Heuristics(Sm89Heuristics):
             for candidate in range(16, block_shape_m, 16)
             if num_blocks_n * math.ceil(shape_m / candidate) >= target_grid_blocks
             and math.ceil(shape_m / candidate) <= max_num_blocks_m
+            and cls._fit_dense_warp_shape(
+                layer_config,
+                (candidate, block_shape_n, block_shape_k),
+                warp_shape,
+                num_ctas_per_sm,
+                use_f16_accum=use_f16_accum,
+                use_batch_invariant=use_batch_invariant,
+            )
+            is not None
         ]
         return min(
             candidates,
@@ -133,18 +154,16 @@ class Sm120Heuristics(Sm89Heuristics):
 
         a = layer_config.a_dtype
         is_wna16 = a.is_floating_point_type and a.num_bits == 16 and not use_f16_accum
-        if a.is_floating_point_type and a.num_bits <= 8 and not layer_config.use_fused_e8m0_scale:
+        if cls._prefers_warp_spec(layer_config, use_f16_accum, use_batch_invariant):
             config["use_tma"] = True
             config["use_warp_spec"] = cls._has_complete_warpgroups(config)
-        elif is_wna16:
-            config["use_tma"] = True
-            config["use_warp_spec"] = cls._has_complete_warpgroups(config)
-            config["num_stages"] = cls._fit_num_stages(
-                layer_config,
-                config,
-                gemm_type,
-                smem_reuse_mode="all_stages",
-            )
+            if is_wna16:
+                config["num_stages"] = cls._fit_num_stages(
+                    layer_config,
+                    config,
+                    gemm_type,
+                    smem_reuse_mode="all_stages",
+                )
 
         if gemm_type == GemmType.INDEXED:
             config["use_tma_a"] = False
@@ -536,13 +555,7 @@ class Sm120Heuristics(Sm89Heuristics):
             if register_demand + address_registers > register_budget:
                 return False
 
-        tuning_config = TuningConfig(
-            block_shape=config["block_shape"],
-            warp_shape=config["warp_shape"],
-            num_ctas_per_sm=config.get("num_ctas_per_sm", 1),
-            use_warp_spec=config.get("use_warp_spec", False),
-        )
-        if get_register_budget_error(layer_config, tuning_config):
+        if cls._get_register_budget_error(layer_config, config):
             return False
         for num_stages in range(config["num_stages"], 1, -1):
             smem = estimate_smem_size_layer(
@@ -745,8 +758,17 @@ class Sm120Heuristics(Sm89Heuristics):
             return
 
         block_m = max(block_m, 96)
-        config["block_shape"] = (block_m, 256, 64)
-        config["warp_shape"] = (block_m, 32, 64)
+        candidate_block_shape = (block_m, 256, 64)
+        candidate_warp_shape = (block_m, 32, 64)
+        if cls._get_register_budget_error(
+            layer_config,
+            config,
+            block_shape=candidate_block_shape,
+            warp_shape=candidate_warp_shape,
+        ):
+            return
+        config["block_shape"] = candidate_block_shape
+        config["warp_shape"] = candidate_warp_shape
         config["num_stages"] = 4 if num_blocks_nk >= current_device.sm_count * 3 else 2
 
     @classmethod
@@ -800,6 +822,9 @@ class Sm120Heuristics(Sm89Heuristics):
             candidate["use_warp_spec"] = False
             for key in [key for key in candidate if key.startswith("use_tma_")]:
                 candidate.pop(key)
+
+        if cls._get_register_budget_error(layer_config, candidate):
+            return
 
         max_stages = min(4, candidate["num_stages"])
         for num_stages in range(max_stages, 1, -1):

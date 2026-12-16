@@ -64,7 +64,11 @@ class Sm100MmaHeuristics(Sm80Heuristics):
                 warp_shape=candidate["warp_shape"],
                 output_chunk_rows=config["output_chunk_rows"],
             )
-            if num_warps <= 8 and smem_size * config["num_ctas_per_sm"] <= cls.max_smem_size:
+            if (
+                num_warps <= 8
+                and smem_size * config["num_ctas_per_sm"] <= cls.max_smem_size
+                and cls._get_register_budget_error(layer_config, candidate, mma_type=MmaType.MMA) is None
+            ):
                 return candidate
             return config
 
