@@ -5,6 +5,7 @@ import torch
 
 from humming import ops
 from humming.config import LayerConfig
+from humming.ops.compressed_scale import expand_weight_scale
 from humming.tune import get_heuristics_class
 
 
@@ -189,6 +190,10 @@ def humming_forward(
         )
         input_scale = group_scales if config.input_quant_mode.has_group_scale else token_scales
         input_scale_2 = token_scales if config.input_quant_mode.has_secondary_scale else None
+
+    if config.weight_scale_code_bits:
+        # Grouped layouts have no per-block expert ids, so every expert is expanded.
+        weight_scale = expand_weight_scale(config, weight_scale, expert_ids)
 
     return ops.humming_gemm(
         layer_config=config.to_str(),
