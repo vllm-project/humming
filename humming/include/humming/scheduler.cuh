@@ -2,6 +2,13 @@
 
 #include <humming/utils/all.cuh>
 
+// A Stream-K tail of at most 1/divisor of a wave joins the previous wave.
+__host__ __device__ constexpr uint32_t stream_k_merge_divisor(uint32_t sm_version, bool use_tma_c) {
+  if (sm_version == 89 && !use_tma_c) return 2;
+  if (sm_version >= 100 && sm_version < 110 && use_tma_c) return 1;
+  return 10;
+}
+
 template <class Ctx>
 class Scheduler {
 private:
@@ -104,13 +111,8 @@ public:
       uint32_t streamk_mn_blocks = mn_blocks;
       if (mn_blocks > kNumCtaGroups) {
         streamk_mn_blocks = mn_blocks % kNumCtaGroups;
-        bool should_merge_previous_wave = streamk_mn_blocks * 10 <= kNumCtaGroups;
-        if constexpr (Ctx::kSmVersion == 89 && !Ctx::kUseTmaC) {
-          should_merge_previous_wave = streamk_mn_blocks * 2 <= kNumCtaGroups;
-        } else if constexpr (Ctx::kSmVersion >= 100 && Ctx::kSmVersion < 110 && Ctx::kUseTmaC) {
-          should_merge_previous_wave = true;
-        }
-        if (streamk_mn_blocks && should_merge_previous_wave) streamk_mn_blocks += kNumCtaGroups;
+        constexpr uint32_t kMergeDivisor = stream_k_merge_divisor(Ctx::kSmVersion, Ctx::kUseTmaC);
+        if (streamk_mn_blocks && streamk_mn_blocks * kMergeDivisor <= kNumCtaGroups) streamk_mn_blocks += kNumCtaGroups;
       }
 
       dp_mn_iters = (mn_blocks - streamk_mn_blocks) / kNumCtaGroups;

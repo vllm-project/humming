@@ -3,6 +3,7 @@
 #include "./tma.h"
 #include "./torch_api.h"
 #include "./utils.h"
+#include <algorithm>
 #include <cuda.h>
 
 inline Tensor may_make_tensor_c(std::optional<Tensor> &c, const Tensor &a, KernelData &kernel_data, int64_t top_k) {
@@ -270,10 +271,12 @@ inline void check_tensor_locks(std::optional<Tensor> &tensor, KernelData &kernel
   check_tensor_common(tensor.value(), "locks", dev, ScalarType::Int);
   const uint32_t cluster_size = kernel_data.multi_cast_size_a * kernel_data.multi_cast_size_b * kernel_data.umma_cta_group_size;
   ASSERT_CHECK(cluster_size > 0, "cluster_size must be positive");
-  const uint32_t num_cta_groups = num_ctas / cluster_size;
-  // Wave merging in scheduler.cuh adds at most one full wave (num_cta_groups - 1 + num_cta_groups).
-  const uint64_t max_stream_k_cta_groups = num_cta_groups > 0 ? uint64_t(num_cta_groups) * 2 - 1 : 0;
-  const uint64_t max_stream_k_tiles = max_stream_k_cta_groups * cluster_size;
+  const uint32_t divisor = kernel_data.stream_k_merge_divisor;
+  ASSERT_CHECK(divisor > 0, "stream_k_merge_divisor must be positive");
+  // scheduler.cuh adds a tail of at most 1/divisor of a wave (and under one wave) to the Stream-K wave.
+  const uint64_t num_cta_groups = num_ctas / cluster_size;
+  const uint64_t max_tail_groups = num_cta_groups > 0 ? std::min<uint64_t>(num_cta_groups / divisor, num_cta_groups - 1) : 0;
+  const uint64_t max_stream_k_tiles = (num_cta_groups + max_tail_groups) * cluster_size;
   const uint64_t required_locks = max_stream_k_tiles * kernel_data.num_stream_k_locks_per_tile;
   ASSERT_CHECK(uint64_t(tensor->numel()) >= required_locks, "locks requires at least ", required_locks, " int32 elements, got ", tensor->numel());
 };

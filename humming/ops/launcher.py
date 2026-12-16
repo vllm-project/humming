@@ -1,6 +1,19 @@
 import torch
 
+from humming.device import DeviceInfo
 from humming.ops.utils import _prepare_output_arg, init_humming_launcher
+
+
+def get_stream_k_locks_numel(device: torch.device | int | None = None) -> int:
+    """Return an int32 lock count that covers every Stream-K kernel on `device`.
+
+    Kernels reset their locks before exiting, so kernels that run in order on
+    one stream can share a zeroed buffer of this size.
+    """
+    info = DeviceInfo(device)
+    # Stream-K CTAs are all resident and hold at most one lock per warp, and a
+    # merged tail adds less than one more wave.
+    return 2 * info.sm_count * (info.max_threads_per_sm // 32)
 
 
 def register_kernel(cubin_path: str) -> tuple[int, str]:
