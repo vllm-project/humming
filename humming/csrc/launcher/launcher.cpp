@@ -465,6 +465,9 @@ COMMON_TORCH_LIBRARY(humming, m) {
       "Tensor(b!)? group_scales, Tensor(c!)? token_scales, Tensor? expert_tokens, "
       "Tensor? scatter_idx, Tensor? num_valid_tokens) -> ()");
   m.def(
+      "launch_process_input.alloc(Tensor configs, Tensor inputs, Tensor? expert_tokens, "
+      "Tensor? scatter_idx, Tensor? num_valid_tokens) -> (Tensor, Tensor?, Tensor?)");
+  m.def(
       "launch_process_input.inplace(Tensor configs, Tensor(a!) inputs, "
       "Tensor? expert_tokens, Tensor? scatter_idx, Tensor? num_valid_tokens) -> ()");
 };
@@ -473,6 +476,7 @@ COMMON_TORCH_LIBRARY_IMPL(humming, CUDA, m) {
   m.impl("launch_kernel", COMMON_TORCH_BOX(&launch_kernel));
   m.impl("launch_process_input", COMMON_TORCH_BOX(&launch_process_input));
   m.impl("launch_process_input.inplace", COMMON_TORCH_BOX(&launch_process_input_inplace));
+  m.impl("launch_process_input.alloc", COMMON_TORCH_BOX(&launch_process_input_alloc));
   m.impl("launch_kernel.out", COMMON_TORCH_BOX(&launch_kernel_out));
 };
 

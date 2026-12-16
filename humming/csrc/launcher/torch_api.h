@@ -34,6 +34,9 @@ inline Tensor torch_view_shape(const Tensor tensor, IntArrayRef shape) {
 inline Tensor torch_contiguous(const Tensor tensor) {
   return torch::stable::contiguous(tensor);
 };
+inline Tensor torch_narrow(Tensor tensor, int64_t dim, int64_t start, int64_t length) {
+  return torch::stable::narrow(tensor, dim, start, length);
+};
 
 #else
 
@@ -64,6 +67,9 @@ inline Tensor torch_view_shape(const Tensor tensor, IntArrayRef shape) {
 };
 inline Tensor torch_contiguous(const Tensor tensor) {
   return tensor.contiguous();
+};
+inline Tensor torch_narrow(Tensor tensor, int64_t dim, int64_t start, int64_t length) {
+  return tensor.narrow(dim, start, length);
 };
 
 #endif
