@@ -37,8 +37,6 @@ def select_sm8x_int_block_m(problem: TuningProblem, max_block_m: int) -> int:
 
     if problem.shape_m <= 16 * experts:
         return 16
-    sizes = [size for size in (16, 32, 48, 64) if size < max_block_m]
-    sizes.append(max_block_m)
 
     def tile_cost(size: int) -> int:
         tiles = problem.estimate_num_blocks_m(size)
@@ -50,71 +48,23 @@ def select_sm8x_int_block_m(problem: TuningProblem, max_block_m: int) -> int:
         # As in select_sm90_block_m, charge 32 rows of fixed work per tile.
         return tiles * (size + 32)
 
+    sizes = [size for size in (16, 32, 48, 64) if size < max_block_m]
+    sizes.append(max_block_m)
     return min(sizes, key=tile_cost)
 
 
-def _is_nested(tile: int, group: int) -> bool:
-    return not group or tile % group == 0 or group % tile == 0
+def _tile_limit(extent: int, *groups: int) -> int:
+    """Largest power-of-two tile that divides the dimension and nests with each scale group."""
+    tile = extent & -extent
+    for group in groups:
+        # Either a tile spans whole groups or it must divide the group.
+        if group and tile % group:
+            tile = math.gcd(tile, group)
+    return tile
 
 
 def _has_dual_scales(layer: LayerConfig) -> bool:
     return layer.input_scale_group_size > 0 and layer.weight_scale_group_size > 0
-
-
-def _align_geometry(problem: TuningProblem, candidate: ScheduleCandidate) -> ScheduleCandidate | None:
-    layer = problem.layer_config
-    block_m, block_n, block_k = candidate.block_shape
-    warp_m, warp_n, warp_k = candidate.warp_shape
-    min_warp_k = 512 // layer.a_dtype.num_bits
-
-    # The block-scale loaders compute the CTA base and the warp offset
-    # independently. Their integer divisions compose only for nested tiles.
-    group_n = layer.weight_scale_group_size_n if layer.is_block_weight_scale else 0
-    while layer.shape_n % block_n or not _is_nested(block_n, group_n):
-        if block_n <= 64:
-            return None
-        block_n //= 2
-        if warp_n > layer.a_dtype.num_bits * 4:
-            warp_n //= 2
-    # The block-scale S2R loader requires groups of at least 64 columns.
-    if group_n and (group_n < 64 or group_n % warp_n):
-        return None
-
-    groups = (layer.input_scale_group_size, layer.weight_scale_group_size)
-    while layer.shape_k % block_k or not all(_is_nested(block_k, group) for group in groups):
-        if block_k <= min_warp_k:
-            return None
-        block_k //= 2
-    warp_k = block_k if problem.use_batch_invariant else min(warp_k, block_k)
-
-    # MMA converts the weight scale at a weight-group or warp boundary.
-    # A finer input group flushes the accumulator earlier and would use
-    # an uninitialized scale. End each warp before that can happen.
-    input_group, weight_group = groups
-    if layer.is_group_weight_scale and 0 < input_group < weight_group:
-        if input_group < min_warp_k:
-            raise ValueError(
-                f"input scale group {input_group} is smaller than the minimum warp K "
-                f"{min_warp_k} required for weight scale group {weight_group}"
-            )
-        warp_k = min(warp_k, input_group)
-        if problem.use_batch_invariant:
-            block_k = warp_k
-
-    # Shrinking N or K can leave only two warps in the CTA. Split M first
-    # to restore load parallelism without adding another K reduction.
-    warps = (block_m // warp_m) * (block_n // warp_n) * (block_k // warp_k)
-    if warps < 4:
-        if warp_m % 32 == 0:
-            warp_m //= 2
-        elif warp_n >= 32:
-            warp_n //= 2
-
-    block = block_m, block_n, block_k
-    warp = warp_m, warp_n, warp_k
-    if block == candidate.block_shape and warp == candidate.warp_shape:
-        return candidate
-    return replace(candidate, block_shape=block, warp_shape=warp)
 
 
 def _pipeline_limit(problem: TuningProblem, candidate: ScheduleCandidate) -> int:
@@ -204,18 +154,37 @@ class _IntMmaTiles:
         self.problem = problem
         self.fitted: dict[tuple[tuple[int, ...], tuple[int, ...], bool], CandidateAnalysis] = {}
         self.layer = problem.layer_config
-        num_sms = problem.device.num_sms
-        if num_sms is None:
-            raise ValueError("SM8x integer scheduling requires the SM count")
-        self.num_sms = num_sms
+        assert problem.device.num_sms is not None
+        self.num_sms = problem.device.num_sms
         self.is_dense = problem.gemm_type == GemmType.DENSE
         self.a_bits = self.layer.a_dtype.num_bits
         self.b_bits = self.layer.b_dtype.num_bits
         self.has_same_width = self.a_bits == self.b_bits
         self.needs_unpack = not self.has_same_width and not self.layer.use_ldmatrix_dequant
-        self.group_k = self.layer.input_scale_group_size or self.layer.weight_scale_group_size
+
+        # Block-scale offsets are relative to a CTA of at least 64 columns.
+        # A group must nest with a power-of-two CTA and cover whole warps.
+        group_n = self.layer.weight_scale_group_size_n if self.layer.is_block_weight_scale else 0
+        if group_n % 64:
+            raise ValueError(f"SM8x block scale N group {group_n} must be a multiple of 64")
+        self.max_block_n = _tile_limit(self.layer.shape_n, group_n)
+        input_group = self.layer.input_scale_group_size
+        weight_group = self.layer.weight_scale_group_size
+        self.max_block_k = _tile_limit(self.layer.shape_k, input_group, weight_group)
         self.min_k = 512 // self.a_bits
         self.wide_k = 2 * self.min_k
+
+        # A finer input group flushes before the weight scale is converted.
+        # End the warp at that boundary so both scales are ready.
+        self.max_warp_k = self.max_block_k
+        if self.layer.is_group_weight_scale and 0 < input_group < weight_group:
+            if input_group < self.min_k:
+                raise ValueError(
+                    f"input scale group {input_group} is smaller than the minimum warp K {self.min_k}"
+                )
+            self.max_warp_k = input_group
+
+        self.group_k = input_group or weight_group
         self.has_groups = self.group_k > 0
         self.fixed_k = self.wide_k if self.group_k >= self.wide_k else self.min_k
         # Warp K controls accumulation boundaries, even for split-K CTAs.
@@ -248,24 +217,43 @@ class _IntMmaTiles:
         *,
         use_stream_k: bool | None = None,
     ) -> None:
-        proposal = ScheduleCandidate(
-            candidate_id=name,
+        block_m, block_n, block_k = block
+        warp_m, warp_n, warp_k = warp
+        while block_n > self.max_block_n:
+            block_n //= 2
+            if warp_n > self.narrow_warp_n:
+                warp_n //= 2
+        block_k = min(block_k, self.max_block_k)
+        warp_k = min(warp_k, block_k, self.max_warp_k)
+
+        # Restore four loading warps after shrinking N or K. Prefer splitting
+        # M over adding another K reduction.
+        warps = (block_m // warp_m) * (block_n // warp_n) * (block_k // warp_k)
+        if warps < 4:
+            if warp_m % 32 == 0:
+                warp_m //= 2
+            elif warp_n >= 32:
+                warp_n //= 2
+
+        block = block_m, block_n, block_k
+        warp = warp_m, warp_n, warp_k
+        if use_stream_k is None:
+            use_stream_k = self.use_stream_k
+        # Alignment can map different proposals to the same tile.
+        key = (block, warp, use_stream_k)
+        if key in self.fitted:
+            return
+        candidate = ScheduleCandidate(
+            name,
+            block,
+            warp,
             mma_type=MmaType.MMA,
-            block_shape=block,
-            warp_shape=warp,
-            use_stream_k=self.use_stream_k if use_stream_k is None else use_stream_k,
+            use_stream_k=use_stream_k,
             use_f16_accum=self.problem.use_f16_accum,
         )
-        candidate = _align_geometry(self.problem, proposal)
-        if candidate is None:
-            return
-
-        # Alignment can map different proposals to the same tile.
-        key = (candidate.block_shape, candidate.warp_shape, candidate.use_stream_k)
-        if key not in self.fitted:
-            analysis = fit_sm8x_int_candidate(self.problem, candidate)
-            if analysis is not None:
-                self.fitted[key] = analysis
+        analysis = fit_sm8x_int_candidate(self.problem, candidate)
+        if analysis is not None:
+            self.fitted[key] = analysis
 
 
 def _build_batch_invariant(ctx: _IntMmaTiles) -> None:
@@ -463,15 +451,14 @@ def _select_tile(ctx: _IntMmaTiles, fitted: list[CandidateAnalysis]) -> Candidat
     covered = [
         tile for tile in resident if 2 * tile.num_output_tiles >= ctx.num_sms * tile.candidate.num_ctas_per_sm
     ]
-    if not covered and ctx.has_groups and not ctx.problem.use_batch_invariant:
-        # For equal K work, prefer more independent output tiles.
-        return max(resident, key=lambda tile: (tile.candidate.block_shape[2], tile.num_output_tiles))
     tiles = covered or resident
-    if ctx.block_m == 16 and not ctx.problem.use_batch_invariant:
-        return max(tiles, key=lambda tile: tile.candidate.num_stages > 2)
-
     if ctx.problem.use_batch_invariant:
         return _select_fixed_reduction(ctx, tiles)
+    if not covered and ctx.has_groups:
+        # For equal K work, prefer more independent output tiles.
+        return max(resident, key=lambda tile: (tile.candidate.block_shape[2], tile.num_output_tiles))
+    if ctx.block_m == 16:
+        return max(tiles, key=lambda tile: tile.candidate.num_stages > 2)
 
     if ctx.has_groups:
         # Independent CTAs can hide scale loads and short expert tails.
@@ -480,14 +467,13 @@ def _select_tile(ctx: _IntMmaTiles, fitted: list[CandidateAnalysis]) -> Candidat
             return max(tiles, key=lambda tile: tile.candidate.num_ctas_per_sm)
 
         # Only stages beyond the first two can prefetch across iterations.
-        def lookahead(tile: CandidateAnalysis) -> int:
+        def lookahead(tile: CandidateAnalysis) -> tuple[int, int]:
             candidate = tile.candidate
-            return (candidate.num_stages - 2) * candidate.num_ctas_per_sm
+            prefetch = (candidate.num_stages - 2) * candidate.num_ctas_per_sm
+            # Without prefetch, maximize output reuse within each CTA.
+            return prefetch, 0 if prefetch else math.prod(candidate.block_shape[:2])
 
-        best = max(tiles, key=lookahead)
-        if lookahead(best):
-            return best
-        return max(tiles, key=lambda tile: math.prod(tile.candidate.block_shape[:2]))
+        return max(tiles, key=lookahead)
 
     if not ctx.is_dense:
         return tiles[0]
@@ -524,26 +510,13 @@ def select_sm8x_int_schedule(problem: TuningProblem) -> TuningDecision:
         tile_k = ctx.fixed_k if problem.use_batch_invariant else ctx.min_k
         ctx.add("compact", (ctx.block_m, 64, tile_k), (ctx.block_m, ctx.narrow_warp_n, tile_k))
     if not ctx.fitted:
-        layer = problem.layer_config
-        raise ValueError(
-            f"no legal SM8x integer MMA tile for {layer.a_dtype}/{layer.b_dtype} "
-            f"shape={(problem.shape_m, layer.shape_n, layer.shape_k)}, "
-            f"input group={layer.input_scale_group_size}, "
-            f"weight groups (N,K)={(layer.weight_scale_group_size_n, layer.weight_scale_group_size)}"
-        )
+        raise ValueError(f"no legal SM8x integer MMA tile for {ctx.layer.a_dtype}/{ctx.layer.b_dtype}")
 
     fitted = list(ctx.fitted.values())
     best = fitted[0] if len(fitted) == 1 else _select_tile(ctx, fitted)
     selected = best.candidate
-    warps = best.num_math_threads // 32 * selected.num_ctas_per_sm
-    reason = (
-        f"{family}: {selected.candidate_id} block={selected.block_shape} warp={selected.warp_shape} "
-        f"stages={selected.num_stages} CTAs/SM={selected.num_ctas_per_sm} target warps/SM={warps} "
-        f"smem={best.smem_size}"
-    )
-    return TuningDecision(
-        problem=problem, family=family, selected=selected, considered=tuple(fitted), reason=reason
-    )
+    reason = f"{selected.candidate_id} fits {selected.num_ctas_per_sm} CTAs/SM at {best.smem_size} bytes/CTA"
+    return TuningDecision(problem, family, selected, tuple(fitted), reason)
 
 
 def finalize_sm8x_int_config(decision: TuningDecision) -> dict[str, Any]:

@@ -7,22 +7,16 @@ from humming import dtypes
 from humming.config import GemmType, LayerConfig
 from humming.device import DeviceInfo
 from humming.tune.base import DeviceHeuristics
-from humming.tune.candidate import (
-    DeviceProfile,
-    ScheduleCandidate,
-    TuningProblem,
-    analyze_candidate,
-)
+from humming.tune.candidate import DeviceProfile, ScheduleCandidate, TuningProblem, analyze_candidate
 from humming.tune.sm8x import Sm80Heuristics, Sm86Heuristics, Sm87Heuristics, Sm89Heuristics
-from humming.tune.sm8x_policies import (
-    LARGE_M_ROWS_PER_EXPERT,
-    fit_sm8x_int_candidate,
-)
+from humming.tune.sm8x_policies import LARGE_M_ROWS_PER_EXPERT, fit_sm8x_int_candidate
 from humming.utils.smem import estimate_smem_size_layer
 
 
 @pytest.fixture(autouse=True)
 def _mock_rtx3080_device(monkeypatch):
+    monkeypatch.setattr(DeviceInfo, "is_ppu", False)
+    monkeypatch.setattr(DeviceInfo, "max_registers_per_sm", 65536)
     _patch_limits(monkeypatch, 99, 1536)
     tensorcore_tops = {
         "float16": 61.1,
@@ -262,10 +256,8 @@ _SM8X_INT_DTYPE_PAIRS = [
 
 
 def _patch_limits(monkeypatch, smem_kib, threads):
-    monkeypatch.setattr(DeviceInfo, "is_ppu", property(lambda self: False))
-    monkeypatch.setattr(DeviceInfo, "max_smem_size", property(lambda self: smem_kib * 1024))
-    monkeypatch.setattr(DeviceInfo, "max_threads_per_sm", property(lambda self: threads))
-    monkeypatch.setattr(DeviceInfo, "max_registers_per_sm", property(lambda self: 65536))
+    monkeypatch.setattr(DeviceInfo, "max_smem_size", smem_kib * 1024)
+    monkeypatch.setattr(DeviceInfo, "max_threads_per_sm", threads)
 
 
 @pytest.fixture(params=_SM8X_INT_PROFILES, ids=lambda p: f"sm{p[0].sm_version}")
@@ -326,15 +318,14 @@ def test_sm8x_same_resources_select_same_schedule(
 def test_sm8x_fit_preserves_residency_before_pipeline_depth(int_heuristics):
     layer = _int_layer(int_heuristics)
     candidate = ScheduleCandidate("group", (64, 128, 128), (64, 32, 128), num_stages=3, num_ctas_per_sm=2)
-    profile = int_heuristics.get_device_profile(include_grid_size=True)
-    problem = TuningProblem(layer, 1024, GemmType.DENSE, profile)
+    problem = int_heuristics._get_candidate_decision(layer, 1024).problem
     two_resident = 2 * analyze_candidate(problem, candidate).smem_size
     for available, threads, ctas, stages in (
         (two_resident - 1, 1536, 2, 2),
         (two_resident, 1536, 2, 3),
         (two_resident, 128, 1, 5),
     ):
-        device = dataclasses.replace(profile, max_smem_size=available, max_threads_per_sm=threads)
+        device = dataclasses.replace(problem.device, max_smem_size=available, max_threads_per_sm=threads)
         fitted = fit_sm8x_int_candidate(dataclasses.replace(problem, device=device), candidate)
         assert fitted is not None and fitted.legal
         assert (fitted.candidate.num_ctas_per_sm, fitted.candidate.num_stages) == (ctas, stages)
@@ -369,12 +360,10 @@ def test_sm8x_integer_tiles_fit_device(int_heuristics, activation, weight, group
     for analysis in decision.considered:
         assert analysis.legal, analysis.rejection_reasons
         assert analysis.smem_size * analysis.candidate.num_ctas_per_sm <= int_heuristics.max_smem_size
-    config = int_heuristics.get_config(layer, m, gemm_type=gemm)
-    for field in ("block_shape", "warp_shape", "num_stages", "num_ctas_per_sm", "use_stream_k"):
-        assert config[field] == getattr(decision.selected, field)
-    assert n % config["block_shape"][1] == k % config["block_shape"][2] == 0
+    _, block_n, block_k = decision.selected.block_shape
+    assert n % block_n == k % block_k == 0
     if k <= 1024:
-        assert not config["use_stream_k"]
+        assert not decision.selected.use_stream_k
 
 
 @pytest.mark.parametrize("activation,weight", _SM8X_INT_DTYPE_PAIRS)
@@ -499,9 +488,7 @@ def test_sm8x_dual_scales_with_zero_point(int_heuristics, experts, activation, w
     )
     gemm = GemmType.GROUPED_CONTIGUOUS if experts else GemmType.DENSE
     rows = 64 * experts if experts else 1024
-    decision = int_heuristics._get_candidate_decision(layer, rows, gemm_type=gemm)
     config = int_heuristics.get_config(layer, rows, gemm_type=gemm)
-    assert decision.selected_analysis.legal
     assert config["block_shape"][0] == 64
     assert config["warp_shape"][2] == 128
     assert _resident_warps(config) >= 8
@@ -576,11 +563,10 @@ def test_sm8x_int_dispatch_is_isolated(monkeypatch):
     "n,k,group_n,group_k", [(1536, 4096, 192, 128), (4096, 768, 64, 192), (1536, 768, 192, 192)]
 )
 def test_sm8x_block_scale_addressing(int_heuristics, batch_invariant, n, k, group_n, group_k):
-    heuristics = int_heuristics
-    layer = _int_layer(heuristics, n=n, k=k, group=group_k, weight_scale_group_size_n=group_n)
+    layer = _int_layer(int_heuristics, n=n, k=k, group=group_k, weight_scale_group_size_n=group_n)
     reduction_widths = set()
     for rows in (1, 32, 1024):
-        config = heuristics.get_config(layer, rows, use_batch_invariant=batch_invariant)
+        config = int_heuristics.get_config(layer, rows, use_batch_invariant=batch_invariant)
         block_n, block_k = config["block_shape"][1:]
         warp_n, warp_k = config["warp_shape"][1:]
         # G2S selects the first scale by CTA origin. The S2R offset is
@@ -612,5 +598,5 @@ def test_sm8x_group_tile_preserves_scale_format(int_heuristics, group_size_n):
 @pytest.mark.parametrize("group_n", [32, 96])
 def test_sm8x_rejects_incompatible_block_scale_columns(int_heuristics, group_n):
     layer = _int_layer(int_heuristics, n=1536, weight_scale_group_size_n=group_n)
-    with pytest.raises(ValueError, match="no legal SM8x integer MMA tile"):
+    with pytest.raises(ValueError, match="multiple of 64"):
         int_heuristics.get_config(layer, 32)

@@ -15,11 +15,7 @@ from humming.utils.smem import estimate_smem_size_layer
 
 
 class _Sm8xIntHeuristics(DeviceHeuristics):
-    """SM8x integer MMA dispatch.
-
-    Set expert_probability_cv before generating cached configurations.
-    Use a TuningProblem with an explicit CV for per-distribution comparisons.
-    """
+    """Set expert_probability_cv before generating cached configurations."""
 
     @classmethod
     def _uses_sm8x_int_policy(cls, layer_config: LayerConfig) -> bool:
@@ -27,18 +23,6 @@ class _Sm8xIntHeuristics(DeviceHeuristics):
             80 <= cls.sm_version < 90
             and layer_config.a_dtype in (dtypes.int4, dtypes.int8)
             and not layer_config.use_fused_e8m0_scale
-        )
-
-    @classmethod
-    def get_device_profile(cls, *, include_grid_size: bool) -> DeviceProfile:
-        # Use the limits of the active device, including its visible SM count.
-        return DeviceProfile(
-            name=f"sm{cls.sm_version}",
-            sm_version=cls.sm_version,
-            num_sms=current_device.sm_count if include_grid_size else None,
-            max_smem_size=current_device.max_smem_size,
-            max_threads_per_sm=current_device.max_threads_per_sm,
-            max_registers_per_sm=current_device.max_registers_per_sm,
         )
 
     @classmethod
@@ -51,13 +35,19 @@ class _Sm8xIntHeuristics(DeviceHeuristics):
         gemm_type: GemmType = GemmType.DENSE,
         use_m_major_input_scale: bool = False,
     ) -> TuningDecision:
-        if not cls._uses_sm8x_int_policy(layer_config):
-            raise ValueError("decision traces are only available for SM8x integer MMA policies")
+        device = DeviceProfile(
+            name=f"sm{cls.sm_version}",
+            sm_version=cls.sm_version,
+            num_sms=current_device.sm_count,
+            max_smem_size=current_device.max_smem_size,
+            max_threads_per_sm=current_device.max_threads_per_sm,
+            max_registers_per_sm=current_device.max_registers_per_sm,
+        )
         problem = TuningProblem(
             layer_config=layer_config,
             shape_m=shape_m,
             gemm_type=gemm_type,
-            device=cls.get_device_profile(include_grid_size=True),
+            device=device,
             use_f16_accum=use_f16_accum,
             use_batch_invariant=use_batch_invariant,
             use_m_major_input_scale=use_m_major_input_scale,
@@ -76,14 +66,14 @@ class _Sm8xIntHeuristics(DeviceHeuristics):
     ):
         options = (use_f16_accum, use_batch_invariant, gemm_type, use_m_major_input_scale)
         configs = super().get_configs(layer_config, *options)
-        if gemm_type == GemmType.DENSE or use_batch_invariant or not cls._uses_sm8x_int_policy(layer_config):
+        has_experts = gemm_type != GemmType.DENSE and layer_config.num_experts > 0
+        if not has_experts or use_batch_invariant or not cls._uses_sm8x_int_policy(layer_config):
             return configs
+
         # The shared table represents (lower, upper] using the upper
         # sample. Keep the change in expert M reuse at its exact row,
         # even when it falls beyond the last sample.
         threshold = LARGE_M_ROWS_PER_EXPERT * layer_config.num_experts
-        if not threshold or threshold > configs[-1][1]:
-            return configs
         before = cls.get_config(layer_config, threshold - 1, *options)
         after = cls.get_config(layer_config, threshold, *options)
         if before == after:
