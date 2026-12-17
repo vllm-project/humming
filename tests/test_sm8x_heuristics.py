@@ -5,7 +5,7 @@ import pytest
 
 from humming import dtypes
 from humming.config import GemmType, LayerConfig
-from humming.device import DeviceInfo
+from humming.device import DeviceInfo, current_device
 from humming.tune.base import DeviceHeuristics
 from humming.tune.candidate import DeviceProfile, ScheduleCandidate, TuningProblem, analyze_candidate
 from humming.tune.sm8x import Sm80Heuristics, Sm86Heuristics, Sm87Heuristics, Sm89Heuristics
@@ -434,6 +434,17 @@ def test_sm8x_grouped_dense_avoids_partial_second_wave(monkeypatch, m, n, k, act
     assert decision.selected.warp_shape[2] == layer.weight_scale_group_size
 
 
+@pytest.mark.parametrize("group", [32, 64, 128])
+def test_sm8x_m_reuse_avoids_partial_second_wave(int_heuristics, group):
+    # Three M tiles nearly fill one wave. Narrowing N would require two.
+    n = ((current_device.sm_count - 1) // 3) * 128
+    layer = _int_layer(int_heuristics, weight=dtypes.uint6, n=n, group=group)
+    decision = int_heuristics._get_candidate_decision(layer, 176)
+    assert decision.selected_analysis.waves == 1
+    assert decision.selected_analysis.num_math_threads * decision.selected.num_ctas_per_sm >= 8 * 32
+    assert decision.selected.warp_shape[2] == max(64, group)
+
+
 def test_sm8x_sparse_stream_k_limits_splits(monkeypatch):
     monkeypatch.setattr(DeviceInfo, "sm_count", 82)
     layer = _int_layer(Sm86Heuristics, weight=dtypes.uint2, n=5120, k=1152, group=0)
@@ -468,8 +479,10 @@ def test_sm8x_partial_input_scale_group(int_heuristics):
 def test_sm8x_finer_weight_scale_bounds_promotions(int_heuristics, weight, group):
     layer = _int_layer(int_heuristics, weight=weight, group=group, input_scale_group_size=128)
     for invariant in (False, True):
-        config = int_heuristics.get_config(layer, 1024, use_batch_invariant=invariant)
-        warp_m, _, warp_k = config["warp_shape"]
+        decision = int_heuristics._get_candidate_decision(layer, 1024, use_batch_invariant=invariant)
+        expected_family = "sm8x_int_batch_invariant" if invariant else "sm8x_int_group_scale"
+        assert decision.family == expected_family
+        warp_m, _, warp_k = decision.selected.warp_shape
         assert warp_k == max(512 // layer.a_dtype.num_bits, group)
         if group < warp_k:
             assert warp_m <= 32

@@ -105,8 +105,10 @@ def _pipeline_limit(problem: TuningProblem, candidate: ScheduleCandidate) -> int
     if problem.use_batch_invariant and group_k < warp_k:
         return 2
     if candidate.use_stream_k:
-        # Tall, narrow tiles split short K slices across many CTAs.
-        return min(stages, 3) if candidate.block_shape[0] > candidate.block_shape[1] else stages
+        # Limit prefetch when a K split keeps at least 64 partial sums per lane.
+        block_m, block_n, block_k = candidate.block_shape
+        split_accumulators = block_k > warp_k and warp_m * warp_n >= 64 * 32
+        return min(stages, 3) if block_m > block_n or split_accumulators else stages
 
     # Small fragments leave space to prefetch even on short, direct K loops.
     if warp_m < 64 and not problem.use_batch_invariant and not dual_scales:
@@ -356,6 +358,16 @@ def _build_group_scale(ctx: _IntMmaTiles) -> None:
         elif block_m >= 64 and not _has_dual_scales(layer) and (ctx.has_same_width or ctx.b_bits > 4):
             large_m, warp_m = ctx.get_large_m_tile()
             ctx.add("reuse_m", (large_m, 64, 128), (warp_m, 16, 128))
+            # Trading N for a taller M tile can leave a partial second wave.
+            # Keep the original grid when it is closer to one full wave.
+            trades_n_for_m = large_m > block_m and ctx.max_block_n >= 128
+            narrow_tiles = ceil_div(ctx.problem.shape_m, large_m) * (layer.shape_n // 64)
+            idle = ctx.num_sms - ctx.tiles_n128
+            if trades_n_for_m and narrow_tiles - ctx.num_sms > idle:
+                # Split K when two warp tiles fit, otherwise split M.
+                block_k = min(128, ctx.max_block_k)
+                warp_m = block_m if tile_k < block_k else block_m // 2
+                ctx.add("keep_n", (block_m, 128, block_k), (warp_m, 32, tile_k))
             return
         else:
             ctx.add("compact", (block_m, 64, tile_k), (block_m, 16, tile_k))
@@ -513,7 +525,7 @@ def select_sm8x_int_schedule(problem: TuningProblem) -> TuningDecision:
     if ctx.block_m == 64 and _has_fine_weight_groups(ctx.layer):
         # Several weight groups share a single input scale. Split M to
         # bound live accumulators and write directly when the grid is full.
-        family = "sm8x_int_group_scale"
+        family = "sm8x_int_batch_invariant" if problem.use_batch_invariant else "sm8x_int_group_scale"
         ctx.add(
             "split_warp",
             (ctx.block_m, 128, ctx.min_k),
