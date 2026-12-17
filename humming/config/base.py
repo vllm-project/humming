@@ -59,8 +59,8 @@ class BaseHummingConfig:
 
     @classmethod
     def get_field_names(cls) -> list[str]:
-        """Return dataclass field names, including inherited fields."""
-        return [field.name for field in dataclasses.fields(cls)]
+        """Return the names of dataclass fields that describe the kernel, including inherited ones."""
+        return [field.name for field in dataclasses.fields(cls) if field.metadata.get("kernel", True)]
 
     def to_dict(self, cls: type["BaseHummingConfig"] | None = None) -> dict[str, Any]:
         """Return field values without converting or copying nested objects."""

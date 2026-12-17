@@ -1,5 +1,6 @@
 """MXFP4 W4A8 coverage with grouped FP8 inputs."""
 
+import dataclasses
 from types import SimpleNamespace
 
 import pytest
@@ -308,8 +309,9 @@ def _e8m0_range_weights(case: str):
     return codes, scales
 
 
+@pytest.mark.parametrize("use_compressed_scale", [False, True])
 @pytest.mark.parametrize(("case", "expected_scale_2"), E8M0_RANGE_CASES)
-def test_mxfp4_fused_e8m0_scale_range(case, expected_scale_2):
+def test_mxfp4_fused_e8m0_scale_range(case, expected_scale_2, use_compressed_scale):
     """Fused E8M0 scaling keeps only 11 binades below the largest scale of a
     tensor (or row). Neither a fused shard with larger scales nor N padding
     may push the other rows' blocks out of that range."""
@@ -344,18 +346,71 @@ def test_mxfp4_fused_e8m0_scale_range(case, expected_scale_2):
         pad_k_to_multiple=128,
         torch_dtype=torch.bfloat16,
         device=torch.device("cuda"),
+        compress_weight_scale=use_compressed_scale,
     )
     assert config.weight_scale_2_type == WeightScale2Type[expected_scale_2]
+    assert bool(config.weight_scale_code_bits) == use_compressed_scale
 
     identity = torch.eye(shape_k, dtype=torch.bfloat16, device="cuda")
     outputs = humming_forward(
         config,
         inputs=identity,
         weight=tensors["weight"],
-        weight_scale=tensors.get("weight_scale"),
+        weight_scale=tensors["weight_scale"],
         weight_scale_2=tensors.get("weight_scale_2"),
         compute_config={"gemm_type": "dense"},
     )
     group_scales = torch.exp2(scales.float() - 127).repeat_interleave(WEIGHT_GROUP_SIZE, dim=1)
     expected = E2M1_VALUES[codes] * group_scales
     torch.testing.assert_close(outputs[:, :shape_n].float().T.cpu(), expected, rtol=0, atol=0)
+
+
+@pytest.mark.parametrize("code_bits", [None, 1, 2, 4])
+@pytest.mark.parametrize("shape_m", [2, 64])
+def test_mxfp4_compressed_weight_scale(code_bits, shape_m):
+    """Expanding compressed MoE scales for an indexed GEMM's expert ids restores the
+    routed experts' bytes, outliers and all, everywhere except the K padding groups."""
+    skip_if_unsupported(a_dtype=dtypes.bfloat16, mma_type="wgmma")
+    from humming.config import GemmType
+    from humming.layer import HummingLayer
+    from humming.ops.compressed_scale import compress_weight_scale, expand_weight_scale
+    from humming.testing import random_fill_tensor
+    from humming.testing.data import generate_moe_tensors, generate_random_topk_ids
+
+    num_experts, top_k, shape_k = 16, 4, 960
+    layer = HummingLayer(
+        shape_n=512,
+        shape_k=shape_k,
+        num_experts=num_experts,
+        pad_k_to_multiple=128,
+        weight_config={"dtype": "float4e2m1", "group_size": WEIGHT_GROUP_SIZE, "scale_dtype": "float8e8m0"},
+        input_config={"dtype": "bfloat16"},
+        torch_dtype=torch.bfloat16,
+    ).cuda()
+    torch.manual_seed(0)
+    for parameter in layer.parameters():
+        random_fill_tensor(parameter)
+    # Each row's scales sit within a few binades, as in checkpoints, plus sparse outliers.
+    shape = layer.weight_scale.shape
+    row_scales = torch.randint(116, 124, (*shape[:-1], 1), device="cuda")
+    offsets = torch.rand(shape, device="cuda").mul(1.1).floor().int()
+    scales = (row_scales + offsets).to(torch.uint8)
+    scales.view(-1)[::997] = 100
+    layer.weight_scale.data.copy_(scales.view(layer.weight_scale.dtype))
+    layer.transform()
+
+    weight_scale = layer.weight_scale.view(torch.uint8)
+    num_valid_rows = shape_k // WEIGHT_GROUP_SIZE
+    assert weight_scale.size(1) > num_valid_rows
+    code_bits, compressed = compress_weight_scale(layer.humming_config, weight_scale, code_bits)
+    assert compressed.nbytes < 0.6 * weight_scale.nbytes
+    config = dataclasses.replace(layer.humming_config, weight_scale_code_bits=code_bits)
+    assert config.to_str() == layer.humming_config.to_str()
+
+    topk_ids = generate_random_topk_ids(shape_m, num_experts, top_k).int()
+    expert_ids = generate_moe_tensors(topk_ids, num_experts, GemmType.INDEXED, 8)[3]
+    expand_weight_scale(config, compressed, expert_ids[:0]).zero_()
+    outputs = expand_weight_scale(config, compressed, expert_ids)
+    experts = torch.unique(topk_ids)
+    actual = outputs.view(torch.uint8)[experts, :num_valid_rows]
+    torch.testing.assert_close(actual, weight_scale[experts, :num_valid_rows], rtol=0, atol=0)

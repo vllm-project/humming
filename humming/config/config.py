@@ -65,6 +65,10 @@ class LayerConfig(BaseHummingConfig):
     # packed-K layout (wgmma + 8-bit activation + even-bit weight only)
     use_packed_k_layout: bool | None = None
 
+    # Bits per code of a compressed weight scale (0 if dense). humming_forward expands such
+    # scales before launching, so the kernel never sees this.
+    weight_scale_code_bits: int = dataclasses.field(default=0, metadata={"kernel": False})
+
     _cpp_extra_names: ClassVar[tuple[str, ...]] = (
         "is_channel_weight_scale",
         "is_block_weight_scale",
