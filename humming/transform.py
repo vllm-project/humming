@@ -220,6 +220,8 @@ def check_and_pad_tensors(config: LayerConfig, tensors: dict[str, torch.Tensor])
             scale = decode_e5m3_scale(scale)
         tensors["weight_scale"] = scale.to(dtype)
 
+    validation_schema = schema
+    validation_tensors = tensors
     if config.use_int_weight_scale or config.use_fused_e8m0_scale:
         if (
             config.weight_scale_2_type == WeightScale2Type.CHANNEL
@@ -228,6 +230,12 @@ def check_and_pad_tensors(config: LayerConfig, tensors: dict[str, torch.Tensor])
         ):
             weight_scale_2 = tensors["weight_scale_2"]
             shape_n = config.shape_n - config.pad_shape_n
+            has_scalar_shape = weight_scale_2.numel() == (config.num_experts or 1)
+            if config.use_fused_e8m0_scale and has_scalar_shape and weight_scale_2.dtype == torch.float32:
+                # Validate the checkpoint scalar before broadcasting. Keep FP32
+                # until process_fused_e8m0_scale folds in the row factors.
+                validation_schema = dataclasses.replace(schema, weight_scale_2_type=WeightScale2Type.TENSOR)
+                validation_tensors = tensors.copy()
             if config.num_experts:
                 weight_scale_2 = weight_scale_2.unsqueeze(-1)
                 tensors["weight_scale_2"] = weight_scale_2.expand(-1, shape_n)
@@ -250,8 +258,8 @@ def check_and_pad_tensors(config: LayerConfig, tensors: dict[str, torch.Tensor])
                     dtype=torch.float32,
                 )
 
-    schema.validate_tensors(
-        tensors,
+    validation_schema.validate_tensors(
+        validation_tensors,
         shape_n=config.shape_n - config.pad_shape_n,
         shape_k=config.shape_k - config.pad_shape_k,
         num_experts=config.num_experts,
