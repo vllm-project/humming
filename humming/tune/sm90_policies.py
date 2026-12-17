@@ -1250,8 +1250,12 @@ def get_scaled_a8_config(
             if shape_m < 32 or (layer_config.shape_k >= 4096 and n_tiles < num_sms / 4):
                 return None
             m_tiles = max(1, math.ceil(num_sms * 2 / 3 / n_tiles))
+            # One M tile already fills over half of the SMs, so a second M tile
+            # only adds a short tail wave.
+            if n_tiles <= num_sms < n_tiles * m_tiles:
+                m_tiles = 1
             block_m = min(64, math.ceil(shape_m / m_tiles / alignment) * alignment)
-            if math.ceil(shape_m / block_m) * n_tiles < num_sms * 2 / 3:
+            if m_tiles > 1 and math.ceil(shape_m / block_m) * n_tiles < num_sms * 2 / 3:
                 return None
             config = make_config(block_m, 128, 16, True, False)
         else:
@@ -1295,8 +1299,19 @@ def get_scaled_a8_config(
         if full_tiles.mean() < num_sms:
             return None
     if has_unpacked_weights and (is_grouped or is_indexed) and block_m <= 32:
-        synchronous = make_config(block_m, block_n, block_n // 8, False, True, stages=3, ctas=2)
+        stages = 3
+        if is_h20:
+            tiles = ((counts + block_m - 1) // block_m).sum(axis=1) * (layer_config.shape_n // block_n)
+            # Two CTAs per SM share the grid. While it holds fewer than four waves,
+            # pipeline depth hides more latency than the extra stages cost.
+            if tiles.mean() < num_sms * 2 / 3:
+                stages = 5
+            elif tiles.mean() < num_sms * 8:
+                stages = 4
+        synchronous = make_config(block_m, block_n, block_n // 8, False, True, stages=stages, ctas=2)
         synchronous["wgmma_split_issue_wait"] = True
+        if not fits_resources(synchronous):
+            synchronous["num_stages"] = 3
         can_widen_tile = not is_indexed or block_m <= 16
         if is_h20 and can_widen_tile and layer_config.shape_n % 512 == 0:
             wider = make_config(block_m, 512, 64, False, True, stages=3, ctas=2)
