@@ -22,6 +22,7 @@ from humming.tune.sm90_h20 import Sm90H20Heuristics
 from humming.tune.sm100 import Sm100Heuristics
 from humming.tune.sm120 import Sm120Heuristics
 from humming.tune.sm121 import Sm121Heuristics
+from humming.utils.smem import estimate_smem_size_layer
 
 heuristics_map: dict[int, type[DeviceHeuristics]] = {
     75: Sm75Heuristics,
@@ -104,6 +105,36 @@ def _apply_raster_group_m(config: dict, layer_config, gemm_type) -> None:
         pass
 
 
+def _apply_weight_scale_code_expansion(
+    config: dict, layer_config: LayerConfig, gemm_type: GemmType, use_f16_accum: bool, device_index: int
+) -> None:
+    # Small-M tiles leave the load threads idle enough to expand scale codes; larger tiles stall on them.
+    # With fewer than four stages, the deferred stores would have to finish before every wait.
+    is_small_m = config["block_shape"][0] <= 48
+    has_deep_pipeline = config.get("num_stages", 2) >= 4
+    has_codes = layer_config.weight_scale_code_bits > 0
+    if not (has_codes and config.get("use_warp_spec") and is_small_m and has_deep_pipeline):
+        return
+    smem_size = estimate_smem_size_layer(
+        layer_config,
+        config["block_shape"],
+        gemm_type,
+        config["num_stages"],
+        mma_type=config["mma_type"],
+        warp_shape=config["warp_shape"],
+        smem_reuse_mode=config.get("smem_reuse_mode"),
+        use_tma=config.get("use_tma", False),
+        use_warp_spec=True,
+        use_tma_c=config.get("use_tma_c", config.get("use_tma", False)),
+        raster_group_m=config.get("raster_group_m") or 1,
+        mma_accum_bits=16 if use_f16_accum else 32,
+        output_chunk_rows=config.get("output_chunk_rows", 0),
+        expand_weight_scale_codes=True,
+    )
+    if smem_size * config.get("num_ctas_per_sm", 1) <= DeviceInfo(device_index).max_smem_size:
+        config["expand_weight_scale_codes"] = True
+
+
 @functools.lru_cache(maxsize=1024)
 def _get_heuristics_config(
     layer_config: LayerConfig,
@@ -139,6 +170,7 @@ def _get_heuristics_config(
         _apply_input_scale_tma(config, use_m_major_input_scale, layer_config, gemm_type)
         _disable_indexed_input_scale_tma(config, gemm_type)
         _apply_raster_group_m(config, layer_config, gemm_type)
+        _apply_weight_scale_code_expansion(config, layer_config, gemm_type, use_f16_accum, device_index)
         return config
     else:
         configs = heuristics_cls.get_configs(
@@ -153,6 +185,7 @@ def _get_heuristics_config(
             _apply_input_scale_tma(entry[2], use_m_major_input_scale, layer_config, gemm_type)
             _disable_indexed_input_scale_tma(entry[2], gemm_type)
             _apply_raster_group_m(entry[2], layer_config, gemm_type)
+            _apply_weight_scale_code_expansion(entry[2], layer_config, gemm_type, use_f16_accum, device_index)
         return configs
 
 

@@ -204,6 +204,9 @@ inline void check_tensor_bs(Tensor &tensor, KernelData &kernel_data, int64_t dev
     expected_shape.push_back(num_groups);
     if (kernel_data.is_block_weight_scale) {
       expected_shape.push_back(num_groups_n);
+    } else if (kernel_data.weight_scale_code_bits) {
+      expected_dtype = ScalarType::Byte;
+      expected_shape.push_back(kernel_data.problem_shape_n * kernel_data.weight_scale_code_bits / 8);
     } else {
       expected_shape.push_back(kernel_data.problem_shape_n);
     }
@@ -500,7 +503,8 @@ inline CUtensorMap make_tma_desc_bs(const Tensor &tensor, KernelData &kernel_dat
     return make_tma_desc_contiguous(tensor, {num_experts, mid_dim, last_dim}, {packed_block_n, packed_num_groups, 1}, 0, context, "bs");
   }
 
-  return make_tma_desc_contiguous(tensor, {num_experts, mid_dim, checked_tma_div(last_dim, 16, "bs"), 16}, {16, block_shape_n / 16, num_groups, 1}, 0, context, "bs");
+  uint32_t bs_bits = kernel_data.weight_scale_code_bits ? kernel_data.weight_scale_code_bits : 8;
+  return make_tma_desc_contiguous(tensor, {num_experts, mid_dim, checked_tma_div(last_dim, 16, "bs"), 16}, {16, block_shape_n * bs_bits / 128, num_groups, 1}, 0, context, "bs");
 }
 
 inline CUtensorMap make_tma_desc_bzp(std::optional<Tensor> &tensor_, KernelData &kernel_data, CUcontext context) {
