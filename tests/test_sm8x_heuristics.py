@@ -156,7 +156,7 @@ def test_sm80_decode_uses_one_wave_data_parallel_tiles(shape_n, shape_k, shape_m
         (5120, 5120, 32, dtypes.uint4, {}),
         (2560, 4096, 32, dtypes.uint4, {}),
         (28672, 4096, 1, dtypes.uint4, {}),
-        (4096, 4096, 1, dtypes.int8, {}),
+        (4096, 4096, 1, dtypes.float8e4m3, {}),
         (4096, 4096, 1, dtypes.uint4, {"use_batch_invariant": True}),
         (4096, 4096, 1, dtypes.uint4, {"use_f16_accum": True}),
     ],
@@ -234,3 +234,81 @@ def test_sm8x_dense_evicts_weights_when_one_m_block(
 
     assert config["evict_weights_first"] == should_evict
     assert (shape_m <= config["block_shape"][0]) == should_evict
+
+
+@pytest.mark.usefixtures("_mock_a100_device")
+@pytest.mark.parametrize(
+    "shape_n,shape_k,shape_m,a_dtype,group_size",
+    [
+        (4608, 3584, 1, dtypes.float16, 128),
+        (3584, 3584, 16, dtypes.float16, 128),
+        (4608, 3584, 32, dtypes.float16, 128),
+        (4608, 3584, 1, dtypes.bfloat16, 0),
+        (3584, 3584, 16, dtypes.bfloat16, 0),
+        (4608, 3584, 32, dtypes.bfloat16, 0),
+    ],
+)
+def test_sm80_dense_int8_decode_uses_data_parallel_tiles(shape_n, shape_k, shape_m, a_dtype, group_size):
+    layer_config = LayerConfig(
+        sm_version=80,
+        shape_n=shape_n,
+        shape_k=shape_k,
+        a_dtype=a_dtype,
+        b_dtype=dtypes.uint8,
+        c_dtype=a_dtype,
+        bs_dtype=a_dtype,
+        weight_scale_group_size=group_size,
+    )
+    config = Sm80Heuristics.get_config(layer_config, shape_m=shape_m, gemm_type=GemmType.DENSE)
+    assert not config["use_stream_k"]
+    assert config["block_shape"][1] == 64
+    assert config["num_ctas_per_sm"] == 2
+    _assert_legal_on_a100(layer_config, shape_m, config)
+
+
+@pytest.mark.usefixtures("_mock_a100_device")
+@pytest.mark.parametrize(
+    "shape_n,shape_k,b_dtype,bs_dtype,group_size,group_size_n",
+    [
+        (37888, 3584, dtypes.uint8, dtypes.bfloat16, 0, 0),
+        (37888, 3584, dtypes.uint8, dtypes.float16, 128, 0),
+        (24576, 4096, dtypes.float8e4m3, dtypes.float32, 128, 128),
+    ],
+)
+def test_sm80_w8a16_m64_wide_n_avoids_k32_tile(shape_n, shape_k, b_dtype, bs_dtype, group_size, group_size_n):
+    a_dtype = dtypes.float16 if bs_dtype == dtypes.float16 else dtypes.bfloat16
+    layer_config = LayerConfig(
+        sm_version=80,
+        shape_n=shape_n,
+        shape_k=shape_k,
+        a_dtype=a_dtype,
+        b_dtype=b_dtype,
+        c_dtype=a_dtype,
+        bs_dtype=bs_dtype,
+        weight_scale_group_size=group_size,
+        weight_scale_group_size_n=group_size_n,
+    )
+    config = Sm80Heuristics.get_config(layer_config, shape_m=64, gemm_type=GemmType.DENSE)
+    assert config["block_shape"] == (64, 128, 64)
+    assert config["warp_shape"] == (64, 32, 64)
+    assert config["num_ctas_per_sm"] == 2
+    assert not config["use_stream_k"]
+    _assert_legal_on_a100(layer_config, 64, config)
+
+
+@pytest.mark.usefixtures("_mock_a100_device")
+def test_sm80_w8a16_m64_keeps_k32_when_scale_group_does_not_nest():
+    layer_config = LayerConfig(
+        sm_version=80,
+        shape_n=16384,
+        shape_k=3072,
+        a_dtype=dtypes.bfloat16,
+        b_dtype=dtypes.float8e4m3,
+        c_dtype=dtypes.bfloat16,
+        bs_dtype=dtypes.float32,
+        weight_scale_group_size=96,
+        weight_scale_group_size_n=128,
+    )
+    config = Sm80Heuristics.get_config(layer_config, shape_m=64, gemm_type=GemmType.DENSE)
+    assert config["block_shape"] == (64, 256, 32)
+    _assert_legal_on_a100(layer_config, 64, config)
