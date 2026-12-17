@@ -245,7 +245,7 @@ def test_sm8x_dense_evicts_weights_when_one_m_block(
 _SM8X_INT_PROFILES = [
     (Sm80Heuristics, 108, 2048),
     (Sm86Heuristics, 82, 1536),
-    (Sm87Heuristics, 16, 2048),
+    (Sm87Heuristics, 16, 1536),
     (Sm89Heuristics, 128, 1536),
 ]
 _SM8X_INT_DTYPE_PAIRS = [
@@ -413,18 +413,66 @@ def test_sm8x_decode_limits_prefetch_to_stream_k_work(monkeypatch, int_heuristic
     assert long["num_stages"] > short["num_stages"]
 
 
-def test_sm8x_ungrouped_pipeline_limits_live_fragments(monkeypatch, int_heuristics):
-    # Exercise both the wide K unpack and its shorter direct-output alternative.
-    monkeypatch.setattr(DeviceInfo, "sm_count", 16)
-    layer = _int_layer(int_heuristics, dtypes.int4, dtypes.uint3, group=0)
-    decision = int_heuristics._get_candidate_decision(layer, 1024)
-    direct = decision.selected
-    assert not direct.use_stream_k
-    assert direct.warp_shape[2] == 128
-    assert direct.num_stages <= 3
-    candidates = [item.candidate for item in decision.considered]
-    tall_and_wide = [tile for tile in candidates if tile.warp_shape[0] > 64 and tile.warp_shape[2] > 128]
-    assert tall_and_wide and all(tile.num_stages == 2 for tile in tall_and_wide)
+@pytest.mark.parametrize("heuristics,threads", [(Sm80Heuristics, 2048), (Sm87Heuristics, 1536)])
+def test_sm8x_offline_target_uses_its_own_limits(heuristics, threads, monkeypatch):
+    # Make the host too small for a second CTA on the target.
+    _patch_limits(monkeypatch, 99, 128)
+    layer = _int_layer(heuristics)
+    offline = heuristics.get_config(layer, 1024)
+    monkeypatch.setattr(DeviceInfo, "sm_version", heuristics.sm_version)
+    _patch_limits(monkeypatch, 163, threads)
+    assert offline == heuristics.get_config(layer, 1024)
+    assert offline["num_ctas_per_sm"] == 2
+
+
+@pytest.mark.parametrize("m,n,k,activation", [(192, 6144, 1152, dtypes.int4), (191, 6400, 1280, dtypes.int8)])
+def test_sm8x_grouped_dense_avoids_partial_second_wave(monkeypatch, m, n, k, activation):
+    monkeypatch.setattr(DeviceInfo, "sm_count", 82)
+    layer = _int_layer(Sm86Heuristics, activation, activation, n=n, k=k)
+    decision = Sm86Heuristics._get_candidate_decision(layer, m)
+    assert decision.selected_analysis.waves == 1
+    assert decision.selected.warp_shape[2] == layer.weight_scale_group_size
+
+
+def test_sm8x_sparse_stream_k_limits_splits(monkeypatch):
+    monkeypatch.setattr(DeviceInfo, "sm_count", 82)
+    layer = _int_layer(Sm86Heuristics, weight=dtypes.uint2, n=5120, k=1152, group=0)
+    decision = Sm86Heuristics._get_candidate_decision(layer, 48)
+    assert 82 // 2 <= decision.selected_analysis.num_output_tiles < 82
+    assert decision.selected.num_ctas_per_sm == 1
+
+
+def test_sm8x_native_fixed_reduction_reuses_operands(monkeypatch):
+    monkeypatch.setattr(DeviceInfo, "sm_count", 108)
+    layer = _int_layer(Sm80Heuristics, weight=dtypes.int8, n=4608, k=6400, group=0)
+    decision = Sm80Heuristics._get_candidate_decision(layer, 2056, use_batch_invariant=True)
+    assert decision.selected_analysis.waves == min(tile.waves for tile in decision.considered)
+    assert decision.selected.warp_shape[2] == decision.selected.block_shape[2]
+
+
+def test_sm8x_partial_input_scale_group(int_heuristics):
+    for group in (0, 32, 64):
+        layer = _int_layer(int_heuristics, k=1088, group=group, input_scale_group_size=128)
+        for invariant in (False, True):
+            config = int_heuristics.get_config(layer, 1024, use_batch_invariant=invariant)
+            assert layer.shape_k % config["block_shape"][2] == 0
+            assert layer.input_scale_group_size % config["warp_shape"][2] == 0
+
+    grouped = _int_layer(int_heuristics, k=1088, group=128, input_scale_group_size=128)
+    with pytest.raises(ValueError, match="shape_k=1088.*input scale group=128"):
+        int_heuristics.get_config(grouped, 1024)
+
+
+@pytest.mark.parametrize("weight", [dtypes.uint4, dtypes.int8])
+@pytest.mark.parametrize("group", [32, 64])
+def test_sm8x_finer_weight_scale_bounds_promotions(int_heuristics, weight, group):
+    layer = _int_layer(int_heuristics, weight=weight, group=group, input_scale_group_size=128)
+    for invariant in (False, True):
+        config = int_heuristics.get_config(layer, 1024, use_batch_invariant=invariant)
+        warp_m, _, warp_k = config["warp_shape"]
+        assert warp_k == max(512 // layer.a_dtype.num_bits, group)
+        if group < warp_k:
+            assert warp_m <= 32
 
 
 @pytest.mark.parametrize("weight", [dtypes.uint1, dtypes.uint2, dtypes.uint4, dtypes.int8])
@@ -454,14 +502,19 @@ def test_sm8x_expert_padding_and_large_m_table(int_heuristics, activation, weigh
         assert matches[0]["block_shape"][0] == (64 if m < boundary else 128)
 
 
-@pytest.mark.parametrize("experts", [32, 128, 512])
-def test_sm8x_moe_padding_at_the_second_tile(int_heuristics, experts):
-    layer = _int_layer(int_heuristics, n=1536, k=768, num_experts=experts)
+@pytest.mark.parametrize("group", [0, 128])
+def test_sm8x_moe_dispatch_matches_table(int_heuristics, group):
+    layer = _int_layer(int_heuristics, n=2048, group=group, num_experts=8)
     gemm = GemmType.GROUPED_CONTIGUOUS
-    # One extra row in total should not be charged to every expert.
-    for extra, expected_m in ((0, 64), (1, 64), (experts, 48), (2 * experts, 48)):
-        config = int_heuristics.get_config(layer, 64 * experts + extra, gemm_type=gemm)
-        assert config["block_shape"][0] == expected_m
+    intervals = int_heuristics.get_configs(layer, gemm_type=gemm)
+    # Random routing can exceed 16 rows on individual experts at a mean of 16.
+    config = int_heuristics.get_config(layer, 16 * layer.num_experts, gemm_type=gemm)
+    assert config["block_shape"][0] > 16
+    for rows in (16, 32, 48, 64, 96, 128, 129, 256):
+        for offset in (-1, 0, 1):
+            m = rows * layer.num_experts + offset
+            matches = [cfg for lower, upper, cfg in intervals if lower < m <= upper]
+            assert matches == [int_heuristics.get_config(layer, m, gemm_type=gemm)]
 
 
 def test_sm8x_moe_uses_shared_tile_estimates(int_heuristics, monkeypatch):

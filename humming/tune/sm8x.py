@@ -17,6 +17,8 @@ from humming.utils.smem import estimate_smem_size_layer
 class _Sm8xIntHeuristics(DeviceHeuristics):
     """Set expert_probability_cv before generating cached configurations."""
 
+    max_threads_per_sm = 1536
+
     @classmethod
     def _uses_sm8x_int_policy(cls, layer_config: LayerConfig) -> bool:
         return (
@@ -35,13 +37,14 @@ class _Sm8xIntHeuristics(DeviceHeuristics):
         gemm_type: GemmType = GemmType.DENSE,
         use_m_major_input_scale: bool = False,
     ) -> TuningDecision:
+        is_local = cls.sm_version == current_device.sm_version
         device = DeviceProfile(
             name=f"sm{cls.sm_version}",
             sm_version=cls.sm_version,
             num_sms=current_device.sm_count,
-            max_smem_size=current_device.max_smem_size,
-            max_threads_per_sm=current_device.max_threads_per_sm,
-            max_registers_per_sm=current_device.max_registers_per_sm,
+            max_smem_size=current_device.max_smem_size if is_local else cls.max_smem_size,
+            max_threads_per_sm=current_device.max_threads_per_sm if is_local else cls.max_threads_per_sm,
+            max_registers_per_sm=current_device.max_registers_per_sm if is_local else 64 * 1024,
         )
         problem = TuningProblem(
             layer_config=layer_config,
@@ -103,6 +106,16 @@ class _Sm8xIntHeuristics(DeviceHeuristics):
         if not cls._uses_sm8x_int_policy(layer_config):
             return super().get_config(layer_config, shape_m, *options)
 
+        if gemm_type != GemmType.DENSE and layer_config.num_experts:
+            # Use the same representative row count for direct and cached dispatch.
+            sample = cls.get_shape_m_sample(layer_config, shape_m)
+            threshold = LARGE_M_ROWS_PER_EXPERT * layer_config.num_experts
+            if use_batch_invariant:
+                shape_m = sample
+            elif shape_m < threshold:
+                shape_m = min(sample, threshold - 1)
+            else:
+                shape_m = max(sample, threshold)
         decision = cls._get_candidate_decision(layer_config, shape_m, *options)
         config = finalize_sm8x_int_config(decision)
         config["evict_weights_first"] = _should_evict_weights(layer_config, shape_m, gemm_type, config)
@@ -119,6 +132,7 @@ def _should_evict_weights(layer: LayerConfig, shape_m: int, gemm_type: GemmType,
 
 class Sm80Heuristics(_Sm8xIntHeuristics):
     max_smem_size: int = 163 * 1024
+    max_threads_per_sm = 2048
     sm_version: int = 80
     b16_allowed_dtypes: list[dtypes.DataType] = [dtypes.float16, dtypes.bfloat16]
     b8_allowed_dtypes: list[dtypes.DataType] = [dtypes.int8]
@@ -326,6 +340,7 @@ class Sm86Heuristics(_Sm8xIntHeuristics):
 
 
 class Sm87Heuristics(Sm80Heuristics):
+    max_threads_per_sm = 1536
     sm_version: int = 87
 
 

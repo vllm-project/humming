@@ -18,6 +18,7 @@ from humming.tune.candidate import (
     TuningDecision,
     TuningProblem,
     analyze_candidate,
+    get_problem_rejection_reasons,
 )
 from humming.utils.math import ceil_div, round_up
 
@@ -35,18 +36,14 @@ def select_sm8x_int_block_m(problem: TuningProblem, max_block_m: int) -> int:
         blocks = ceil_div(problem.shape_m, max_block_m)
         return round_up(ceil_div(problem.shape_m, blocks), 16)
 
-    if problem.shape_m <= 16 * experts:
-        return 16
-
     def tile_cost(size: int) -> int:
         tiles = problem.estimate_num_blocks_m(size)
-        # With balanced routing, one extra row per expert needs a second
-        # tile on every expert. Uniform sampling can smooth out this step.
-        extra_rows = problem.shape_m - size * experts
-        if problem.expert_probability_cv == 0 and extra_rows > 0:
-            tiles = max(tiles, experts + min(extra_rows, experts))
+        # A routing table may also be balanced. Count partially filled tiles
+        # at every boundary without charging all experts for one extra row.
+        full, tail = divmod(problem.shape_m, size * experts)
+        balanced = full * experts + min(tail, experts)
         # As in select_sm90_block_m, charge 32 rows of fixed work per tile.
-        return tiles * (size + 32)
+        return max(tiles, balanced) * (size + 32)
 
     sizes = [size for size in (16, 32, 48, 64) if size < max_block_m]
     sizes.append(max_block_m)
@@ -63,21 +60,33 @@ def _tile_limit(extent: int, *groups: int) -> int:
     return tile
 
 
+def _scale_interval(layer: LayerConfig) -> int:
+    # Either operand can trigger promotion of the partial accumulator.
+    groups = layer.input_scale_group_size, layer.weight_scale_group_size
+    return min(filter(None, groups), default=0)
+
+
+def _has_fine_weight_groups(layer: LayerConfig) -> bool:
+    min_warp_k = 512 // layer.a_dtype.num_bits
+    return 0 < layer.weight_scale_group_size < min(layer.input_scale_group_size, min_warp_k)
+
+
 def _has_dual_scales(layer: LayerConfig) -> bool:
     return layer.input_scale_group_size > 0 and layer.weight_scale_group_size > 0
 
 
 def _pipeline_limit(problem: TuningProblem, candidate: ScheduleCandidate) -> int:
     layer = problem.layer_config
-    warp_m, _, warp_k = candidate.warp_shape
+    warp_m, warp_n, warp_k = candidate.warp_shape
     stages = min(_MAX_STAGES, max(2, layer.shape_k // candidate.block_shape[2]))
-    group_k = layer.input_scale_group_size or layer.weight_scale_group_size
+    group_k = _scale_interval(layer)
     if not group_k:
         # Limit the live input fragments of tall warps. An aligned
         # half-width K tile can still prefetch across iterations.
         if warp_m > 64 and warp_k * layer.a_dtype.num_bits > 512:
             return 2
-        if warp_m >= 128 and not candidate.use_stream_k:
+        # Each lane holds 128 accumulators for a 64 x 64 warp tile.
+        if warp_m * warp_n >= 64 * 64 and not candidate.use_stream_k:
             return min(stages, 3)
         return stages
 
@@ -87,6 +96,8 @@ def _pipeline_limit(problem: TuningProblem, candidate: ScheduleCandidate) -> int
     simple_unpack = not (wide_input or full_width or layer.use_ldmatrix_dequant)
     # Two scale streams compete with the live accumulator. A narrow
     # unpack can still afford one prefetch stage.
+    if _has_fine_weight_groups(layer):
+        return min(stages, 3) if candidate.use_stream_k else 2
     if warp_m >= 64 and dual_scales and (candidate.use_stream_k or warp_k > group_k):
         return min(stages, 3) if simple_unpack else 2
     # Multiple promotions per warp keep partial sums live across the
@@ -116,34 +127,30 @@ def fit_sm8x_int_candidate(problem: TuningProblem, candidate: ScheduleCandidate)
     layer, device = problem.layer_config, problem.device
     block_m, block_n, block_k = candidate.block_shape
 
-    # A sparse decode grid may not have enough work for a full pipeline
-    # on every SM. Bound prefetch by the average Stream-K slice length.
-    slice_iters = None
-    if block_m == 16 and problem.gemm_type == GemmType.DENSE and device.num_sms:
-        tiles = ceil_div(problem.shape_m, block_m) * (layer.shape_n // block_n)
+    # Small direct fragments can overlap two CTAs even after splitting M.
+    if not candidate.use_stream_k and _has_fine_weight_groups(layer):
+        target_ctas = 2
+
+    # Stream-K divides the K loop among all resident CTAs. A grid with
+    # less than one tile per SM needs fewer splits and less prefetch.
+    if device.num_sms and (candidate.use_stream_k or block_m == 16):
+        tiles = problem.estimate_num_blocks_m(block_m) * (layer.shape_n // block_n)
         if tiles < device.num_sms:
+            target_ctas = 1
             if candidate.use_stream_k:
                 slice_iters = tiles * (layer.shape_k // block_k) // device.num_sms
                 stages = min(stages, max(2, slice_iters))
-            else:
-                target_ctas = 1
 
-    # Skip depths that cannot fit even the raw operands. StageStorage
-    # starts on a 1 KiB boundary, so even one extra byte of group scales
-    # requires the next aligned size. The analyzer checks the full layout.
-    stage_bytes = block_k * (block_m * layer.a_dtype.num_bits + block_n * layer.b_dtype.num_bits) // 8
-    if layer.input_scale_group_size or layer.weight_scale_group_size:
-        stage_bytes = round_up(stage_bytes + 1, 1024)
+    # Only prune depths that cannot hold the operands. The analyzer owns
+    # the layout, including alignment, scale storage and epilogue reuse.
+    operand_bytes = block_k * (block_m * layer.a_dtype.num_bits + block_n * layer.b_dtype.num_bits) // 8
     for ctas in range(target_ctas, 0, -1):
         available = min(device.max_smem_size, device.resident_smem_size // ctas)
-        for depth in range(min(stages, available // stage_bytes), 1, -1):
+        for depth in range(min(stages, available // operand_bytes), 1, -1):
             trial = replace(candidate, num_ctas_per_sm=ctas, num_stages=depth)
             analysis = analyze_candidate(problem, trial)
-            if not analysis.legal:
-                continue
-            if ctas > 1 and slice_iters is not None and slice_iters < ctas * depth:
-                break
-            return analysis
+            if analysis.legal:
+                return analysis
     return None
 
 
@@ -184,7 +191,7 @@ class _IntMmaTiles:
                 )
             self.max_warp_k = input_group
 
-        self.group_k = input_group or weight_group
+        self.group_k = _scale_interval(self.layer)
         self.has_groups = self.group_k > 0
         self.fixed_k = self.wide_k if self.group_k >= self.wide_k else self.min_k
         # Warp K controls accumulation boundaries, even for split-K CTAs.
@@ -200,10 +207,12 @@ class _IntMmaTiles:
         block_m = self.block_m
         if self.is_dense or rows >= LARGE_M_ROWS_PER_EXPERT * experts:
             block_m = select_sm8x_int_block_m(self.problem, 128)
-        elif not self.has_groups and 64 * experts < rows <= 96 * experts:
-            # A single 96-row tile can avoid a second weight load per expert.
-            # At 97-128 rows two 64-row tiles have less padding.
-            block_m = select_sm8x_int_block_m(self.problem, 96)
+        elif not self.has_groups and rows <= 96 * experts:
+            # A 96-row tile can absorb routing imbalance without reloading
+            # weights when the 256-column grid fits in one wave.
+            fits_one_wave = experts * self.layer.shape_n <= 256 * self.num_sms
+            if rows > 64 * experts or fits_one_wave:
+                block_m = select_sm8x_int_block_m(self.problem, 96)
         if block_m < 64:
             return block_m, block_m
         block_m = round_up(block_m, 32)
@@ -334,6 +343,8 @@ def _build_group_scale(ctx: _IntMmaTiles) -> None:
         "group", (block_m, 128, tile_k), (block_m, 32, tile_k), use_stream_k=ctx.use_stream_k and not direct
     )
 
+    if not ctx.is_dense and ctx.use_stream_k and 2 * ctx.tiles_n128 < ctx.num_sms:
+        ctx.add("compact", (block_m, 64, tile_k), (block_m, 16, tile_k))
     if ctx.is_dense and ctx.tiles_n128 < ctx.num_sms:
         if 2 * ctx.tiles_n128 < ctx.num_sms and tile_k == 128:
             # Narrow N for grid coverage. Keep eight warps even if K
@@ -430,11 +441,13 @@ def _select_fixed_reduction(ctx: _IntMmaTiles, tiles: list[CandidateAnalysis]) -
         candidate = tile.candidate
         block_m, block_n, _ = candidate.block_shape
         waves = tile.waves or 1
-        full_pipeline = candidate.num_ctas_per_sm > 1 and candidate.num_stages == _MAX_STAGES
         cta_slots = waves * candidate.num_ctas_per_sm
         padded = cta_slots * block_m * block_n
-        # For equal padded work, fewer CTAs reuse ungrouped operands.
-        # With grouped scales, keep parallel CTAs to hide scale loads.
+        # Native ungrouped MMA can reuse both operands without unpacking.
+        # Prefer fewer CTAs there. Otherwise overlap unpack and scale loads.
+        if ctx.has_same_width and not ctx.has_groups:
+            return padded, False, cta_slots
+        full_pipeline = candidate.num_ctas_per_sm > 1 and candidate.num_stages == _MAX_STAGES
         return padded, waves > 1 and not full_pipeline, waves if ctx.has_groups else cta_slots
 
     return min(tiles, key=wave_cost)
@@ -442,21 +455,22 @@ def _select_fixed_reduction(ctx: _IntMmaTiles, tiles: list[CandidateAnalysis]) -
 
 def _select_tile(ctx: _IntMmaTiles, fitted: list[CandidateAnalysis]) -> CandidateAnalysis:
     """Compare only legal tiles. Preserve proposal order for equal choices."""
-    resident = [
-        tile
-        for tile in fitted
-        if tile.num_math_threads * tile.candidate.num_ctas_per_sm >= 32 * _TARGET_WARPS_PER_SM
-    ] or fitted
-    # A tile with fewer than half a wave of work needs more independent splits.
+    # Prioritize grid coverage when the fully resident alternative would
+    # leave most of a wave idle. Then prefer eight warps per SM.
     covered = [
-        tile for tile in resident if 2 * tile.num_output_tiles >= ctx.num_sms * tile.candidate.num_ctas_per_sm
+        tile for tile in fitted if 2 * tile.num_output_tiles >= ctx.num_sms * tile.candidate.num_ctas_per_sm
     ]
-    tiles = covered or resident
+    available = covered or fitted
+    tiles = [
+        tile
+        for tile in available
+        if tile.num_math_threads * tile.candidate.num_ctas_per_sm >= 32 * _TARGET_WARPS_PER_SM
+    ] or available
     if ctx.problem.use_batch_invariant:
         return _select_fixed_reduction(ctx, tiles)
     if not covered and ctx.has_groups:
         # For equal K work, prefer more independent output tiles.
-        return max(resident, key=lambda tile: (tile.candidate.block_shape[2], tile.num_output_tiles))
+        return max(tiles, key=lambda tile: (tile.candidate.block_shape[2], tile.num_output_tiles))
     if ctx.block_m == 16:
         return max(tiles, key=lambda tile: tile.candidate.num_stages > 2)
 
@@ -465,6 +479,10 @@ def _select_tile(ctx: _IntMmaTiles, fitted: list[CandidateAnalysis]) -> Candidat
         fine_moe = not ctx.is_dense and ctx.group_k < ctx.min_k
         if ctx.layer.input_scale_group_size or not ctx.use_stream_k or fine_moe:
             return max(tiles, key=lambda tile: tile.candidate.num_ctas_per_sm)
+
+        # Avoid a partially occupied second wave when the grid fits in one.
+        if ctx.is_dense:
+            tiles = [tile for tile in tiles if tile.waves == 1] or tiles
 
         # Only stages beyond the first two can prefetch across iterations.
         def lookahead(tile: CandidateAnalysis) -> tuple[int, int]:
@@ -492,7 +510,17 @@ def _select_tile(ctx: _IntMmaTiles, fitted: list[CandidateAnalysis]) -> Candidat
 
 def select_sm8x_int_schedule(problem: TuningProblem) -> TuningDecision:
     ctx = _IntMmaTiles(problem)
-    if problem.use_batch_invariant:
+    if ctx.block_m == 64 and _has_fine_weight_groups(ctx.layer):
+        # Several weight groups share a single input scale. Split M to
+        # bound live accumulators and write directly when the grid is full.
+        family = "sm8x_int_group_scale"
+        ctx.add(
+            "split_warp",
+            (ctx.block_m, 128, ctx.min_k),
+            (ctx.block_m // 2, 32, ctx.min_k),
+            use_stream_k=ctx.use_stream_k and ctx.tiles_n128 < 2 * ctx.num_sms,
+        )
+    elif problem.use_batch_invariant:
         family = "sm8x_int_batch_invariant"
         _build_batch_invariant(ctx)
     elif ctx.block_m == 16:
@@ -510,6 +538,9 @@ def select_sm8x_int_schedule(problem: TuningProblem) -> TuningDecision:
         tile_k = ctx.fixed_k if problem.use_batch_invariant else ctx.min_k
         ctx.add("compact", (ctx.block_m, 64, tile_k), (ctx.block_m, ctx.narrow_warp_n, tile_k))
     if not ctx.fitted:
+        reasons = get_problem_rejection_reasons(ctx.layer, MmaType.MMA)
+        if reasons:
+            raise ValueError(", ".join(reasons))
         raise ValueError(f"no legal SM8x integer MMA tile for {ctx.layer.a_dtype}/{ctx.layer.b_dtype}")
 
     fitted = list(ctx.fitted.values())
