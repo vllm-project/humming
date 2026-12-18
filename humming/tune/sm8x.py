@@ -4,12 +4,135 @@ from humming import dtypes
 from humming.config import GemmType, LayerConfig
 from humming.device import current_device
 from humming.tune.base import DeviceHeuristics
+from humming.tune.candidate import DeviceProfile, TuningDecision, TuningProblem
+from humming.tune.sm8x_policies import (
+    LARGE_M_ROWS_PER_EXPERT,
+    finalize_sm8x_int_config,
+    select_sm8x_int_schedule,
+)
 from humming.utils.math import ceil_div
 from humming.utils.smem import estimate_smem_size_layer
 
 
-class Sm80Heuristics(DeviceHeuristics):
+class _Sm8xIntHeuristics(DeviceHeuristics):
+    """Set expert_probability_cv before generating cached configurations."""
+
+    max_threads_per_sm = 1536
+
+    @classmethod
+    def _uses_sm8x_int_policy(cls, layer_config: LayerConfig) -> bool:
+        return (
+            80 <= cls.sm_version < 90
+            and layer_config.a_dtype in (dtypes.int4, dtypes.int8)
+            and not layer_config.use_fused_e8m0_scale
+        )
+
+    @classmethod
+    def _get_candidate_decision(
+        cls,
+        layer_config: LayerConfig,
+        shape_m: int,
+        use_f16_accum: bool = False,
+        use_batch_invariant: bool = False,
+        gemm_type: GemmType = GemmType.DENSE,
+        use_m_major_input_scale: bool = False,
+    ) -> TuningDecision:
+        is_local = cls.sm_version == current_device.sm_version
+        device = DeviceProfile(
+            name=f"sm{cls.sm_version}",
+            sm_version=cls.sm_version,
+            num_sms=current_device.sm_count,
+            max_smem_size=current_device.max_smem_size if is_local else cls.max_smem_size,
+            max_threads_per_sm=current_device.max_threads_per_sm if is_local else cls.max_threads_per_sm,
+            max_registers_per_sm=current_device.max_registers_per_sm if is_local else 64 * 1024,
+        )
+        problem = TuningProblem(
+            layer_config=layer_config,
+            shape_m=shape_m,
+            gemm_type=gemm_type,
+            device=device,
+            use_f16_accum=use_f16_accum,
+            use_batch_invariant=use_batch_invariant,
+            use_m_major_input_scale=use_m_major_input_scale,
+            expert_probability_cv=cls.expert_probability_cv,
+        )
+        return select_sm8x_int_schedule(problem)
+
+    @classmethod
+    def get_configs(
+        cls,
+        layer_config: LayerConfig,
+        use_f16_accum: bool = False,
+        use_batch_invariant: bool = False,
+        gemm_type: GemmType = GemmType.DENSE,
+        use_m_major_input_scale: bool = False,
+    ):
+        options = (use_f16_accum, use_batch_invariant, gemm_type, use_m_major_input_scale)
+        configs = super().get_configs(layer_config, *options)
+        has_experts = gemm_type != GemmType.DENSE and layer_config.num_experts > 0
+        if not has_experts or use_batch_invariant or not cls._uses_sm8x_int_policy(layer_config):
+            return configs
+
+        # The shared table represents (lower, upper] using the upper
+        # sample. Keep the change in expert M reuse at its exact row,
+        # even when it falls beyond the last sample.
+        threshold = LARGE_M_ROWS_PER_EXPERT * layer_config.num_experts
+        before = cls.get_config(layer_config, threshold - 1, *options)
+        after = cls.get_config(layer_config, threshold, *options)
+        if before == after:
+            return configs
+
+        for index, (lower, upper, config) in enumerate(configs):
+            if lower < threshold <= upper:
+                if config == before:
+                    configs[index][1] = threshold - 1
+                    configs.insert(index + 1, [threshold - 1, upper, after])
+                elif index and configs[index - 1][2] == before:
+                    configs[index - 1][1] = configs[index][0] = threshold - 1
+                break
+        return configs
+
+    @classmethod
+    def get_config(
+        cls,
+        layer_config: LayerConfig,
+        shape_m: int,
+        use_f16_accum: bool = False,
+        use_batch_invariant: bool = False,
+        gemm_type: GemmType = GemmType.DENSE,
+        use_m_major_input_scale: bool = False,
+    ):
+        options = (use_f16_accum, use_batch_invariant, gemm_type, use_m_major_input_scale)
+        if not cls._uses_sm8x_int_policy(layer_config):
+            return super().get_config(layer_config, shape_m, *options)
+
+        if gemm_type != GemmType.DENSE and layer_config.num_experts:
+            # Use the same representative row count for direct and cached dispatch.
+            sample = cls.get_shape_m_sample(layer_config, shape_m)
+            threshold = LARGE_M_ROWS_PER_EXPERT * layer_config.num_experts
+            if use_batch_invariant:
+                shape_m = sample
+            elif shape_m < threshold:
+                shape_m = min(sample, threshold - 1)
+            else:
+                shape_m = max(sample, threshold)
+        decision = cls._get_candidate_decision(layer_config, shape_m, *options)
+        config = finalize_sm8x_int_config(decision)
+        config["evict_weights_first"] = _should_evict_weights(layer_config, shape_m, gemm_type, config)
+        return config
+
+
+def _should_evict_weights(layer: LayerConfig, shape_m: int, gemm_type: GemmType, config: dict) -> bool:
+    tokens_per_expert = shape_m / (layer.num_experts or 1)
+    block_m = config["block_shape"][0]
+    if gemm_type == GemmType.DENSE:
+        return tokens_per_expert <= block_m
+    return tokens_per_expert <= block_m * 0.5 <= 8
+
+
+class Sm80Heuristics(_Sm8xIntHeuristics):
     max_smem_size: int = 163 * 1024
+    max_threads_per_sm = 2048
     sm_version: int = 80
     b16_allowed_dtypes: list[dtypes.DataType] = [dtypes.float16, dtypes.bfloat16]
     b8_allowed_dtypes: list[dtypes.DataType] = [dtypes.int8]
@@ -68,14 +191,12 @@ class Sm80Heuristics(DeviceHeuristics):
             gemm_type=gemm_type,
             use_m_major_input_scale=use_m_major_input_scale,
         )
+        if cls._uses_sm8x_int_policy(layer_config):
+            return config
         if cls._should_use_decode_tile(layer_config, shape_m, use_f16_accum, use_batch_invariant, gemm_type):
             config = cls._get_decode_tile_config(config, layer_config, shape_m)
 
-        tokens_per_expert = shape_m / (layer_config.num_experts or 1)
-        block_m = config["block_shape"][0]
-        config["evict_weights_first"] = tokens_per_expert <= block_m
-        if gemm_type != GemmType.DENSE:
-            config["evict_weights_first"] = tokens_per_expert <= block_m * 0.5 <= 8
+        config["evict_weights_first"] = _should_evict_weights(layer_config, shape_m, gemm_type, config)
         return config
 
     @classmethod
@@ -159,7 +280,7 @@ class Sm80Heuristics(DeviceHeuristics):
         return config
 
 
-class Sm86Heuristics(DeviceHeuristics):
+class Sm86Heuristics(_Sm8xIntHeuristics):
     max_smem_size: int = 99 * 1024
     sm_version: int = 86
     b16_allowed_dtypes: list[dtypes.DataType] = [dtypes.float16, dtypes.bfloat16]
@@ -219,6 +340,7 @@ class Sm86Heuristics(DeviceHeuristics):
 
 
 class Sm87Heuristics(Sm80Heuristics):
+    max_threads_per_sm = 1536
     sm_version: int = 87
 
 

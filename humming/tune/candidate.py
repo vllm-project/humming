@@ -303,19 +303,29 @@ class _ResourceAnalysis:
     waves: int | None
 
 
-# Validate only invariants exercised by the migrated SM90 WGMMA policies.
 def get_problem_rejection_reasons(
     layer_config: LayerConfig,
     mma_type: MmaType | None = None,
 ) -> tuple[str, ...]:
     reasons: list[str] = []
     input_group_size = layer_config.input_scale_group_size
-    # A partial last input-scale group is allowed once K is padded to whole groups.
-    is_padded_k_misaligned = bool(input_group_size) and layer_config.shape_k % input_group_size != 0
-    if is_padded_k_misaligned and layer_config.shape_k != input_group_size:
-        msg = f"shape_k={layer_config.shape_k} is not divisible by input scale group={input_group_size}"
-        reasons.append(msg)
     mma_type = mma_type or get_default_mma_type(layer_config)
+    if input_group_size and layer_config.shape_k % input_group_size:
+        # SM8x integer MMA loads ceil(K / group) input scales per row.
+        # Weight storage still requires complete groups.
+        weight_group_size = layer_config.weight_scale_group_size
+        has_partial_weights = weight_group_size > 0 and layer_config.shape_k % weight_group_size != 0
+        supports_input_tail = (
+            mma_type == MmaType.MMA
+            and layer_config.sm_version in range(80, 90)
+            and layer_config.a_dtype in (dtypes.int4, dtypes.int8)
+            and not layer_config.pad_shape_k
+            and not has_partial_weights
+        )
+        if not supports_input_tail:
+            reasons.append(
+                f"shape_k={layer_config.shape_k} is not divisible by input scale group={input_group_size}"
+            )
     if mma_type != MmaType.WGMMA:
         return tuple(reasons)
     if layer_config.a_dtype.num_bits != 16 and layer_config.as_dtype != dtypes.float32:
