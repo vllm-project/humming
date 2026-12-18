@@ -107,6 +107,13 @@ __global__ __launch_bounds__(TuningConfig::kThreadsPerTask * TuningConfig::kToke
   Config ctx(
       shared, expert_tokens, scatter_idx, num_valid_tokens, num_input_rows, num_output_rows,
       max_tokens_per_expert, use_int64_expert_tokens, use_int64_scatter_idx, use_int64_num_valid_tokens);
+  const bool cta_has_work = Config::kTokensPerBlock == 1 ? (ctx.load || ctx.zero) : (__syncthreads_or(ctx.load || ctx.zero) != 0);
+  if (!cta_has_work) {
+    if constexpr (Config::kUsePdl) {
+      if (threadIdx.x == 0) griddepcontrol_launch_dependents();
+    }
+    return;
+  }
   float *scratch = shared.scratch;
   auto thread = ProcessInputThreadTask<Config>(ctx);
 
@@ -126,6 +133,56 @@ __global__ __launch_bounds__(TuningConfig::kThreadsPerTask * TuningConfig::kToke
       }
     }
   } else {
+    if constexpr (Config::kZeroInvalid) {
+      const bool cta_has_load = Config::kTokensPerBlock == 1 ? ctx.load : (__syncthreads_or(ctx.load) != 0);
+      if (!cta_has_load) {
+        if constexpr (Config::kQuantize) {
+          uint8_t zero_packed[kPackedBytes] = {};
+          uint32_t group = thread.input_col < K ? thread.input_col / G : 0;
+          bool scale_leader = Config::kDynamicTokenMode ? (thread.input_col == 0) : (thread.input_col % G == 0);
+          PRAGMA_UNROLL
+          for (uint32_t route = 0; route < Config::kOutputsPerToken; route++) {
+            auto write = ProcessInputThreadTask<Config>(ctx, route);
+            if (!write.skip_output) {
+              if constexpr (Config::kReduce) {
+                if (scale_leader) {
+                  uint64_t scale_index = write.output_row;
+                  if constexpr (Config::kDynamicGroupScale) {
+                    scale_index = group_scale_index<Config, OutputScaleType>(write.output_row, group, group_scale_stride);
+                  }
+                  store_scale<OutputScaleType>(output_scales, scale_index, ScaleStorage<OutputScaleType>{});
+                  if constexpr (Config::kDynamicGroupScale) {
+                    if (group == CEIL_DIV(K, G) - 1)
+                      clear_packed_group_scale_padding<Config, OutputScaleType>(output_scales, write.output_row, group_scale_stride);
+                  }
+                }
+                if constexpr (Config::kFusedGroupToken)
+                  if (thread.input_col == 0) token_scales[write.output_row] = 0.f;
+              }
+              if constexpr (Config::kPhase != ProcessInputQuantizationPhase::CollectAbsmax) {
+                store_packed<kPackedBytes>(write.template output<TargetType::kBits>(output), zero_packed, true);
+              }
+            }
+          }
+        } else {
+          float zero_values[V] = {};
+          PRAGMA_UNROLL
+          for (uint32_t route = 0; route < Config::kOutputsPerToken; route++) {
+            auto write = ProcessInputThreadTask<Config>(ctx, route);
+            if (!write.skip_output) {
+              SourceType *destination = reinterpret_cast<SourceType *>(write.template output<sizeof(SourceType) * 8>(output));
+              store_values<SourceType, V>(destination, zero_values, true);
+            }
+          }
+        }
+        if constexpr (Config::kUsePdl) {
+          __syncthreads();
+          if (threadIdx.x == 0) griddepcontrol_launch_dependents();
+        }
+        return;
+      }
+    }
+
     float values[V];
     if (!thread.skip_read) {
       const SourceType *input2 = reinterpret_cast<const SourceType *>(input);
@@ -259,6 +316,13 @@ __global__ __launch_bounds__(kTokensPerBlock * 32) void finalize_group_token_sca
   Config ctx(
       shared, expert_tokens, scatter_idx, num_valid_tokens, num_input_rows, num_output_rows,
       max_tokens_per_expert, use_int64_expert_tokens, use_int64_scatter_idx, use_int64_num_valid_tokens);
+  const bool cta_has_work = kTokensPerBlock == 1 ? (ctx.load || ctx.zero) : (__syncthreads_or(ctx.load || ctx.zero) != 0);
+  if (!cta_has_work) {
+    if constexpr (Config::kUsePdl) {
+      if (threadIdx.x == 0) griddepcontrol_launch_dependents();
+    }
+    return;
+  }
   uint32_t lane = threadIdx.x & 31;
   uint64_t source_row = ~uint64_t{0};
   PRAGMA_UNROLL
@@ -268,17 +332,18 @@ __global__ __launch_bounds__(kTokensPerBlock * 32) void finalize_group_token_sca
   }
   bool active = source_row != ~uint64_t{0};
   uint32_t maximum = 0;
-  if (active)
+  if (active) {
     for (uint32_t group = lane; group < kGroupsPerToken; group += 32)
       maximum = max(maximum, static_cast<uint32_t>(input[source_row * kGroupsPerToken + group]));
 #if __CUDA_ARCH__ >= 800
-  maximum = warp_max(maximum);
+    maximum = warp_max(maximum);
 #else
-  PRAGMA_UNROLL
-  for (uint32_t step = 16; step >= 1; step >>= 1)
-    maximum = max(maximum, __shfl_down_sync(0xFFFFFFFFu, maximum, step));
-  maximum = __shfl_sync(0xFFFFFFFFu, maximum, 0);
+    PRAGMA_UNROLL
+    for (uint32_t step = 16; step >= 1; step >>= 1)
+      maximum = max(maximum, __shfl_down_sync(0xFFFFFFFFu, maximum, step));
+    maximum = __shfl_sync(0xFFFFFFFFu, maximum, 0);
 #endif
+  }
   float token_scale = maximum == 0 ? 0.f : token_scale_from_m3(static_cast<uint16_t>(maximum));
   PRAGMA_UNROLL
   for (uint32_t route = 0; route < Config::kOutputsPerToken; ++route) {
