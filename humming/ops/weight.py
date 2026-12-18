@@ -285,7 +285,7 @@ def _process_mxfp4_w4a8_weight_op(
 
     repeat_count = inputs.nelement() // delta_scale_offsets.nelement() // 4
     assert is_power_of_two(repeat_count)
-    delta_scale_offsets = delta_scale_offsets.repeat_interleave(repeat_count, -1)
+    assert inputs.nelement() == delta_scale_offsets.nelement() * repeat_count * 4
 
     outputs, returned_outputs = _prepare_output(outputs, inputs.shape, inputs.dtype, inputs.device)
 
