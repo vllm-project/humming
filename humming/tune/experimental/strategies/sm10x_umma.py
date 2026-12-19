@@ -95,9 +95,9 @@ class Sm10xUmmaStrategy(BaseMmaStrategy):
             return False
         if layer.a_dtype == dtypes.int8 and bm > 32 and bm % 16 != 0:
             return False
-        if bn not in (128, 256, 512) or layer.shape_n % bn != 0:
+        if bn not in (128, 256, 512) or layer.shape_n % 64 != 0:
             return False
-        if bk * a_bits < 512 or layer.shape_k % bk != 0:
+        if bk * a_bits < 512:
             return False
         if not self._is_depth_aligned_to_scales(problem, bk):
             return False
@@ -111,7 +111,6 @@ class Sm10xUmmaStrategy(BaseMmaStrategy):
         if cta_group == 2:
             is_valid_2cta = (
                 bm % 16 == 0
-                and layer.shape_n % (2 * bn) == 0
                 and ctas == 1
                 and not layer.is_block_weight_scale
                 and device.num_sms >= 2
@@ -256,10 +255,10 @@ class Sm10xUmmaStrategy(BaseMmaStrategy):
         if cache_key in cache:
             return cache[cache_key]
 
-        if layer.shape_n % bn != 0 or layer.shape_k % bk != 0:
+        if layer.shape_n % 64 != 0:
             cache[cache_key] = None
             return None
-        if cta_group == 2 and (layer.shape_n % (2 * bn) != 0 or layer.is_block_weight_scale):
+        if cta_group == 2 and layer.is_block_weight_scale:
             cache[cache_key] = None
             return None
 
@@ -466,6 +465,15 @@ class Sm10xUmmaStrategy(BaseMmaStrategy):
         double_k = 2 * stage_k
         half_k = 512 // a_bits
 
+        eff_k = max(1, layer.shape_k - layer.pad_shape_k)
+
+        def is_valid_bk(bk: int) -> bool:
+            if not self._is_depth_aligned_to_scales(problem, bk):
+                return False
+            if layer.shape_k % bk == 0:
+                return True
+            return eff_k >= bk and (math.ceil(eff_k / bk) * bk) / eff_k <= 1.25
+
         is_raw_weight = layer.use_raw_weight
         if is_moe:
             raw_bks = [min(512, 4 * stage_k), double_k, stage_k]
@@ -473,20 +481,12 @@ class Sm10xUmmaStrategy(BaseMmaStrategy):
                 a_bits == 4 and not is_raw_weight and layer.b_dtype.num_bits == 3
             ):
                 raw_bks.append(half_k)
-            preferred_bks = [
-                bk
-                for bk in dict.fromkeys(raw_bks)
-                if layer.shape_k % bk == 0 and self._is_depth_aligned_to_scales(problem, bk)
-            ]
+            preferred_bks = [bk for bk in dict.fromkeys(raw_bks) if is_valid_bk(bk)]
         else:
             raw_dense_bks = [double_k, stage_k]
             if layer.shape_k <= 2048 or layer.shape_k % stage_k != 0:
                 raw_dense_bks.append(half_k)
-            preferred_bks = [
-                bk
-                for bk in dict.fromkeys(raw_dense_bks)
-                if layer.shape_k % bk == 0 and self._is_depth_aligned_to_scales(problem, bk)
-            ]
+            preferred_bks = [bk for bk in dict.fromkeys(raw_dense_bks) if is_valid_bk(bk)]
 
         if eval_ctx is None:
             eval_ctx = self._make_eval_context(problem)
@@ -503,9 +503,18 @@ class Sm10xUmmaStrategy(BaseMmaStrategy):
                 min_bm = 8
             allow_bn512 = is_moe and cta_group == 1 and is_raw_weight
             block_ns: tuple[int, ...] = (128, 256, 512) if allow_bn512 else (128, 256)
-            for block_n in block_ns:
-                if layer.shape_n % (block_n * cta_group) != 0:
-                    continue
+            eff_n = max(1, layer.shape_n - layer.pad_shape_n)
+            valid_block_ns = (
+                [
+                    bn
+                    for bn in block_ns
+                    if layer.shape_n % (bn * 2) == 0
+                    or (eff_n >= bn * 2 and (math.ceil(eff_n / (bn * 2)) * (bn * 2)) / eff_n <= 1.15)
+                ]
+                if cta_group == 2
+                else self._valid_block_ns(problem, block_ns)
+            )
+            for block_n in valid_block_ns:
                 ctas_opts = (1, 2) if (cta_group == 1 and (is_moe or block_n == 128)) else (1,)
                 block_m_kwargs: dict[str, Any] = {
                     "min_bm": min_bm,
@@ -566,14 +575,12 @@ class Sm10xUmmaStrategy(BaseMmaStrategy):
                             self._append_scheduled_tile(problem, tile, pool, seen_keys, eval_ctx=eval_ctx)
 
         # Fallback to half_k if resource constraints excluded all deeper-K candidates.
-        if not pool and layer.shape_k % half_k == 0:
+        if not pool and is_valid_bk(half_k):
             tight_fallback_bm = min(128, max(8, self._align_m(problem, problem.shape_m, 1)))
             fallback_bms = tuple(
                 dict.fromkeys(bm for bm in (tight_fallback_bm, 64, 128) if bm <= tight_fallback_bm)
             )
-            for block_n in (128, 256):
-                if layer.shape_n % block_n != 0:
-                    continue
+            for block_n in self._valid_block_ns(problem, (128, 256)):
                 for bm in fallback_bms:
                     tile = self._make_umma_tile(
                         problem, bm, block_n, half_k, cta_group=1, ctas=1, tile_cache=tile_cache
@@ -832,33 +839,16 @@ class Sm10xUmmaStrategy(BaseMmaStrategy):
             if tma_a_cfg is not None:
                 yield tma_a_cfg
 
-        if level >= 2:
-            if not is_moe and self._can_flip_evict_weights(
-                problem,
-                config,
-                m_tiles=m_tiles,
-                max_m_tiles=4,
-                cluster_size=cta_group,
-                allow_disable_dense=False,
-            ):
-                evicted = validate(config | {"evict_weights_first": not config["evict_weights_first"]})
-                if evicted is not None:
-                    yield evicted
-
-            for raster in self._iter_refine_rasters(
-                problem,
-                config,
-                m_groups=m_tiles,
-                n_groups=n_groups,
-                multi_cast_a=cta_group,
-                multi_cast_b=1,
-                max_dense_raster=8,
-                allowed_moe_rasters=(1, 4, 8, 16),
-            ):
-                raster_cfg = validate(config | {"raster_group_m": raster})
-                if raster_cfg is not None:
-                    yield raster_cfg
-        elif config.get("raster_group_m", 1) > 1:
-            raster_fallback = validate(config | {"raster_group_m": 1})
-            if raster_fallback is not None:
-                yield raster_fallback
+        yield from self._refine_evict_and_raster(
+            problem,
+            config,
+            level=level,
+            validate=validate,
+            m_tiles=m_tiles,
+            n_tiles=n_groups,
+            n_groups=n_groups,
+            cluster_size=cta_group,
+            multi_cast_a=cta_group,
+            allow_moe_evict=False,
+            allowed_moe_rasters=(1, 4, 8, 16),
+        )

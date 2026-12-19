@@ -122,7 +122,7 @@ def _is_legal_geometry(
 ) -> bool:
     if block_shape[0] > 256:
         return False
-    if layer_config.shape_n % block_shape[1] or layer_config.shape_k % block_shape[2]:
+    if layer_config.shape_n % 64:
         return False
     if any(block % warp for block, warp in zip(block_shape, warp_shape, strict=True)):
         return False
@@ -461,7 +461,7 @@ def _try_combine_candidate(
     num_threads = num_math_threads + (128 if config["use_warp_spec"] else 0)
     if mma_type == MmaType.UMMA:
         if config["umma_cta_group_size"] == 2:
-            if block_shape[0] % 16 or layer_config.shape_n % (2 * block_shape[1]):
+            if block_shape[0] % 16:
                 return None
         num_math_threads = 128
         dequant_threads = 0 if layer_config.use_raw_weight else 128 * config["umma_num_dequant_warpgroups"]
@@ -472,8 +472,6 @@ def _try_combine_candidate(
     if use_warp_group and num_math_threads % 128:
         return None
     if mma_type == MmaType.WGMMA and config["num_stages"] < 3:
-        return None
-    if layer_config.shape_n % (block_shape[1] * config["multi_cast_size_a"]):
         return None
     if compute_config.use_batch_invariant and (config["use_stream_k"] or block_shape[2] != warp_shape[2]):
         return None

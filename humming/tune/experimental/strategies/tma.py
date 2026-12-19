@@ -152,7 +152,7 @@ class TmaMmaStrategy(BaseMmaStrategy):
                 return False
         if any(b % w != 0 for b, w in zip(block, warp, strict=True)):
             return False
-        if layer.shape_k % block[2] != 0 or layer.shape_n % block[1] != 0:
+        if layer.shape_n % 64 != 0:
             return False
 
         if not self._is_depth_aligned_to_scales(problem, block[2]):
@@ -215,7 +215,7 @@ class TmaMmaStrategy(BaseMmaStrategy):
             return tile_cache[cache_key]
 
         layer = problem.layer_config
-        if layer.shape_n % bn != 0 or layer.shape_k % bk != 0:
+        if layer.shape_n % 64 != 0:
             tile_cache[cache_key] = None
             return None
         if bm % wm != 0 or bn % wn != 0 or bk % wk != 0:
@@ -272,7 +272,7 @@ class TmaMmaStrategy(BaseMmaStrategy):
             return tile_cache[cache_key]
 
         layer = problem.layer_config
-        if layer.shape_n % bn != 0 or layer.shape_k % bk != 0:
+        if layer.shape_n % 64 != 0:
             tile_cache[cache_key] = None
             return None
         if bm % wm != 0 or bn % wn != 0 or bk % wk != 0:
@@ -433,6 +433,13 @@ class TmaMmaStrategy(BaseMmaStrategy):
                 iter_mult *= 1.32
 
         is_h20 = device.sm_version == 90 and self._is_h20_device(device)
+        if bm <= 16 and not is_h20 and tiles > device.num_sms:
+            if active_ctas == 1:
+                iter_mult *= 1.32
+            elif active_ctas == 2:
+                iter_mult *= 1.14
+            elif active_ctas == 3:
+                iter_mult *= 1.05
         epilogue_base = (
             (520.0 if is_decode_ws else 240.0) if use_ws else (160.0 if use_tma else 110.0)
         ) + split_k_epilogue
@@ -488,14 +495,15 @@ class TmaMmaStrategy(BaseMmaStrategy):
                 if eff_m <= 32
                 else (base_k, 2 * base_k, 4 * base_k)
             )
+        eff_k = max(1, layer.shape_k - layer.pad_shape_k)
         bks = [
             bk
             for bk in raw_bks
-            if layer.shape_k % bk == 0
+            if (layer.shape_k % bk == 0 or (eff_k >= bk and (math.ceil(eff_k / bk) * bk) / eff_k <= 1.25))
             and self._is_depth_aligned_to_scales(problem, bk)
             and (not batch_invariant or self._is_bi_partial_accum_depth_valid(problem, bk))
         ]
-        if not bks and layer.shape_k % base_k == 0 and self._is_depth_aligned_to_scales(problem, base_k):
+        if not bks and self._is_depth_aligned_to_scales(problem, base_k):
             if not batch_invariant or self._is_bi_partial_accum_depth_valid(problem, base_k):
                 bks = [base_k]
         return bks
@@ -666,9 +674,7 @@ class TmaMmaStrategy(BaseMmaStrategy):
             or is_int4
             or (is_int8 and bool(layer.use_flat_weight) and shape_n >= 4096)
         )
-        for bn in (64, 128, 256):
-            if layer.shape_n % bn != 0:
-                continue
+        for bn in self._valid_block_ns(problem, (64, 128, 256)):
             block_ms = self._dynamic_block_m_candidates(
                 problem,
                 bn,

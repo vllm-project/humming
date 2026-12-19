@@ -1,6 +1,6 @@
 import math
 from abc import ABC, abstractmethod
-from collections.abc import Callable, Iterable
+from collections.abc import Callable, Iterable, Iterator
 from dataclasses import dataclass, field
 from functools import lru_cache
 from typing import Any, ClassVar
@@ -300,6 +300,55 @@ class BaseMmaStrategy(Strategy):
         return problem.shape_m / max(1, problem.layer_config.num_experts)
 
     @staticmethod
+    def _min_block_m(problem: TuningProblem) -> int:
+        layer = problem.layer_config
+        is_fp_low_bit = layer.a_dtype.is_floating_point_type and layer.a_dtype.num_bits < 16
+        is_sm12x_mxmma = problem.device.sm_version // 10 == 12 and layer.mxmma_supported
+        return 16 if (is_sm12x_mxmma or is_fp_low_bit) else 8
+
+    @staticmethod
+    def _is_bw_starved(device: DeviceProfile) -> bool:
+        return (
+            device.num_sms is not None
+            and device.memory_bandwidth_gbps > 0.0
+            and (device.memory_bandwidth_gbps / device.num_sms) < 7.0
+        )
+
+    @staticmethod
+    def _valid_block_ns(
+        problem: TuningProblem,
+        candidates: tuple[int, ...] = (256, 128, 64),
+        *,
+        max_n_pad: float = 1.15,
+    ) -> list[int]:
+        shape_n = problem.layer_config.shape_n
+        eff_n = max(1, shape_n - problem.layer_config.pad_shape_n)
+        valid: list[int] = []
+        for bn in candidates:
+            if shape_n % bn == 0:
+                valid.append(bn)
+            elif max_n_pad > 1.0 and eff_n >= bn:
+                n_pad = (math.ceil(eff_n / bn) * bn) / eff_n
+                if n_pad <= max_n_pad:
+                    valid.append(bn)
+        return valid
+
+    def _estimate_tiles(
+        self, problem: TuningProblem, bm: int, bn: int, *, eval_ctx: _ProblemEvalContext | None = None
+    ) -> int:
+        layer = problem.layer_config
+        eff_n = max(1, layer.shape_n - layer.pad_shape_n)
+        n_tiles = max(1, math.ceil(eff_n / bn))
+        if self._is_moe(problem):
+            if eval_ctx is not None:
+                m_tiles = max(1, math.ceil(eval_ctx.get_moe_profile(bm).expected_m_blocks))
+            else:
+                m_tiles = max(1, math.ceil(self._moe_profile(problem, bm).expected_m_blocks))
+        else:
+            m_tiles = max(1, math.ceil(problem.shape_m / bm))
+        return m_tiles * n_tiles
+
+    @staticmethod
     def _moe_profile(problem: TuningProblem, block_m: int) -> MoeRowProfile:
         distributions = get_moe_distributions(problem.expert_probability_cv)
         return analyze_moe_rows(problem.shape_m, problem.layer_config.num_experts, block_m, distributions)
@@ -399,9 +448,9 @@ class BaseMmaStrategy(Strategy):
         *,
         allow_multicast: bool = True,
     ) -> bool:
-        layer, device = problem.layer_config, problem.device
+        device = problem.device
         assert device.num_sms is not None
-        block_m, block_n, _ = config["block_shape"]
+        block_m = config["block_shape"][0]
         multi_cast_a = config.get("multi_cast_size_a", 1)
         multi_cast_b = config.get("multi_cast_size_b", 1)
         if multi_cast_a > 1 and multi_cast_b > 1:
@@ -411,13 +460,7 @@ class BaseMmaStrategy(Strategy):
 
         is_ws_tma = bool(config.get("use_warp_spec", False)) and bool(config.get("use_tma", False))
         if multi_cast_a > 1:
-            shape_n = layer.shape_n - layer.pad_shape_n
-            is_valid_mc_a = (
-                is_ws_tma
-                and layer.shape_n % (block_n * multi_cast_a) == 0
-                and shape_n % (block_n * multi_cast_a) == 0
-                and device.num_sms >= multi_cast_a
-            )
+            is_valid_mc_a = is_ws_tma and device.num_sms >= multi_cast_a
             if not is_valid_mc_a:
                 return False
         if multi_cast_b > 1:
@@ -1021,6 +1064,99 @@ class BaseMmaStrategy(Strategy):
             seen_effective.add(effective)
             selected.append(raster)
         return tuple(selected)
+
+    def _refine_sk_and_stages(
+        self,
+        problem: TuningProblem,
+        config: dict[str, Any],
+        *,
+        level: int,
+        validate: Any,
+        max_dp_ctas: int,
+        stage_cap: int,
+        k_iters: int,
+        moe_stage_deltas: tuple[int, ...] = (),
+    ) -> Iterator[dict[str, Any]]:
+        is_moe = self._is_moe(problem)
+        can_flip_sk = (
+            (not is_moe or config["use_stream_k"] or level >= 2)
+            and not problem.use_batch_invariant
+            and self._can_flip_stream_k_in_refine(problem, config)
+        )
+        if can_flip_sk:
+            next_sk = not config["use_stream_k"]
+            flip_base = config
+            if not is_moe and not next_sk and config["num_ctas_per_sm"] > max_dp_ctas:
+                flip_base = config | {"num_ctas_per_sm": max_dp_ctas}
+            flipped = validate(self._apply_schedule(problem, flip_base, next_sk))
+            if flipped is not None:
+                yield flipped
+
+        max_stages = min(stage_cap, max(2, k_iters))
+        if level >= 2:
+            stage_list = [s for s in range(2, max_stages + 1) if s != config["num_stages"]]
+        else:
+            deltas = moe_stage_deltas if is_moe else (1, -1)
+            stage_list = [
+                config["num_stages"] + d for d in deltas if 2 <= config["num_stages"] + d <= max_stages
+            ]
+        for next_stages in stage_list:
+            staged = validate(self._with_num_stages(problem, config, next_stages))
+            if staged is not None:
+                yield staged
+
+    def _refine_evict_and_raster(
+        self,
+        problem: TuningProblem,
+        config: dict[str, Any],
+        *,
+        level: int,
+        validate: Any,
+        m_tiles: int,
+        n_tiles: int,
+        m_groups: int | None = None,
+        n_groups: int | None = None,
+        cluster_size: int = 1,
+        multi_cast_a: int = 1,
+        multi_cast_b: int = 1,
+        allow_moe_evict: bool = True,
+        allow_disable_dense: bool | None = None,
+        allow_dense_raster_one: bool = False,
+        allowed_moe_rasters: tuple[int, ...] = (1, 4, 8),
+    ) -> Iterator[dict[str, Any]]:
+        is_moe = self._is_moe(problem)
+        if level >= 2:
+            can_evict = (allow_moe_evict or not is_moe) and self._can_flip_evict_weights(
+                problem,
+                config,
+                m_tiles=m_tiles,
+                max_m_tiles=4,
+                cluster_size=cluster_size,
+                allow_disable_dense=allow_moe_evict if allow_disable_dense is None else allow_disable_dense,
+            )
+            if can_evict:
+                evicted = validate(config | {"evict_weights_first": not config["evict_weights_first"]})
+                if evicted is not None:
+                    yield evicted
+
+            for raster in self._iter_refine_rasters(
+                problem,
+                config,
+                m_groups=m_tiles if m_groups is None else m_groups,
+                n_groups=n_tiles if n_groups is None else n_groups,
+                multi_cast_a=multi_cast_a,
+                multi_cast_b=multi_cast_b,
+                max_dense_raster=8,
+                allow_dense_raster_one=allow_dense_raster_one,
+                allowed_moe_rasters=allowed_moe_rasters,
+            ):
+                raster_cfg = validate(config | {"raster_group_m": raster})
+                if raster_cfg is not None:
+                    yield raster_cfg
+        elif config.get("raster_group_m", 1) > 1:
+            raster_fallback = validate(config | {"raster_group_m": 1})
+            if raster_fallback is not None:
+                yield raster_fallback
 
     def _stage_unroll_for_config(
         self,

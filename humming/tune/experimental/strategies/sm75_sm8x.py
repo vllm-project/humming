@@ -7,7 +7,7 @@ from humming.tune.candidate import TuningProblem
 from humming.tune.experimental.strategies.base import BaseMmaStrategy, _ProblemEvalContext
 from humming.utils.math import round_up
 
-_CLEAN_M_STEPS = (8, 16, 32, 48, 64, 80, 96, 112, 128)
+_CLEAN_M_STEPS = (8, 16, 32, 48, 64, 96, 128)
 
 
 def _largest_pow2_le(value: int) -> int:
@@ -124,11 +124,6 @@ class Sm75Sm8xMmaStrategy(BaseMmaStrategy):
         has_non_fused_group_weight = layer.is_group_weight_scale and not layer.use_fused_e8m0_scale
         return layer.shape_n >= 64 or not has_non_fused_group_weight
 
-    @staticmethod
-    def _min_block_m(problem: TuningProblem) -> int:
-        a_dtype = problem.layer_config.a_dtype
-        return 16 if a_dtype.is_floating_point_type and a_dtype.num_bits < 16 else 8
-
     def _get_register_budget(self, problem: TuningProblem) -> tuple[int, int, int]:
         """Return (accum_div, max_total_accum_regs, non_accum_regs) from silicon spill cliffs."""
         layer = problem.layer_config
@@ -208,7 +203,7 @@ class Sm75Sm8xMmaStrategy(BaseMmaStrategy):
             return tile_cache[cache_key]
 
         layer = problem.layer_config
-        if layer.shape_n % bn != 0 or layer.shape_k % bk != 0:
+        if layer.shape_n % 64 != 0:
             tile_cache[cache_key] = None
             return None
         if bm % wm != 0 or bn % wn != 0 or bk % wk != 0:
@@ -245,17 +240,6 @@ class Sm75Sm8xMmaStrategy(BaseMmaStrategy):
         tile_cache[cache_key] = None
         return None
 
-    def _estimate_tiles(self, problem: TuningProblem, bm: int, bn: int) -> int:
-        layer = problem.layer_config
-        n_tiles = max(1, layer.shape_n // bn)
-        if self._is_moe(problem):
-            m_tiles = max(
-                1, int(math.ceil(max(1.0, self._moe_tpe(problem)) / bm)) * max(1, layer.num_experts)
-            )
-        else:
-            m_tiles = max(1, math.ceil(problem.shape_m / bm))
-        return m_tiles * n_tiles
-
     def _construct_warps(
         self,
         problem: TuningProblem,
@@ -287,25 +271,47 @@ class Sm75Sm8xMmaStrategy(BaseMmaStrategy):
             if ((wm * wn) // accum_div) * (2 if has_partial else 1) <= max_total_accum:
                 warps.append((wm, wn, wk))
 
-        if bm >= 112 and bn == 256 and not has_partial and bm % (2 * min_bm) == 0:
+        m_split_align = max(min_bm, 16) if bm >= 32 else min_bm
+        if bm >= 112 and bn == 256 and not has_partial and bm % (2 * m_split_align) == 0:
             append_if_safe(bm // 2, 64, bk)
 
         for target_w in (8, 4) if (bn == 256 or bm >= 128) else (4, 8):
-            # 1. Split bn via wn -> 2. Split bk via wk -> 3. Split bm via wm.
-            warps_n = _largest_pow2_le(min(target_w, bn // min_wn))
-            wn = bn // warps_n
-            rem_n = target_w // warps_n
-            max_wk_split = 4 if (bm <= 32 and bn == 64) else 2
-            warps_k = (
-                _largest_pow2_le(min(rem_n, bk // min_wk, max_wk_split)) if (rem_n > 1 and can_split_k) else 1
-            )
-            wk = bk // warps_k
-            rem_k = target_w // (warps_n * warps_k)
-            warps_m = rem_k if (rem_k > 1 and bm % (rem_k * min_bm) == 0) else 1
-            wm = bm // warps_m
+            # When bm is large enough to split cleanly along M (bm >= 96, or bm >= 64 at 8 warps),
+            # reserve 2 warps for M first so we avoid huge wm (80..128) / skinny wn=16 tiles.
+            prefer_m_split = bm % (2 * m_split_align) == 0 and (bm >= 96 or (bm >= 64 and target_w >= 8))
+            if prefer_m_split:
+                warps_m = 2
+                rem_m = target_w // warps_m
+                eff_min_wn = max(min_wn, 32)
+                warps_n = _largest_pow2_le(min(rem_m, bn // eff_min_wn))
+                wn = bn // warps_n
+                rem_n = rem_m // warps_n
+                max_wk_split = 4 if (bm <= 32 and bn == 64) else 2
+                warps_k = (
+                    _largest_pow2_le(min(rem_n, bk // min_wk, max_wk_split))
+                    if (rem_n > 1 and can_split_k)
+                    else 1
+                )
+                wk = bk // warps_k
+                wm = bm // warps_m
+            else:
+                # 1. Split bn via wn -> 2. Split bk via wk -> 3. Split bm via wm.
+                warps_n = _largest_pow2_le(min(target_w, bn // min_wn))
+                wn = bn // warps_n
+                rem_n = target_w // warps_n
+                max_wk_split = 4 if (bm <= 32 and bn == 64) else 2
+                warps_k = (
+                    _largest_pow2_le(min(rem_n, bk // min_wk, max_wk_split))
+                    if (rem_n > 1 and can_split_k)
+                    else 1
+                )
+                wk = bk // warps_k
+                rem_k = target_w // (warps_n * warps_k)
+                warps_m = rem_k if (rem_k > 1 and bm % (rem_k * m_split_align) == 0) else 1
+                wm = bm // warps_m
 
             if ((wm * wn) // accum_div) * (2 if has_partial else 1) > max_total_accum:
-                if bm % (warps_m * 2 * min_bm) == 0 and (warps_m * 2 * warps_n * warps_k) <= 8:
+                if bm % (warps_m * 2 * m_split_align) == 0 and (warps_m * 2 * warps_n * warps_k) <= 8:
                     wm = bm // (warps_m * 2)
                 elif wn >= 2 * min_wn and (warps_m * warps_n * 2 * warps_k) <= 8:
                     wn = bn // (warps_n * 2)
@@ -348,25 +354,24 @@ class Sm75Sm8xMmaStrategy(BaseMmaStrategy):
         k_scale = self._k_scale(problem)
         eff_k = layer.shape_k - layer.pad_shape_k
         k_iters = max(1, math.ceil(eff_k / bk))
-        tiles = self._estimate_tiles(problem, bm, bn)
+        tiles = self._estimate_tiles(problem, bm, bn, eval_ctx=eval_ctx)
         accum_div, max_total_accum, non_accum_regs = self._get_register_budget(problem)
         tile_cache = eval_ctx.layer.tile_cache
 
         if batch_invariant:
             use_sk = False
         if use_sk:
-            is_a4 = layer.a_dtype.num_bits == 4
             if k_iters < 4:
                 return None
             if is_moe:
-                if eff_k <= (128 if is_a4 else 256):
+                if k_iters < 6:
                     return None
             else:
                 if bm == 8 and problem.shape_m > 8:
                     return None
                 if tiles >= num_sms and tiles % num_sms == 0:
                     return None
-                if tiles >= num_sms and eff_k < (512 if is_a4 else 1024):
+                if tiles >= num_sms and k_iters < 16:
                     return None
 
         warps = self._construct_warps(problem, bm=bm, bn=bn, bk=bk, batch_invariant=batch_invariant)
@@ -479,12 +484,11 @@ class Sm75Sm8xMmaStrategy(BaseMmaStrategy):
         is_moe = self._is_moe(problem)
         eff_m = self._moe_tpe(problem) if is_moe else float(problem.shape_m)
 
-        valid_bns = [bn for bn in (256, 128, 64) if layer.shape_n % bn == 0]
+        valid_bns = self._valid_block_ns(problem)
         valid_bks = [
             bk_a16 * k_scale
             for bk_a16 in (32, 64, 128, 256)
-            if layer.shape_k % (bk_a16 * k_scale) == 0
-            and self._is_depth_aligned_to_scales(problem, bk_a16 * k_scale)
+            if self._is_depth_aligned_to_scales(problem, bk_a16 * k_scale)
             and (
                 not (batch_invariant and has_partial)
                 or self._is_bi_partial_accum_depth_valid(problem, bk_a16 * k_scale)
@@ -565,7 +569,7 @@ class Sm75Sm8xMmaStrategy(BaseMmaStrategy):
             if not cands:
                 return valid_bks[0]
 
-            tiles = self._estimate_tiles(problem, bm, bn_check)
+            tiles = self._estimate_tiles(problem, bm, bn_check, eval_ctx=eval_ctx)
             if use_sk:
                 if bm <= 16 and k_ratio >= 4096:
                     min_work = num_sms // 2
@@ -605,18 +609,25 @@ class Sm75Sm8xMmaStrategy(BaseMmaStrategy):
                 )
             base_ctas = base_cfg["num_ctas_per_sm"] if base_cfg is not None else 1
             base_stages = base_cfg["num_stages"] if base_cfg is not None else 2
+            max_useful_ctas = (
+                base_ctas
+                if (probe_sk and tiles >= num_sms and eff_k >= 16 * max(base_bk, 64 * k_scale))
+                else max(1, math.ceil(tiles / num_sms))
+            )
+            eff_base_ctas = min(base_ctas, max_useful_ctas)
             base_warps = (
                 (bm // base_cfg["warp_shape"][0])
                 * (bn_check // base_cfg["warp_shape"][1])
                 * (base_bk // base_cfg["warp_shape"][2])
-                * base_ctas
+                * eff_base_ctas
                 if base_cfg is not None
                 else 4
             )
-            min_iters = 4 if bm >= 48 else 3
+            min_iters = 2 if (bm <= 16 or (bm >= 48 and eff_k <= 2 * cands[-1])) else (4 if bm >= 48 else 3)
             need_multi_cta = (
-                (bm >= 48 or probe_sk or tiles >= 2 * num_sms)
-                and base_ctas >= 2
+                not probe_sk
+                and (bm >= 48 or tiles >= 2 * num_sms)
+                and eff_base_ctas >= 2
                 and (device.sm_version == 75 or base_stages >= 3)
             )
 
@@ -638,15 +649,16 @@ class Sm75Sm8xMmaStrategy(BaseMmaStrategy):
                 if device.sm_version >= 80 and cfg["num_stages"] < 3:
                     continue
                 ctas = cfg["num_ctas_per_sm"]
+                eff_ctas = min(ctas, max_useful_ctas)
                 total_warps = (
                     (bm // cfg["warp_shape"][0])
                     * (bn_check // cfg["warp_shape"][1])
                     * (bk // cfg["warp_shape"][2])
-                    * ctas
+                    * eff_ctas
                 )
                 if total_warps < min(8, base_warps):
                     continue
-                if need_multi_cta and ctas < 2:
+                if need_multi_cta and eff_ctas < 2:
                     continue
                 return bk
             return base_bk
@@ -664,7 +676,7 @@ class Sm75Sm8xMmaStrategy(BaseMmaStrategy):
             best_pow2_pad = min(math.ceil(shape_m / 128) * 128, math.ceil(shape_m / 64) * 64)
             best_cand: int | None = None
             best_pad = best_pow2_pad
-            for cand_bm in (112, 96, 80, 48):
+            for cand_bm in (96, 48):
                 if cand_bm < min_bm:
                     continue
                 cand_pad = math.ceil(shape_m / cand_bm) * cand_bm
@@ -699,9 +711,20 @@ class Sm75Sm8xMmaStrategy(BaseMmaStrategy):
             tiles_256 = self._estimate_tiles(problem, bm, 256) if 256 in valid_bns else 0
 
             if tiles_64 < num_sms:
-                # Subcase 1a: Underfilled SMs — bn=64 DP (max SMs, zero SK overhead) + bn=64 SK lead.
-                emit(bm, 64, pick_bk_for_bm(bm, 64), False)
-                emit(bm, 64, pick_sk_bk(bm, 64), True)
+                # Subcase 1a: Underfilled SMs — lead with SK when K is long enough to amortize SK.
+                bk_1a_dp = pick_bk_for_bm(bm, 64)
+                bk_1a_sk = pick_sk_bk(bm, 64)
+                sk_first_1a = (
+                    not batch_invariant
+                    and tiles_64 < int(0.75 * num_sms)
+                    and eff_k >= 16 * max(bk_1a_sk, 64 * k_scale)
+                )
+                if sk_first_1a:
+                    emit(bm, 64, bk_1a_sk, True)
+                    emit(bm, 64, bk_1a_dp, False)
+                else:
+                    emit(bm, 64, bk_1a_dp, False)
+                    emit(bm, 64, bk_1a_sk, True)
                 half_bm = bm // 2
                 can_split_bm = bm >= 16 and half_bm >= min_bm and eff_m > half_bm
                 high_m_pad = (bm - eff_m) / bm >= 0.25
@@ -710,7 +733,7 @@ class Sm75Sm8xMmaStrategy(BaseMmaStrategy):
                     and 64 in valid_bns
                     and self._estimate_tiles(problem, half_bm, 64) >= int(0.65 * num_sms)
                 )
-                if bm == 32 and layer.shape_n <= 256 and k_ratio >= 4096 and min_bm <= 16:
+                if bm in (24, 32) and layer.shape_n <= 256 and k_ratio >= 4096 and min_bm <= 16:
                     emit(16, 64, pick_sk_bk(16, 64), True)
                 elif can_split_bm and (high_m_pad or half_fills_sm):
                     emit(half_bm, 64, pick_bk_for_bm(half_bm, 64), False)
@@ -738,8 +761,15 @@ class Sm75Sm8xMmaStrategy(BaseMmaStrategy):
                     emit(bm * 2, 128, pick_bk_for_bm(bm * 2), True)
             else:
                 # Subcase 1b: Half-to-full SMs (e.g. 8192x8192 M=1, 24576x768 M=1).
+                bk_1b_sk = pick_sk_bk(bm, 128) if 128 in valid_bns else bk_big
+                lead_sk_1b = (
+                    not batch_invariant
+                    and 128 in valid_bns
+                    and tiles_128 < int(0.75 * num_sms)
+                    and eff_k >= 16 * max(bk_1b_sk, 64 * k_scale)
+                )
                 if 128 in valid_bns:
-                    emit(bm, 128, bk_big, tiles_128 < num_sms)
+                    emit(bm, 128, bk_1b_sk if lead_sk_1b else pick_bk_for_bm(bm, 128), lead_sk_1b)
                 emit(bm, 64, bk_big, False)
                 half_bm = bm // 2
                 if is_moe and bm >= 16 and half_bm >= min_bm:
@@ -747,9 +777,14 @@ class Sm75Sm8xMmaStrategy(BaseMmaStrategy):
                 elif is_moe and bm * 2 <= 64:
                     emit(bm * 2, 128, pick_bk_for_bm(bm * 2), False)
                 elif 128 in valid_bns:
-                    emit(bm, 128, bk_mid, tiles_128 < num_sms)
+                    emit(bm, 128, bk_mid, lead_sk_1b)
                 if 256 in valid_bns and tiles_256 >= num_sms // 4:
-                    emit(bm, 256, bk_mid, tiles_256 < num_sms)
+                    sk_256 = (
+                        not batch_invariant
+                        and tiles_256 < int(0.75 * num_sms)
+                        and eff_k >= 16 * max(bk_mid, 64 * k_scale)
+                    )
+                    emit(bm, 256, bk_mid, sk_256)
                 else:
                     emit(bm, 64, bk_mid, True)
 
@@ -779,7 +814,7 @@ class Sm75Sm8xMmaStrategy(BaseMmaStrategy):
         # ------------------------------------------------------------------
         elif ref_tiles < 4 * num_sms:
             # Find best Full-SM DP branch (cut bm/bn just enough to fill SMs cleanly).
-            raw_dp_bms = [tighten_bm(b) for b in (128, 112, 96, 80, 64, 48, 32, 16)]
+            raw_dp_bms = [tighten_bm(b) for b in (128, 96, 64, 48, 32, 16)]
             if pad_bm is not None and pad_bm not in raw_dp_bms:
                 raw_dp_bms.insert(1, pad_bm)
             dp_bms = list(dict.fromkeys(bm for bm in raw_dp_bms if min_bm <= bm <= bm_anchor))
@@ -787,11 +822,33 @@ class Sm75Sm8xMmaStrategy(BaseMmaStrategy):
             if has_partial and 256 in dp_bns and len(dp_bns) > 1:
                 dp_bns.remove(256)
 
+            fit_cache: dict[tuple[int, int], bool] = {}
+
+            def can_build(bm: int, bn: int) -> bool:
+                key = (bm, bn)
+                cached = fit_cache.get(key)
+                if cached is not None:
+                    return cached
+                cfg = self._build_best_branch_config(
+                    problem,
+                    bm=bm,
+                    bn=bn,
+                    bk=valid_bks[0],
+                    use_sk=False,
+                    batch_invariant=batch_invariant,
+                    eval_ctx=eval_ctx,
+                )
+                ok = cfg is not None
+                fit_cache[key] = ok
+                return ok
+
             best_dp: tuple[int, int] | None = None
             best_dp_key: tuple | None = None
             for cand_bm in dp_bms:
                 for cand_bn in dp_bns:
                     if cand_bm > cand_bn and cand_bn < max(dp_bns):
+                        continue
+                    if not can_build(cand_bm, cand_bn):
                         continue
                     tiles = self._estimate_tiles(problem, cand_bm, cand_bn)
                     wave_eff = tiles / (math.ceil(tiles / num_sms) * num_sms)
@@ -810,8 +867,7 @@ class Sm75Sm8xMmaStrategy(BaseMmaStrategy):
                     if best_dp_key is None or key > best_dp_key:
                         best_dp_key = key
                         best_dp = (cand_bm, cand_bn)
-            assert best_dp is not None
-            bm_dp, bn_dp = best_dp
+            bm_dp, bn_dp = best_dp if best_dp is not None else (bm_anchor, ref_bn)
             bk_dp = pick_bk_for_bm(bm_dp, bn_dp)
 
             # Find best Anchor-M Stream-K branch (keep large bm, avoid excessive ctas_per_tile).
@@ -829,12 +885,44 @@ class Sm75Sm8xMmaStrategy(BaseMmaStrategy):
             bn_sk = 64 if use_bn64_sk else ref_bn
             bk_sk = pick_sk_bk(bm_sk, bn_sk)
 
-            dp_tiles = self._estimate_tiles(problem, bm_dp, bn_dp)
-            dp_leads = dp_tiles >= int(0.85 * num_sms) and bm_dp >= max(min_bm, bm_anchor // 2)
+            dp_tiles = self._estimate_tiles(problem, bm_dp, bn_dp, eval_ctx=eval_ctx)
+            dp_wave_eff = dp_tiles / (math.ceil(dp_tiles / num_sms) * num_sms)
+            has_long_k_r2 = eff_k >= 16 * max(bk_sk, 64 * k_scale)
+            sk_wave_eff_thresh = 0.75 if eff_k >= 32 * max(bk_sk, 64 * k_scale) else 0.65
+            dp_leads = (
+                batch_invariant
+                or not has_long_k_r2
+                or (
+                    dp_tiles >= int(0.85 * num_sms)
+                    and dp_wave_eff >= sk_wave_eff_thresh
+                    and bm_dp >= max(min_bm, bm_anchor // 2)
+                )
+            )
+            tiles_at_128_64 = (
+                self._estimate_tiles(problem, min(128, bm_anchor), 64, eval_ctx=eval_ctx)
+                if 64 in valid_bns
+                else num_sms
+            )
+            is_extreme_narrow_n = (
+                not is_moe
+                and not batch_invariant
+                and 64 in valid_bns
+                and layer.shape_n <= 512
+                and (eff_m <= 512.0 or tiles_at_128_64 < num_sms // 4)
+                and tiles_at_128_64 < num_sms // 2
+                and has_long_k_r2
+            )
             bm_small_dp = tighten_bm(min(64, bm_dp // 2) if bm_dp >= 64 else max(min_bm, bm_dp // 2))
             alt_bn_dp = 128 if (bn_dp != 128 and 128 in valid_bns) else (64 if 64 in valid_bns else ref_bn)
 
-            if dp_leads:
+            if is_extreme_narrow_n:
+                narrow_bm = max(min_bm, 16 if eff_m <= 64.0 else (32 if eff_m <= 256.0 else 48))
+                emitted_sk = emit(narrow_bm, 64, pick_sk_bk(narrow_bm, 64), True)
+                if eff_m >= 64.0 and narrow_bm != 32 and min_bm <= 32:
+                    emit(32, 64, pick_sk_bk(32, 64), True)
+                emit(bm_sk, bn_sk, bk_sk, True)
+                emit(bm_dp, bn_dp, bk_dp, False)
+            elif dp_leads:
                 emit(bm_dp, bn_dp, bk_dp, False)
                 emitted_sk = emit(bm_sk, bn_sk, bk_sk, True)
             else:
@@ -909,6 +997,61 @@ class Sm75Sm8xMmaStrategy(BaseMmaStrategy):
                 else:
                     bm_mid = bm_big // 2 if bm_big >= 32 else bm_big
 
+            bn_r3_lead = (
+                128
+                if (has_partial or layer.shape_n <= 512 or k_ratio <= 512) and 128 in valid_bns
+                else (256 if 256 in valid_bns else ref_bn)
+            )
+            # On 64KB-smem GPUs (e.g. SM75), 128x256 often collapses to 1 CTA / 2 stages while
+            # 64x256 fits 2 CTAs/SM (2x latency hiding + 2x weight reuse over 128x128 c1).
+            prefer_64x256_smem = False
+            if (
+                device.max_smem_size <= 64 * 1024
+                and not has_partial
+                and bn_r3_lead == 256
+                and bm_big > 64
+                and bm_mid == 64
+            ):
+                cfg_big_256 = self._build_best_branch_config(
+                    problem,
+                    bm=bm_big,
+                    bn=256,
+                    bk=pick_bk_for_bm(bm_big, 256),
+                    use_sk=False,
+                    batch_invariant=batch_invariant,
+                    eval_ctx=eval_ctx,
+                )
+                cfg_mid_256 = self._build_best_branch_config(
+                    problem,
+                    bm=bm_mid,
+                    bn=256,
+                    bk=pick_bk_for_bm(bm_mid, 256),
+                    use_sk=False,
+                    batch_invariant=batch_invariant,
+                    eval_ctx=eval_ctx,
+                )
+                prefer_64x256_smem = (
+                    cfg_mid_256 is not None
+                    and cfg_mid_256["num_ctas_per_sm"] >= 2
+                    and (
+                        cfg_big_256 is None
+                        or (cfg_big_256["num_ctas_per_sm"] == 1 and cfg_big_256["num_stages"] <= 2)
+                    )
+                )
+
+            bm_r3_lead = bm_mid if prefer_64x256_smem else bm_big
+            lead_tiles_r3 = self._estimate_tiles(problem, bm_r3_lead, bn_r3_lead, eval_ctx=eval_ctx)
+            lead_wave_eff_r3 = lead_tiles_r3 / (math.ceil(lead_tiles_r3 / num_sms) * num_sms)
+            bk_r3_sk = pick_sk_bk(bm_r3_lead, bn_r3_lead)
+            lead_sk_r3 = (
+                not batch_invariant
+                and lead_tiles_r3 < 4 * num_sms
+                and lead_wave_eff_r3 < 0.75
+                and eff_k >= 16 * max(bk_r3_sk, 64 * k_scale)
+            )
+            if lead_sk_r3:
+                emit(bm_r3_lead, bn_r3_lead, bk_r3_sk, True)
+
             if has_partial:
                 # Dual-accumulator: bn=256 spills/underperforms at large M; 128 and 64 lead.
                 emit(bm_big, 128, pick_bk_for_bm(bm_big, 128), False)
@@ -921,6 +1064,11 @@ class Sm75Sm8xMmaStrategy(BaseMmaStrategy):
                 emit(bm_mid, 64, pick_bk_for_bm(bm_mid, 64), False)
                 emit(bm_mid, 128, pick_bk_for_bm(bm_mid, 128), False)
                 emit(bm_big, 256, pick_bk_for_bm(bm_big, 256), False)
+            elif prefer_64x256_smem:
+                emit(bm_mid, 256, pick_bk_for_bm(bm_mid, 256), False)
+                emit(bm_big, 256, pick_bk_for_bm(bm_big, 256), False)
+                emit(bm_big, 128, pick_bk_for_bm(bm_big, 128), False)
+                emit(bm_mid, 128, pick_bk_for_bm(bm_mid, 128), False)
             else:
                 # Wide-N, long-K, single-accum: max tile area 128x256 / 64x256 / 128x128 / 64x128.
                 emit(bm_big, 256, pick_bk_for_bm(bm_big, 256), False)
@@ -934,24 +1082,22 @@ class Sm75Sm8xMmaStrategy(BaseMmaStrategy):
             elif is_moe:
                 raw_sat_bms = (bm_big, bm_anchor, bm_mid, 32, 96, 48)
             else:
-                raw_sat_bms = (bm_big, bm_anchor, bm_mid, pad_bm, 96, 80)
+                raw_sat_bms = (bm_big, bm_anchor, bm_mid, pad_bm, 96, 64)
             sat_bms = list(dict.fromkeys(b for b in raw_sat_bms if b is not None and min_bm <= b <= 128))
-            sat_bns = (128, 64, 256) if has_partial else (256, 128, 64)
+            sat_bns = tuple(bn for bn in ((128, 64) if has_partial else (256, 128, 64)) if bn in valid_bns)
             for cand_bn in sat_bns:
-                if has_partial and cand_bn == 256:
-                    continue
                 for cand_bm in sat_bms[:4]:
                     bk1 = pick_bk_for_bm(cand_bm, cand_bn)
                     bk2 = pick_alt_bk(bk1, cand_bm)
                     emit(cand_bm, cand_bn, bk1, False)
                     emit(cand_bm, cand_bn, bk2, False)
-                    emit(cand_bm, cand_bn, bk1, False, alt_warp=True)
             if ref_tiles < 8 * num_sms:
                 for cand_bn in sat_bns:
-                    if has_partial and cand_bn == 256:
-                        continue
                     emit(bm_big, cand_bn, pick_bk_for_bm(bm_big, cand_bn), True)
                     emit(bm_mid, cand_bn, pick_bk_for_bm(bm_mid, cand_bn), True)
+            for cand_bn in sat_bns:
+                for cand_bm in sat_bms[:4]:
+                    emit(cand_bm, cand_bn, pick_bk_for_bm(cand_bm, cand_bn), False, alt_warp=True)
 
         if not selected:
             return
@@ -986,38 +1132,27 @@ class Sm75Sm8xMmaStrategy(BaseMmaStrategy):
 
         is_moe = self._is_moe(problem)
         max_dp_ctas = 4 if is_moe else max(2, self._max_useful_dp_ctas(problem, config))
-        can_flip_sk = (
-            (not is_moe or config["use_stream_k"] or level >= 2)
-            and not problem.use_batch_invariant
-            and self._can_flip_stream_k_in_refine(problem, config)
-        )
-        if can_flip_sk:
-            next_sk = not config["use_stream_k"]
-            flip_base = config
-            if not is_moe and not next_sk and config["num_ctas_per_sm"] > max_dp_ctas:
-                flip_base = config | {"num_ctas_per_sm": max_dp_ctas}
-            flipped = validate(self._apply_schedule(problem, flip_base, next_sk))
-            if flipped is not None:
-                yield flipped
-
         stage_cap = (
             8
             if level >= 2
             else max(self._stage_cap(problem, config["num_ctas_per_sm"], block_n), config["num_stages"])
         )
-        max_stages = min(stage_cap, max(2, k_iters))
-        if level >= 2:
-            stage_candidates_list = [s for s in range(2, max_stages + 1) if s != config["num_stages"]]
-        else:
-            stage_deltas = (-1,) if is_moe else (1, -1)
-            stage_candidates_list = [
-                config["num_stages"] + d for d in stage_deltas if 2 <= config["num_stages"] + d <= max_stages
-            ]
-        for next_stages in stage_candidates_list:
-            staged = validate(self._with_num_stages(problem, config, next_stages))
-            if staged is not None:
-                yield staged
+        yield from self._refine_sk_and_stages(
+            problem,
+            config,
+            level=level,
+            validate=validate,
+            max_dp_ctas=max_dp_ctas,
+            stage_cap=stage_cap,
+            k_iters=k_iters,
+            moe_stage_deltas=(-1,),
+        )
 
+        wm, wn, wk = config["warp_shape"]
+        math_warps = (block_m // wm) * (block_n // wn) * (block_k // wk)
+        accum_div, _, non_accum_regs = self._get_register_budget(problem)
+        has_partial = self._has_partial_accum(problem)
+        needed_regs = ((wm * wn) // accum_div) * (2 if has_partial else 1) + non_accum_regs
         max_cta = 2 if block_m > 64 else 4
         if not is_moe and not config["use_stream_k"]:
             max_cta = min(max_cta, max_dp_ctas)
@@ -1025,6 +1160,12 @@ class Sm75Sm8xMmaStrategy(BaseMmaStrategy):
         for delta in (1, -1):
             next_cta = config["num_ctas_per_sm"] + delta
             if 1 <= next_cta <= max_cta:
+                if delta > 0 and next_cta >= 2:
+                    avail_regs = min(
+                        255, (device.max_registers_per_sm // (math_warps * next_cta * 32)) // 8 * 8
+                    )
+                    if needed_regs >= avail_regs:
+                        continue
                 next_sk = config["use_stream_k"]
                 if not is_moe and next_sk and total_tiles % max(1, device.num_sms * next_cta) == 0:
                     next_sk = False
@@ -1070,26 +1211,16 @@ class Sm75Sm8xMmaStrategy(BaseMmaStrategy):
                     if unroll_cfg is not None:
                         yield unroll_cfg
 
-            if self._can_flip_evict_weights(problem, config, m_tiles=m_tiles, max_m_tiles=4):
-                evicted = validate(config | {"evict_weights_first": not config["evict_weights_first"]})
-                if evicted is not None:
-                    yield evicted
-
-            for raster in self._iter_refine_rasters(
-                problem,
-                config,
-                m_groups=m_tiles,
-                n_groups=n_tiles,
-                max_dense_raster=8,
-                allowed_moe_rasters=(1, 4, 8),
-            ):
-                raster_cfg = validate(config | {"raster_group_m": raster})
-                if raster_cfg is not None:
-                    yield raster_cfg
-        elif config.get("raster_group_m", 1) > 1:
-            raster_fallback = validate(config | {"raster_group_m": 1})
-            if raster_fallback is not None:
-                yield raster_fallback
+        yield from self._refine_evict_and_raster(
+            problem,
+            config,
+            level=level,
+            validate=validate,
+            m_tiles=m_tiles,
+            n_tiles=n_tiles,
+            allow_moe_evict=True,
+            allow_dense_raster_one=False,
+        )
 
 
 class Sm75MmaStrategy(Sm75Sm8xMmaStrategy):

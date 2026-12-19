@@ -240,8 +240,6 @@ class Sm90Strategy(BlendedBackendStrategy):
         if is_wna16:
             if eff_m <= 16.0:
                 return 0.75
-            if eff_m <= 48.0:
-                return 2.0 / 3.0
             if eff_m <= 96.0:
                 return 0.50
             if eff_m <= 180.0:
@@ -313,7 +311,7 @@ class Sm10xStrategy(BlendedBackendStrategy):
             eff_m = self._effective_dense_m(problem)
             if eff_m <= 24.0:
                 return 0.75
-            if eff_m <= 64.0:
+            if eff_m <= 32.0:
                 return 2.0 / 3.0
             if eff_m <= 112.0:
                 return 0.50

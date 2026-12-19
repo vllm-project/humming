@@ -178,7 +178,7 @@ class Sm90WgmmaStrategy(BaseMmaStrategy):
             return False
         if any(b % w != 0 for b, w in zip(block, warp, strict=True)):
             return False
-        if layer.shape_n % bn != 0 or layer.shape_k % bk != 0:
+        if layer.shape_n % 64 != 0:
             return False
 
         min_wn = 32 if a_bits == 16 else 16
@@ -250,7 +250,7 @@ class Sm90WgmmaStrategy(BaseMmaStrategy):
         accum_div = 64 if problem.use_f16_accum else 32
         has_partial_a8 = self._has_partial_accum_a8(problem)
         accum_regs = (bm * wn) // accum_div
-        total_acc = (accum_regs * 3 // 2) if has_partial_a8 else accum_regs
+        total_acc = (accum_regs * 2) if has_partial_a8 else accum_regs
         non_accum = (
             (28 if (is_same_width and is_warp_spec) else (40 if (is_same_width or is_warp_spec) else 52))
             + (16 if not is_warp_spec else 0)
@@ -312,7 +312,7 @@ class Sm90WgmmaStrategy(BaseMmaStrategy):
             return tile_cache[cache_key]
 
         layer = problem.layer_config
-        if layer.shape_n % bn != 0 or layer.shape_k % bk != 0:
+        if layer.shape_n % 64 != 0:
             tile_cache[cache_key] = None
             return None
 
@@ -514,10 +514,11 @@ class Sm90WgmmaStrategy(BaseMmaStrategy):
         else:
             raw_bks = (128, 256, 512) if (not is_batch_invariant and eff_m <= 48) else (128, 256)
 
+        eff_k = max(1, layer.shape_k - layer.pad_shape_k)
         return [
             bk
             for bk in raw_bks
-            if layer.shape_k % bk == 0
+            if (layer.shape_k % bk == 0 or (eff_k >= bk and (math.ceil(eff_k / bk) * bk) / eff_k <= 1.25))
             and self._is_depth_aligned_to_scales(problem, bk)
             and (not is_batch_invariant or self._is_bi_partial_accum_depth_valid(problem, bk))
         ]
@@ -581,10 +582,11 @@ class Sm90WgmmaStrategy(BaseMmaStrategy):
             return []
 
         max_bm, anchors = self._get_max_bm_and_anchors(problem)
+        allow_narrow_bn64 = a_bits != 16 and (layer.shape_n <= 512 or layer.shape_n % 128 != 0)
         if is_moe:
-            bns: tuple[int, ...] = (128, 256, 512) if a_bits == 16 else (64, 128, 256, 512)
+            bns: tuple[int, ...] = (64, 128, 256, 512) if allow_narrow_bn64 else (128, 256, 512)
         else:
-            bns = (128, 256) if a_bits == 16 else (64, 128, 256)
+            bns = (64, 128, 256) if allow_narrow_bn64 else (128, 256)
         clean_steps = _SM90_MOE_CLEAN_M_STEPS if is_moe else _SM90_CLEAN_M_STEPS
 
         def align_bm(rows: int) -> int:
@@ -597,9 +599,7 @@ class Sm90WgmmaStrategy(BaseMmaStrategy):
         seen_keys: set[tuple] = set()
         tile_cache = eval_ctx.layer.tile_cache
 
-        for bn in bns:
-            if layer.shape_n % bn != 0:
-                continue
+        for bn in self._valid_block_ns(problem, bns):
             block_ms = self._dynamic_block_m_candidates(
                 problem,
                 bn,
@@ -631,7 +631,11 @@ class Sm90WgmmaStrategy(BaseMmaStrategy):
                 )
                 mc_options: list[tuple[int, int]] = [(1, 1)]
                 if can_mc:
-                    if shape_n % (bn * 2) == 0:
+                    mc_n_width = bn * 2
+                    if shape_n % mc_n_width == 0 or (
+                        shape_n >= mc_n_width
+                        and (math.ceil(shape_n / mc_n_width) * mc_n_width) / shape_n <= 1.15
+                    ):
                         mc_options.append((2, 1))
                     if m_tiles >= 2:
                         mc_options.append((1, 2))
@@ -1017,35 +1021,21 @@ class Sm90WgmmaStrategy(BaseMmaStrategy):
                 if unroll_cfg is not None:
                     yield unroll_cfg
 
-            if self._can_flip_evict_weights(
-                problem,
-                config,
-                m_tiles=m_tiles,
-                max_m_tiles=4,
-                cluster_size=cluster_size,
-                allow_disable_dense=False,
-            ):
-                evicted = validate(config | {"evict_weights_first": not config["evict_weights_first"]})
-                if evicted is not None:
-                    yield evicted
-
-            for raster in self._iter_refine_rasters(
-                problem,
-                config,
-                m_groups=m_groups,
-                n_groups=n_groups,
-                multi_cast_a=multi_cast_a,
-                multi_cast_b=multi_cast_b,
-                max_dense_raster=8,
-                allowed_moe_rasters=(1, 4, 8),
-            ):
-                raster_cfg = validate(config | {"raster_group_m": raster})
-                if raster_cfg is not None:
-                    yield raster_cfg
-        elif config.get("raster_group_m", 1) > 1:
-            raster_fallback = validate(config | {"raster_group_m": 1})
-            if raster_fallback is not None:
-                yield raster_fallback
+        yield from self._refine_evict_and_raster(
+            problem,
+            config,
+            level=level,
+            validate=validate,
+            m_tiles=m_tiles,
+            n_tiles=n_groups,
+            m_groups=m_groups,
+            n_groups=n_groups,
+            cluster_size=cluster_size,
+            multi_cast_a=multi_cast_a,
+            multi_cast_b=multi_cast_b,
+            allow_moe_evict=True,
+            allow_disable_dense=False,
+        )
 
 
 class Sm90H20WgmmaStrategy(Sm90WgmmaStrategy):

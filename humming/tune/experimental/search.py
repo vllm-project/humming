@@ -114,11 +114,6 @@ def normalize_config(problem: TuningProblem, config: dict) -> dict:
     has_multicast = kernel.multi_cast_size_a > 1 or kernel.multi_cast_size_b > 1
     if has_multicast and not kernel.use_tma:
         raise ValueError("multicast requires TMA")
-    if (
-        kernel.multi_cast_size_a > 1
-        and layer.shape_n % (kernel.block_shape[1] * kernel.multi_cast_size_a) != 0
-    ):
-        raise ValueError("shape_n must be divisible by block_n * multi_cast_size_a")
     cluster_size = kernel.multi_cast_size_a * kernel.multi_cast_size_b * kernel.umma_cta_group_size
     eff_sms = num_sms if num_sms > 0 else problem.device.num_sms
     if eff_sms and eff_sms * residency < cluster_size:

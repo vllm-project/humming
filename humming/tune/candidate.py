@@ -361,10 +361,8 @@ def _analyze_geometry(
     if reasons:
         return _GeometryAnalysis(tuple(reasons), None)
 
-    if layer_config.shape_n % block_shape[1]:
-        reasons.append(f"shape_n={layer_config.shape_n} is not divisible by block_n={block_shape[1]}")
-    if layer_config.shape_k % block_shape[2]:
-        reasons.append(f"shape_k={layer_config.shape_k} is not divisible by block_k={block_shape[2]}")
+    if layer_config.shape_n % 64:
+        reasons.append(f"shape_n={layer_config.shape_n} is not divisible by 64")
     if block_shape[0] > 256:
         reasons.append(f"block_m={block_shape[0]} exceeds 256")
     if block_shape[1] < 64:
@@ -438,14 +436,6 @@ def _get_tile_rejection_reasons(
     ):
         if group_size and group_size % schedule.block_shape[2] and schedule.block_shape[2] % group_size:
             reasons.append(f"block_k={schedule.block_shape[2]} and {scale_name}={group_size} do not nest")
-    if schedule.multi_cast_size_a > 0 and problem.layer_config.shape_n % (
-        schedule.block_shape[1] * schedule.multi_cast_size_a
-    ):
-        reasons.append(
-            f"shape_n={problem.layer_config.shape_n} is not divisible by "
-            f"block_n * multi_cast_size_a="
-            f"{schedule.block_shape[1] * schedule.multi_cast_size_a}"
-        )
     if problem.use_batch_invariant and (
         schedule.use_stream_k or schedule.block_shape[2] != schedule.warp_shape[2]
     ):
