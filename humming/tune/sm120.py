@@ -237,6 +237,8 @@ class Sm120Heuristics(Sm89Heuristics):
                     config["use_warp_spec"] = False
 
             cls._rebalance_dense_warps(layer_config, config, shape_m)
+            if is_wna16:
+                cls._tune_dense_w4a16(layer_config, config, shape_m)
             if has_group_fp_scales:
                 config["num_stages"] = min(
                     config["num_stages"],
@@ -919,3 +921,73 @@ class Sm120Heuristics(Sm89Heuristics):
         if best is None:
             raise ValueError(f"No pipeline stage count fits shared memory on SM{cls.sm_version}: {config}")
         return best
+
+    @classmethod
+    def _tune_dense_w4a16(cls, layer_config, config, shape_m: int) -> None:
+        if cls.sm_version != 120 or shape_m <= 16 or layer_config.num_experts:
+            return
+        if layer_config.b_dtype.num_bits != 4 or layer_config.has_zero_point:
+            return
+        shape_n = layer_config.shape_n
+        shape_k = layer_config.shape_k
+        if shape_n % 128 or shape_k % 64:
+            return
+
+        block_m, block_n, block_k = config["block_shape"]
+        warp_m, warp_n, warp_k = config["warp_shape"]
+        num_math_warps = (block_m // warp_m) * (block_n // warp_n) * (block_k // warp_k)
+        if block_n >= 256 or (num_math_warps >= 8 and block_n >= 128 and block_k == warp_k):
+            return
+
+        bm = 32 if shape_m <= 32 else (64 if shape_m <= 64 else (96 if shape_m <= 96 else 128))
+        cand_bs = (bm, 128, 64)
+        cand_ws = (bm // 2, 32, 64)
+
+        candidate = dict(config)
+        candidate["block_shape"] = cand_bs
+        candidate["warp_shape"] = cand_ws
+        candidate["num_ctas_per_sm"] = 1
+        candidate.pop("producer_registers", None)
+        for key in [k for k in candidate if k.startswith("use_tma_")]:
+            candidate.pop(key)
+        candidate["use_tma"] = True
+        candidate["use_warp_spec"] = True
+
+        num_sms = current_device.sm_count
+        num_blocks_m = math.ceil(shape_m / cand_bs[0])
+        num_blocks_n = shape_n // cand_bs[1]
+        num_output_tiles = num_blocks_m * num_blocks_n
+        num_waves = math.ceil(num_output_tiles / num_sms)
+        wave_util = num_output_tiles / (max(1, num_waves) * num_sms)
+        has_full_wave = (num_waves == 1 and wave_util >= 0.9) or (num_waves >= 8 and wave_util >= 0.98)
+        candidate["use_stream_k"] = shape_k > 1024 and not has_full_wave
+
+        if cls._get_register_budget_error(layer_config, candidate):
+            return
+
+        max_stages = min(
+            4,
+            cls._fit_num_stages(
+                layer_config,
+                candidate,
+                GemmType.DENSE,
+                smem_reuse_mode=candidate.get("smem_reuse_mode", "all_stages"),
+            ),
+        )
+        for num_stages in range(max_stages, 1, -1):
+            smem = estimate_smem_size_layer(
+                layer_config,
+                candidate["block_shape"],
+                GemmType.DENSE,
+                num_stages,
+                warp_shape=candidate["warp_shape"],
+                smem_reuse_mode=candidate.get("smem_reuse_mode", "all_stages"),
+                use_tma=True,
+                use_warp_spec=True,
+                output_chunk_rows=candidate.get("output_chunk_rows", 0),
+            )
+            if smem <= cls.max_smem_size:
+                candidate["num_stages"] = num_stages
+                config.clear()
+                config.update(candidate)
+                return
