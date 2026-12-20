@@ -273,9 +273,11 @@ class Sm90H20Strategy(BlendedBackendStrategy):
                 return 0.50
             return 0.25 if tpe <= 6.0 else 0.0
 
+        eff_n = max(1, problem.layer_config.shape_n - problem.layer_config.pad_shape_n)
         eff_m = self._effective_dense_m(problem)
-        if eff_m <= 8.0:
-            return 0.75
+        if eff_m <= 8.0 or (eff_n <= 256 and problem.shape_m <= 128):
+            # On H20 (high HBM3 BW/SM), TMA WGMMA leads even at M<=8; keep MMA at 50% for Top-4+.
+            return 0.50
         if eff_m <= 16.0:
             return 1.0 / 3.0
         if eff_m <= 32.0:
@@ -300,7 +302,7 @@ class Sm10xStrategy(BlendedBackendStrategy):
         if is_wna16:
             if self._is_moe(problem):
                 tpe = self._moe_tpe(problem)
-                if tpe <= 5.0:
+                if tpe <= 5.0 or (tpe <= 10.0 and layer.shape_k <= 1024):
                     return 0.75
                 if tpe <= 12.0:
                     return 0.50

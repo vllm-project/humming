@@ -7,11 +7,9 @@ from humming.config import GemmType, MmaType
 from humming.config.mma import supports_undocumented_fp_dtypes
 from humming.tune import can_load_row_major_input_scale_with_tma
 from humming.tune.candidate import TuningProblem
-from humming.tune.experimental.strategies.base import BaseMmaStrategy, _ProblemEvalContext, _TileStatic
+from humming.tune.experimental.strategies.base import BaseMmaStrategy
 from humming.tune.sm100 import Sm100UmmaHeuristics
 from humming.utils.math import round_up
-
-_UMMA_MOE_CLEAN_M_STEPS = tuple(m for m in range(8, 168, 8) if m != 88) + (176, 192, 208, 224, 240, 256)
 
 
 class Sm10xUmmaStrategy(BaseMmaStrategy):
@@ -146,73 +144,22 @@ class Sm10xUmmaStrategy(BaseMmaStrategy):
 
         return self._fits_tuning_resources(problem, config)
 
-    def _get_schedules(
+    def _pick_schedules(
         self,
         problem: TuningProblem,
         config: dict[str, Any],
-        *,
-        eval_ctx: _ProblemEvalContext | None = None,
-        tile_static: _TileStatic | None = None,
     ) -> tuple[bool, ...]:
-        if self._disallows_stream_k(problem, config):
-            return (False,)
-        if eval_ctx is None:
-            eval_ctx = self._make_eval_context(problem)
-        device = problem.device
-        assert device.num_sms is not None
-        lctx = eval_ctx.layer
-        ts = eval_ctx.get_tile_static(config) if tile_static is None else tile_static
-        bm, bn = ts.bm, ts.bn
-        stages = ts.stages
-        ctas = ts.ctas
-        cta_group = ts.mc_a
-        shape_n, shape_k = lctx.shape_n, lctx.shape_k
-        k_iters = ts.k_iters
-        block_alignment = ts.sk_block_alignment
-        is_moe = lctx.is_moe
-        resident_ctas = (device.num_sms // cta_group) * ctas
-        if is_moe:
-            if resident_ctas <= 0 or shape_k <= 256 or k_iters < max(4, 2 * block_alignment):
-                return (False,)
-            # On Blackwell UMMA MoE, DP beats Stream-K on >95% of shapes across both TS and SS
-            # (warp-spec TMEM fixup and atomic turnstiles outweigh tail-wave savings). Only include
-            # Stream-K in propose() for severely underfilled 1-CTA deep-K grids; refine() can still flip.
-            if ctas >= 2 or k_iters < 12:
-                return (False,)
-            exp_dp_waves, exp_sk_work, exp_sk_iters, exp_slices, _ = eval_ctx.get_moe_schedule(ts)
-            if exp_sk_iters <= 0 or exp_dp_waves > 1.6:
-                return (False,)
-            sk_overhead = min(stages, 4) * 2.0 + (3.5 * exp_slices if exp_slices > 1.25 else 0.0)
-            dp_work = exp_dp_waves * k_iters
-            if exp_sk_work + sk_overhead >= 0.85 * dp_work:
-                return (False,)
-            return (False, True)
-
-        output_tiles = math.ceil(problem.shape_m / bm) * math.ceil(shape_n / (bn * cta_group))
-        if (
-            resident_ctas <= 0
-            or shape_k < 512
-            or output_tiles % resident_ctas == 0
-            or k_iters < max(8, 2 * block_alignment)
-        ):
-            return (False,)
-
-        waves = math.ceil(output_tiles / resident_ctas)
-        last_wave = output_tiles % resident_ctas or resident_ctas
-        if waves > 10 and last_wave > 0.75 * resident_ctas:
-            return (False,)
-
-        # A nearly full single data-parallel wave avoids Stream-K reduction/barrier overhead.
-        is_dp_sm_saturated = waves == 1 and output_tiles >= 0.75 * resident_ctas
-        tiles = eval_ctx.get_tile_geometry(ts)[0]
-        stream_work, sk_iters, slices_per_tile = eval_ctx.get_dense_stream_k(ts, tiles)
-        dp_work = waves * k_iters
-        if sk_iters <= 0 or stream_work >= dp_work:
-            return (False,)
-        sk_overhead = min(stages, 4) + (2.0 * slices_per_tile if slices_per_tile > 1.5 else 0.0)
-        can_amortize = stream_work + sk_overhead < dp_work
-        use_sk = not is_dp_sm_saturated and can_amortize
-        return (use_sk, not use_sk)
+        """Constructive DP vs Stream-K preference for SM10x UMMA (first = primary)."""
+        layer = problem.layer_config
+        eff_k = max(1, layer.shape_k - layer.pad_shape_k)
+        k_iters = math.ceil(eff_k / config["block_shape"][2])
+        min_sk_overhead = 6.0 if (layer.use_raw_weight and k_iters <= 16) else None
+        return self._pick_tma_stream_k_schedules(
+            problem,
+            config,
+            moe_dp_preferred=True,
+            min_sk_overhead=min_sk_overhead,
+        )
 
     def _stage_unroll_for_config(
         self,
@@ -321,319 +268,413 @@ class Sm10xUmmaStrategy(BaseMmaStrategy):
         cache[cache_key] = None
         return None
 
-    def _score_umma_config(
-        self,
-        problem: TuningProblem,
-        config: dict[str, Any],
-        *,
-        eval_ctx: _ProblemEvalContext | None = None,
-    ) -> float:
-        """Physical SM-cycle latency estimator for Blackwell SM10x UMMA (smaller = faster)."""
-        if eval_ctx is None:
-            eval_ctx = self._make_eval_context(problem)
-        layer, device = problem.layer_config, problem.device
-        assert device.num_sms is not None
-        lctx = eval_ctx.layer
-        ts = eval_ctx.get_tile_static(config)
-        bm, bn, bk = ts.bm, ts.bn, ts.bk
-        ctas = ts.ctas
-        stages = ts.stages
-        cta_group = ts.mc_a
-        shape_k = lctx.shape_k
-        is_moe = lctx.is_moe
-        k_iters = ts.k_iters
-        a_bits, b_bits = lctx.a_bits, lctx.b_bits
-        num_dequant_wgs = config.get("umma_num_dequant_warpgroups", 1)
-        is_raw_weight = layer.use_raw_weight
-
-        # Mirror umma.cuh TMEM double-buffering: bn=256 splits 512 cols into 2 output groups (256 cols
-        # each), leaving zero/partial spare TMEM cols for large bm so TC stalls during FP32 epilogue.
-        output_groups = max(1, bn // 128)
-        avail_cols = (512 // max(1, ctas)) // output_groups
-        acc_cols = round_up(bm, 32) if (is_raw_weight and cta_group == 2) else bm
-        has_overlap_chunk = (not is_moe) or (config.get("output_chunk_rows", 0) == 32)
-        can_overlap_tmem = (
-            is_raw_weight and config.get("smem_reuse_mode", "none") == "none" and has_overlap_chunk
-        )
-        spare_cols = max(0, avail_cols - acc_cols) if can_overlap_tmem else 0
-        overlap_rows = min(bm, (spare_cols // 32) * 32)
-        if is_raw_weight:
-            unoverlapped_frac = max(0.0, (bm - overlap_rows) / max(1, bm))
-            tmem_epilogue_stall = unoverlapped_frac * (bm * bn * 4.0 / 16.0)
-        elif is_moe:
-            # TS UMMA has no TMEM accumulator double-buffering, so epilogue latency scales with bm * bn.
-            tmem_epilogue_stall = 0.45 * (bm * bn * 4.0 / 16.0)
-        else:
-            tmem_epilogue_stall = 0.0
-
-        tiles = eval_ctx.get_tile_geometry(ts)[0]
-        dp_active_ctas = min(ctas, max(1, (tiles + device.num_sms - 1) // device.num_sms))
-        active_ctas = ctas if config["use_stream_k"] else dp_active_ctas
-        if is_moe:
-            alu_warp_eff = 1.0 if active_ctas * num_dequant_wgs >= 2 else 0.52
-        else:
-            alu_warp_eff = 1.0 if active_ctas * num_dequant_wgs >= 2 else 0.55
-
-        if cta_group == 2:
-            if is_moe and not is_raw_weight:
-                cluster_epilogue = (1100.0 if k_iters <= 4 else 850.0) + (1200.0 if bm < 128 else 0.0)
-                cta_group_tc_eff = 1.12
-            elif is_moe:
-                cluster_epilogue = (900.0 if k_iters <= 4 else 160.0) + (600.0 if bm < 32 else 0.0)
-                cta_group_tc_eff = 0.86
-            else:
-                cluster_epilogue = (1100.0 if k_iters <= 4 else 180.0) + (1200.0 if bm < 64 else 0.0)
-                cta_group_tc_eff = 0.85
-        else:
-            cluster_epilogue = 0.0
-            cta_group_tc_eff = 1.0
-
-        tc_warp_eff = 1.0
-        iter_mult = 1.0
-        extra_iter_clk = 0.0
-        loop_overhead_clk = 120.0 / active_ctas
-        if is_moe:
-            # SM103/SM107 FP4 UMMA enables kUseK96 (1.33x TC throughput) when bk >= 256.
-            if device.sm_version in (103, 107) and a_bits == 4 and bk >= 256:
-                tc_warp_eff = 0.78
-
-            stage_k = 1024 // a_bits
-            is_native_fp8_w = layer.use_native_dequant and b_bits == 8
-            is_w3_a4_half_k = a_bits == 4 and b_bits == 3 and bk <= 128
-            if not is_raw_weight:
-                if active_ctas == 1 and cta_group == 1 and not is_native_fp8_w:
-                    iter_mult *= 1.16
-                if cta_group == 2 and not is_native_fp8_w:
-                    iter_mult *= 1.14
-                if a_bits == 16 and ctas >= 3 and not layer.use_native_dequant:
-                    iter_mult *= 1.12
-                if bn >= 256 and shape_k > 256 and not is_w3_a4_half_k:
-                    iter_mult *= 1.08
-                if a_bits == 4 and bk >= 512:
-                    iter_mult *= 1.12
-                loop_overhead_clk = 120.0 / active_ctas
-                if bk >= 4 * stage_k:
-                    extra_iter_clk = 120.0
-            else:
-                if bm >= 128 and stages <= 3 and k_iters >= 8:
-                    iter_mult *= 1.09
-                if bn >= 512 and shape_k > 256:
-                    iter_mult *= 1.14
-            if config["use_stream_k"]:
-                iter_mult *= 1.12 if not is_raw_weight else 1.06
-
-            tpe = self._moe_tpe(problem)
-            bm_cap = max(64.0, 1.60 * tpe)
-            if bm >= 64 and tpe > 0.0 and bm > bm_cap:
-                iter_mult *= 1.0 + 0.14 * (bm / bm_cap - 1.0)
-
-        sk_drain_mult = (3.20 if not is_raw_weight else 2.60) if is_moe else 1.35
-        sk_barrier_clk = 1400.0 if is_moe else 380.0
-        eff_bm_tc = float(max(bm, 64 if is_raw_weight else (32 if is_moe else 48)))
-
-        return self._score_physical_cycles(
-            problem,
-            config,
-            mma_type="umma",
-            eff_bm_tc=eff_bm_tc,
-            warps_m_dequant=1,
-            tc_warp_eff=tc_warp_eff,
-            alu_warp_eff=alu_warp_eff,
-            mem_warp_eff=1.0,
-            load_eff=0.88,
-            dequant_parallel_with_tc=True,
-            cta_group_tc_eff=cta_group_tc_eff,
-            mem_lat_clk=560.0,
-            loop_overhead_clk=loop_overhead_clk,
-            extra_iter_clk=extra_iter_clk,
-            iter_mult=iter_mult,
-            sk_drain_mult=sk_drain_mult,
-            sk_barrier_clk=sk_barrier_clk,
-            epilogue_base_clk=280.0 + cluster_epilogue + tmem_epilogue_stall,
-            cold_fill_mult=0.75,
-            eval_ctx=eval_ctx,
-            tile_static=ts,
-        )
-
-    def _build_candidate_pool(
-        self, problem: TuningProblem, *, eval_ctx: _ProblemEvalContext | None = None
-    ) -> list[dict[str, Any]]:
+    def _valid_bks(self, problem: TuningProblem) -> list[int]:
         layer = problem.layer_config
-        is_moe = self._is_moe(problem)
         a_bits = layer.a_dtype.num_bits
         stage_k = 1024 // a_bits
         double_k = 2 * stage_k
         half_k = 512 // a_bits
-
         eff_k = max(1, layer.shape_k - layer.pad_shape_k)
+        is_moe = self._is_moe(problem)
+        is_raw_weight = layer.use_raw_weight
 
         def is_valid_bk(bk: int) -> bool:
-            if not self._is_depth_aligned_to_scales(problem, bk):
+            if bk * a_bits < 512 or not self._is_depth_aligned_to_scales(problem, bk):
+                return False
+            if problem.use_batch_invariant and not self._is_bi_partial_accum_depth_valid(problem, bk):
                 return False
             if layer.shape_k % bk == 0:
                 return True
             return eff_k >= bk and (math.ceil(eff_k / bk) * bk) / eff_k <= 1.25
 
-        is_raw_weight = layer.use_raw_weight
-        if is_moe:
-            raw_bks = [min(512, 4 * stage_k), double_k, stage_k]
-            if (a_bits == 16 and layer.shape_k <= 1024) or (
-                a_bits == 4 and not is_raw_weight and layer.b_dtype.num_bits == 3
-            ):
+        # SM103/SM107 FP4 UMMA enables kUseK96 (1.33x TC throughput) when bk >= 256.
+        if a_bits == 4:
+            raw_bks = [stage_k, double_k]
+            if not is_raw_weight and layer.b_dtype.num_bits == 3:
                 raw_bks.append(half_k)
-            preferred_bks = [bk for bk in dict.fromkeys(raw_bks) if is_valid_bk(bk)]
+        elif is_moe:
+            raw_bks = [double_k, stage_k, min(512, 4 * stage_k)]
+            if a_bits == 16 and eff_k <= 1024:
+                raw_bks.append(half_k)
         else:
-            raw_dense_bks = [double_k, stage_k]
-            if layer.shape_k <= 2048 or layer.shape_k % stage_k != 0:
-                raw_dense_bks.append(half_k)
-            preferred_bks = [bk for bk in dict.fromkeys(raw_dense_bks) if is_valid_bk(bk)]
+            raw_bks = [double_k, stage_k]
+            if eff_k <= 2048 or layer.shape_k % stage_k != 0:
+                raw_bks.append(half_k)
 
-        if eval_ctx is None:
-            eval_ctx = self._make_eval_context(problem)
-        pool: list[dict[str, Any]] = []
-        seen_keys: set[tuple] = set()
-        tile_cache = eval_ctx.layer.tile_cache
+        valid = [bk for bk in dict.fromkeys(raw_bks) if is_valid_bk(bk)]
+        if not valid and is_valid_bk(half_k):
+            valid = [half_k]
+        return valid
 
-        for cta_group in (1, 2):
-            if cta_group == 2 and layer.is_block_weight_scale:
-                continue
-            if cta_group == 2:
-                min_bm = 16 if (is_moe and is_raw_weight) else (48 if is_moe else 32)
-            else:
-                min_bm = 8
-            allow_bn512 = is_moe and cta_group == 1 and is_raw_weight
-            block_ns: tuple[int, ...] = (128, 256, 512) if allow_bn512 else (128, 256)
-            eff_n = max(1, layer.shape_n - layer.pad_shape_n)
-            valid_block_ns = (
-                [
-                    bn
-                    for bn in block_ns
-                    if layer.shape_n % (bn * 2) == 0
-                    or (eff_n >= bn * 2 and (math.ceil(eff_n / (bn * 2)) * (bn * 2)) / eff_n <= 1.15)
-                ]
-                if cta_group == 2
-                else self._valid_block_ns(problem, block_ns)
-            )
-            for block_n in valid_block_ns:
-                ctas_opts = (1, 2) if (cta_group == 1 and (is_moe or block_n == 128)) else (1,)
-                block_m_kwargs: dict[str, Any] = {
-                    "min_bm": min_bm,
-                    "max_bm": 256,
-                    "align_fn": lambda rows, _cg=cta_group: self._align_m(problem, rows, _cg),
-                    "ctas_options": ctas_opts,
-                    "cta_group": cta_group,
-                    "anchors": (64, 128, 176, 256),
-                }
-                if is_moe:
-                    block_m_kwargs["clean_steps"] = _UMMA_MOE_CLEAN_M_STEPS
-                block_ms = self._dynamic_block_m_candidates(problem, block_n, **block_m_kwargs)
-                if is_moe and is_raw_weight and cta_group == 1:
-                    # On SS MoE, bm=24..48 avoids hot-expert splitting under heavy skew (CV=1.5)
-                    # and enables 32-row TMEM double-buffer overlap without adding output waves.
-                    tight_bm = min(256, max(min_bm, self._align_m(problem, problem.shape_m, cta_group)))
-                    extra_ss_ms = [
-                        m for m in (24, 32, 40, 48) if min_bm <= m <= tight_bm and m not in block_ms
-                    ]
-                    if extra_ss_ms:
-                        block_ms = sorted(set(block_ms) | set(extra_ss_ms))
-                for bm in block_ms:
-                    for bk in preferred_bks:
-                        if is_moe and bk >= 4 * stage_k and bm > 64:
-                            continue
-                        if problem.use_batch_invariant and not self._is_bi_partial_accum_depth_valid(
-                            problem, bk
-                        ):
-                            continue
-                        if cta_group == 2:
-                            cur_ctas_opts: tuple[int, ...] = (1,)
-                        elif is_moe:
-                            if bm <= 16 and block_n == 128:
-                                cur_ctas_opts = (1, 2, 3, 4)
-                            elif bm <= 48 and block_n == 128:
-                                cur_ctas_opts = (1, 2, 3)
-                            elif bm <= 160 and (not is_raw_weight or bm <= 128):
-                                cur_ctas_opts = (1, 2)
-                            else:
-                                cur_ctas_opts = (1,)
-                        else:
-                            cur_ctas_opts = (
-                                (1, 2)
-                                if ((block_n == 128 and bm <= 128) or (block_n == 256 and bm <= 64))
-                                else (1,)
-                            )
-                        for ctas in cur_ctas_opts:
-                            tile = self._make_umma_tile(
-                                problem,
-                                bm,
-                                block_n,
-                                bk,
-                                cta_group=cta_group,
-                                ctas=ctas,
-                                max_stages=8,
-                                tile_cache=tile_cache,
-                            )
-                            self._append_scheduled_tile(problem, tile, pool, seen_keys, eval_ctx=eval_ctx)
+    def _valid_2cta_block_ns(self, problem: TuningProblem, block_ns: tuple[int, ...]) -> list[int]:
+        layer = problem.layer_config
+        if layer.is_block_weight_scale:
+            return []
+        eff_n = max(1, layer.shape_n - layer.pad_shape_n)
+        return [
+            bn
+            for bn in block_ns
+            if layer.shape_n % (bn * 2) == 0
+            or (eff_n >= bn * 2 and (math.ceil(eff_n / (bn * 2)) * (bn * 2)) / eff_n <= 1.15)
+        ]
 
-        # Fallback to half_k if resource constraints excluded all deeper-K candidates.
-        if not pool and is_valid_bk(half_k):
-            tight_fallback_bm = min(128, max(8, self._align_m(problem, problem.shape_m, 1)))
-            fallback_bms = tuple(
-                dict.fromkeys(bm for bm in (tight_fallback_bm, 64, 128) if bm <= tight_fallback_bm)
-            )
-            for block_n in self._valid_block_ns(problem, (128, 256)):
-                for bm in fallback_bms:
-                    tile = self._make_umma_tile(
-                        problem, bm, block_n, half_k, cta_group=1, ctas=1, tile_cache=tile_cache
-                    )
-                    self._append_scheduled_tile(problem, tile, pool, seen_keys, eval_ctx=eval_ctx)
-
-        return pool
+    def _wave_matched_bm(
+        self,
+        problem: TuningProblem,
+        *,
+        bn: int,
+        ctas: int,
+        cta_group: int,
+        max_bm: int,
+        min_bm: int,
+    ) -> int:
+        step = 16 if (cta_group == 2 or (problem.layer_config.a_dtype == dtypes.int8 and max_bm > 32)) else 8
+        return self._wave_matched_block_m(
+            problem,
+            bn=bn,
+            ctas=ctas,
+            group_n=cta_group,
+            max_bm=max_bm,
+            min_bm=min_bm,
+            step=step,
+            align_bm=lambda rows: self._align_m(problem, rows, cta_group),
+        )
 
     def propose(self, problem: TuningProblem) -> Iterator[dict[str, Any]]:
         if not self.is_applicable(problem):
             return
-        eval_ctx = self._make_eval_context(problem)
-        pool = self._build_candidate_pool(problem, eval_ctx=eval_ctx)
-        if not pool:
+        layer, device = problem.layer_config, problem.device
+        assert device.num_sms is not None
+        num_sms = device.num_sms
+        is_moe = self._is_moe(problem)
+        is_raw_weight = layer.use_raw_weight
+        a_bits = layer.a_dtype.num_bits
+        eff_n = max(1, layer.shape_n - layer.pad_shape_n)
+        eff_k = max(1, layer.shape_k - layer.pad_shape_k)
+        tile_cache = self._get_layer_tile_cache(problem)
+
+        valid_bks = self._valid_bks(problem)
+        if not valid_bks:
             return
-        scored = [(self._score_umma_config(problem, cfg, eval_ctx=eval_ctx), cfg) for cfg in pool]
-        is_moe = eval_ctx.layer.is_moe
+        valid_bns = self._valid_block_ns(problem, (128, 256))
+        if not valid_bns:
+            return
+        valid_2cta_bns = self._valid_2cta_block_ns(problem, (128, 256))
 
-        def get_regime_key(cfg: dict[str, Any]) -> tuple:
-            ts = eval_ctx.get_tile_static(cfg)
-            if not is_moe:
-                return (
-                    cfg["block_shape"],
-                    bool(cfg["use_stream_k"]),
-                    ts.mc_a,
-                    cfg["num_ctas_per_sm"] >= 2,
-                )
-            return (cfg["block_shape"], bool(cfg["use_stream_k"]), ts.mc_a, eval_ctx.effective_ctas(cfg, ts))
-
-        use_ts_diversity = is_moe and not problem.layer_config.use_raw_weight
-
-        def get_diversity_axis(cfg: dict[str, Any]) -> Any:
-            if use_ts_diversity:
-                ts = eval_ctx.get_tile_static(cfg)
-                return (cfg["block_shape"][1], eval_ctx.effective_ctas(cfg, ts))
-            return (
-                cfg["block_shape"][1],
-                cfg.get("umma_cta_group_size", 1),
-                cfg["num_ctas_per_sm"] >= 2,
-                bool(cfg["use_stream_k"]),
-            )
-
-        axis_ratio_limit = 1.40 if is_moe else 1.45
-        selected = self._select_diverse_top_k(
-            scored,
-            regime_key_fn=get_regime_key,
-            axis_fn=get_diversity_axis,
-            top_k=self.max_candidates,
-            diverse_prefix=4,
-            axis_ratio_limit=axis_ratio_limit,
-            config_key_fn=eval_ctx.config_key,
+        # Order bks: primary bk balances stage residency (>= 3 stages) and K-loop amortization.
+        stage_k = 1024 // a_bits
+        double_k = 2 * stage_k
+        half_k = 512 // a_bits
+        eff_m = self._moe_tpe(problem) if is_moe else float(problem.shape_m)
+        is_sm103_fp4 = device.sm_version in (103, 107) and a_bits == 4
+        is_sm103_blk_a8 = device.sm_version in (103, 107) and a_bits == 8 and layer.use_block_scaled_mma
+        allow_double_k_primary = (
+            a_bits >= 8
+            and eff_k >= 1024
+            and (eff_m <= 64.0 or (is_sm103_blk_a8 and not is_moe and eff_m <= 512.0 and eff_k >= 2048))
         )
-        yield from self._finalize_proposed_configs(problem, selected)
+        if is_sm103_fp4:
+            # For deep-K FP4 (A=0.5B/elem), bk=512 fits >=4 stages and halves K-iters;
+            # mixed-width int2/int3 benefits up to m<=256 (int3 across all M), raw FP4 up to m<=64.
+            want_fp4_double_k = (
+                not is_moe
+                and eff_k >= 2048
+                and double_k in valid_bks
+                and (eff_m <= 64.0 or (not is_raw_weight and (layer.b_dtype.num_bits == 3 or eff_m <= 256.0)))
+            )
+            if want_fp4_double_k:
+                primary_bk = double_k
+            else:
+                primary_bk = stage_k if stage_k in valid_bks else valid_bks[0]
+        elif allow_double_k_primary and eff_k >= 3 * double_k and double_k in valid_bks:
+            primary_bk = double_k
+        elif stage_k in valid_bks:
+            primary_bk = stage_k
+        else:
+            primary_bk = valid_bks[0]
+        alt_bks = [bk for bk in valid_bks if bk != primary_bk]
+
+        branches: list[dict[str, Any]] = []
+        seen_keys: set[tuple] = set()
+
+        def emit(
+            bm: int,
+            bn: int,
+            bk: int,
+            *,
+            cta_group: int = 1,
+            ctas: int = 1,
+            sk_override: bool | None = None,
+            emit_alt_sk: bool = False,
+        ) -> bool:
+            if len(branches) >= self.max_candidates:
+                return False
+            if cta_group == 2 and (bn not in valid_2cta_bns or ctas != 1):
+                return False
+            if cta_group == 1 and bn not in valid_bns and not (is_moe and is_raw_weight and bn == 512):
+                return False
+            tile = self._make_umma_tile(
+                problem,
+                bm,
+                bn,
+                bk,
+                cta_group=cta_group,
+                ctas=ctas,
+                max_stages=8,
+                tile_cache=tile_cache,
+            )
+            if tile is None:
+                return False
+            if ctas >= 2 and bm >= 64 and tile["num_stages"] <= 2:
+                return False
+            schedules = (sk_override,) if sk_override is not None else self._pick_schedules(problem, tile)
+            if not emit_alt_sk:
+                schedules = schedules[:1]
+            added = False
+            for use_sk in schedules:
+                if len(branches) >= self.max_candidates:
+                    break
+                if use_sk and self._disallows_stream_k(problem, tile):
+                    continue
+                cfg = self._apply_schedule(problem, tile, use_sk)
+                key = self._config_key(cfg)
+                if key in seen_keys:
+                    continue
+                seen_keys.add(key)
+                branches.append(cfg)
+                added = True
+            return added
+
+        bn_primary = 128 if 128 in valid_bns else valid_bns[0]
+        bn_wide = 256 if 256 in valid_bns else None
+
+        if is_moe:
+            tpe = self._moe_tpe(problem)
+            n_tiles_128 = max(1, math.ceil(eff_n / bn_primary))
+            exp_tiles_8 = self._moe_profile(problem, 8).expected_m_blocks * n_tiles_128
+            k_iters_primary = math.ceil(eff_k / primary_bk)
+            is_short_k = k_iters_primary <= 5
+
+            if tpe <= 32.0:
+                # Regime 1 (MoE Small-M): low tokens/expert; underfilled grid uses SK on deep K,
+                # multi-wave grid favors 2-CTA residency to hide epilogue & dequant latency.
+                bm_lead = min(32, max(8, self._align_m(problem, max(8, math.ceil(tpe * 1.25)), 1)))
+                is_underfilled_deep_k = exp_tiles_8 < 0.70 * num_sms and eff_k >= 2048
+                if is_underfilled_deep_k:
+                    emit(8, bn_primary, primary_bk, ctas=1, sk_override=True)
+                    for abk in alt_bks:
+                        emit(8, bn_primary, abk, ctas=1, sk_override=True)
+                    emit(8, bn_primary, primary_bk, ctas=1, sk_override=False)
+                    if bn_wide is not None:
+                        emit(8, bn_wide, primary_bk, ctas=1, sk_override=True)
+                        emit(8, bn_wide, primary_bk, ctas=1, sk_override=False)
+                else:
+                    # Multi-wave small-M MoE: ctas=2 (bn=128) dominates on TS & SS UMMA.
+                    if not emit(bm_lead, bn_primary, primary_bk, ctas=2, sk_override=False):
+                        emit(bm_lead, bn_primary, primary_bk, ctas=1, sk_override=False)
+                    if bn_wide is not None:
+                        emit(bm_lead, bn_wide, primary_bk, ctas=1, sk_override=False)
+                    emit(bm_lead, bn_primary, primary_bk, ctas=1, sk_override=False)
+                    for abk in alt_bks:
+                        emit(bm_lead, bn_primary, abk, ctas=2, sk_override=False)
+                        emit(bm_lead, bn_primary, abk, ctas=1, sk_override=False)
+                    # Explore tighter or wider bm & higher ctas for bm <= 16.
+                    alt_bm = 8 if bm_lead > 8 else 16
+                    emit(alt_bm, bn_primary, primary_bk, ctas=2, sk_override=False)
+                    if bm_lead <= 16:
+                        emit(bm_lead, bn_primary, primary_bk, ctas=4, sk_override=False)
+                        emit(bm_lead, bn_primary, primary_bk, ctas=3, sk_override=False)
+                    if bn_wide is not None:
+                        for abk in alt_bks:
+                            emit(bm_lead, bn_wide, abk, ctas=1, sk_override=False)
+            elif tpe <= 128.0:
+                # Regime 2 (MoE Medium-M): balance ctas=2 (TS/dequant latency hiding) vs bn=256 / 2-CTA SS.
+                bm_c2 = min(128, max(32, self._align_m(problem, math.ceil(tpe * 1.15), 1)))
+                bm_c1 = min(160, max(48, self._align_m(problem, math.ceil(tpe * 1.15), 1)))
+                if is_raw_weight:
+                    emit(bm_c2, bn_primary, primary_bk, ctas=2, sk_override=False)
+                    if bn_wide is not None:
+                        emit(bm_c1, bn_wide, primary_bk, ctas=1, sk_override=False)
+                    if 128 in valid_2cta_bns and tpe >= 48.0:
+                        emit(bm_c1, 128, primary_bk, cta_group=2, ctas=1, sk_override=False)
+                    emit(bm_c1, bn_primary, primary_bk, ctas=1, sk_override=False)
+                else:
+                    if bn_wide is not None:
+                        emit(bm_c1, bn_wide, primary_bk, ctas=1, sk_override=False)
+                    emit(bm_c2, bn_primary, primary_bk, ctas=2, sk_override=False)
+                    emit(bm_c1, bn_primary, primary_bk, ctas=1, sk_override=False)
+                    if 128 in valid_2cta_bns and tpe >= 64.0:
+                        emit(bm_c1, 128, primary_bk, cta_group=2, ctas=1, sk_override=False)
+                for abk in alt_bks:
+                    emit(bm_c2, bn_primary, abk, ctas=2, sk_override=False)
+                    if bn_wide is not None:
+                        emit(bm_c1, bn_wide, abk, ctas=1, sk_override=False)
+                    emit(bm_c1, bn_primary, abk, ctas=1, sk_override=False)
+                for extra_bm in (64, 96, 128):
+                    emit(extra_bm, bn_primary, primary_bk, ctas=2, sk_override=False)
+                    if bn_wide is not None:
+                        emit(extra_bm, bn_wide, primary_bk, ctas=1, sk_override=False)
+            else:
+                # Regime 3 (MoE Large-M): saturated compute-bound MoE.
+                bm_big = min(224, max(128, self._align_m(problem, math.ceil(tpe * 0.85), 1)))
+                bm_c2 = min(128, max(80, self._align_m(problem, math.ceil(tpe * 0.5), 1)))
+                if is_raw_weight:
+                    if is_short_k:
+                        emit(bm_c2, bn_primary, primary_bk, ctas=2, sk_override=False)
+                        emit(bm_big, bn_primary, primary_bk, ctas=1, sk_override=False)
+                    else:
+                        if 128 in valid_2cta_bns:
+                            emit(bm_big, 128, primary_bk, cta_group=2, ctas=1, sk_override=False)
+                        emit(bm_big, bn_primary, primary_bk, ctas=1, sk_override=False)
+                        emit(bm_c2, bn_primary, primary_bk, ctas=2, sk_override=False)
+                    if bn_wide is not None:
+                        emit(min(192, bm_big), bn_wide, primary_bk, ctas=1, sk_override=False)
+                else:
+                    # TS UMMA MoE: bn=256 (ctas=1) leads on large-M MoE; bn=128 ctas=1/2 follow.
+                    if bn_wide is not None and not is_short_k:
+                        emit(min(192, bm_big), bn_wide, primary_bk, ctas=1, sk_override=False)
+                    if is_short_k:
+                        emit(bm_c2, bn_primary, primary_bk, ctas=2, sk_override=False)
+                        emit(bm_big, bn_primary, primary_bk, ctas=1, sk_override=False)
+                    else:
+                        emit(bm_big, bn_primary, primary_bk, ctas=1, sk_override=False)
+                        emit(bm_c2, bn_primary, primary_bk, ctas=2, sk_override=False)
+                    if bn_wide is not None and is_short_k:
+                        emit(min(192, bm_big), bn_wide, primary_bk, ctas=1, sk_override=False)
+                    if 128 in valid_2cta_bns and not is_short_k:
+                        emit(bm_big, 128, primary_bk, cta_group=2, ctas=1, sk_override=False)
+                for abk in alt_bks:
+                    emit(bm_big, bn_primary, abk, ctas=1, sk_override=False)
+                    emit(bm_c2, bn_primary, abk, ctas=2, sk_override=False)
+                    if bn_wide is not None:
+                        emit(min(192, bm_big), bn_wide, abk, ctas=1, sk_override=False)
+                for extra_bm in (128, 160, 192, 224):
+                    emit(extra_bm, bn_primary, primary_bk, ctas=1, sk_override=False)
+                    if bn_wide is not None:
+                        emit(extra_bm, bn_wide, primary_bk, ctas=1, sk_override=False)
+        else:
+            # Dense UMMA: 3-regime constructive branches.
+            m = problem.shape_m
+            n_tiles_128 = max(1, math.ceil(eff_n / bn_primary))
+            is_short_k = eff_k <= 2 * stage_k
+            bm_tight = min(256, max(8, self._align_m(problem, m, 1)))
+            sat_tiles = math.ceil(m / 128) * n_tiles_128
+
+            if m <= 32:
+                # Regime 1 (Dense Small-M): tight bm matching M; bn=128 + bn=256 + alt bk + ctas=2.
+                emit(bm_tight, bn_primary, primary_bk, ctas=1, emit_alt_sk=True)
+                if bn_wide is not None:
+                    emit(bm_tight, bn_wide, primary_bk, ctas=1, emit_alt_sk=False)
+                for abk in alt_bks:
+                    emit(bm_tight, bn_primary, abk, ctas=1, emit_alt_sk=False)
+                emit(bm_tight, bn_primary, primary_bk, ctas=2, emit_alt_sk=False)
+                if bn_wide is not None:
+                    emit(bm_tight, bn_wide, primary_bk, ctas=1, emit_alt_sk=True)
+                    for abk in alt_bks:
+                        emit(bm_tight, bn_wide, abk, ctas=1, emit_alt_sk=False)
+                for abk in alt_bks:
+                    emit(bm_tight, bn_primary, abk, ctas=2, emit_alt_sk=False)
+                if bm_tight > 8:
+                    emit(max(8, bm_tight // 2), bn_primary, primary_bk, ctas=1, emit_alt_sk=False)
+            elif m <= 256 or sat_tiles < 2 * num_sms:
+                # Regime 2 (Dense Wave-Transition): wave-matched bm on bn=128, plus ctas=2/2-CTA/bn=256.
+                bm_w1 = self._wave_matched_bm(
+                    problem, bn=bn_primary, ctas=1, cta_group=1, max_bm=256, min_bm=16
+                )
+                bm_w2 = self._wave_matched_bm(
+                    problem, bn=bn_primary, ctas=2, cta_group=1, max_bm=128, min_bm=16
+                )
+                prefer_c2 = (
+                    is_short_k and not is_raw_weight and (math.ceil(m / bm_w2) * n_tiles_128 >= num_sms)
+                ) or (m >= 512 and n_tiles_128 <= 4)
+                if prefer_c2:
+                    emit(bm_w2, bn_primary, primary_bk, ctas=2, emit_alt_sk=False)
+                    emit(bm_w1, bn_primary, primary_bk, ctas=1, emit_alt_sk=False)
+                else:
+                    emit(bm_w1, bn_primary, primary_bk, ctas=1, emit_alt_sk=False)
+                    emit(bm_w2, bn_primary, primary_bk, ctas=2, emit_alt_sk=False)
+                if 128 in valid_2cta_bns and m >= 96 and not is_short_k:
+                    bm_2cta = self._wave_matched_bm(
+                        problem, bn=128, ctas=1, cta_group=2, max_bm=256, min_bm=64
+                    )
+                    emit(bm_2cta, 128, primary_bk, cta_group=2, ctas=1, emit_alt_sk=False)
+                if bn_wide is not None:
+                    bm_wide = self._wave_matched_bm(
+                        problem, bn=bn_wide, ctas=1, cta_group=1, max_bm=256, min_bm=16
+                    )
+                    emit(bm_wide, bn_wide, primary_bk, ctas=1, emit_alt_sk=False)
+                # Alt schedule on primary + alt bk branches.
+                emit(bm_w1, bn_primary, primary_bk, ctas=1, emit_alt_sk=True)
+                for abk in alt_bks:
+                    emit(bm_w1, bn_primary, abk, ctas=1, emit_alt_sk=False)
+                    emit(bm_w2, bn_primary, abk, ctas=2, emit_alt_sk=False)
+                if bm_tight != bm_w1:
+                    emit(bm_tight, bn_primary, primary_bk, ctas=1, emit_alt_sk=False)
+                if 128 in valid_2cta_bns and m >= 64:
+                    for abk in alt_bks:
+                        emit(min(256, max(64, self._align_m(problem, m, 2))), 128, abk, cta_group=2, ctas=1)
+                if bn_wide is not None:
+                    for abk in alt_bks:
+                        emit(bm_wide, bn_wide, abk, ctas=1, emit_alt_sk=False)
+            else:
+                # Regime 3 (Dense Saturated Compute-Bound): large M, multi-wave SM saturation.
+                bm_1cta = self._wave_matched_bm(
+                    problem, bn=bn_primary, ctas=1, cta_group=1, max_bm=256, min_bm=128
+                )
+                bm_2cta = self._wave_matched_bm(problem, bn=128, ctas=1, cta_group=2, max_bm=256, min_bm=128)
+                bm_c2 = self._wave_matched_bm(
+                    problem, bn=bn_primary, ctas=2, cta_group=1, max_bm=128, min_bm=64
+                )
+                use_2cta_lead = (
+                    128 in valid_2cta_bns
+                    and not is_short_k
+                    and eff_k >= 1024
+                    and (is_raw_weight or eff_n >= 1024)
+                )
+                if is_short_k and not is_raw_weight:
+                    # Short-K TS UMMA (e.g. mxfp4_int2 K=384): 2-CTA residency hides epilogue & dequant.
+                    emit(bm_c2, bn_primary, primary_bk, ctas=2, emit_alt_sk=False)
+                    emit(bm_1cta, bn_primary, primary_bk, ctas=1, emit_alt_sk=False)
+                    if 128 in valid_2cta_bns:
+                        emit(bm_2cta, 128, primary_bk, cta_group=2, ctas=1, emit_alt_sk=False)
+                    if bn_wide is not None:
+                        emit(min(192, bm_1cta), bn_wide, primary_bk, ctas=1, emit_alt_sk=False)
+                elif use_2cta_lead:
+                    emit(bm_2cta, 128, primary_bk, cta_group=2, ctas=1, emit_alt_sk=False)
+                    emit(bm_1cta, bn_primary, primary_bk, ctas=1, emit_alt_sk=False)
+                    emit(bm_c2, bn_primary, primary_bk, ctas=2, emit_alt_sk=False)
+                    if bn_wide is not None:
+                        emit(min(192, bm_1cta), bn_wide, primary_bk, ctas=1, emit_alt_sk=False)
+                else:
+                    emit(bm_1cta, bn_primary, primary_bk, ctas=1, emit_alt_sk=False)
+                    if 128 in valid_2cta_bns:
+                        emit(bm_2cta, 128, primary_bk, cta_group=2, ctas=1, emit_alt_sk=False)
+                    emit(bm_c2, bn_primary, primary_bk, ctas=2, emit_alt_sk=False)
+                    if bn_wide is not None:
+                        emit(min(192, bm_1cta), bn_wide, primary_bk, ctas=1, emit_alt_sk=False)
+
+                for abk in alt_bks:
+                    if 128 in valid_2cta_bns and not is_short_k:
+                        emit(bm_2cta, 128, abk, cta_group=2, ctas=1, emit_alt_sk=False)
+                    emit(bm_1cta, bn_primary, abk, ctas=1, emit_alt_sk=False)
+                    emit(bm_c2, bn_primary, abk, ctas=2, emit_alt_sk=False)
+                emit(bm_1cta, bn_primary, primary_bk, ctas=1, emit_alt_sk=True)
+                if 128 in valid_2cta_bns:
+                    emit(bm_2cta, 128, primary_bk, cta_group=2, ctas=1, emit_alt_sk=True)
+                if 256 in valid_2cta_bns and not is_short_k:
+                    emit(min(192, bm_2cta), 256, primary_bk, cta_group=2, ctas=1, emit_alt_sk=False)
+                for extra_bm in (128, 192, 256):
+                    emit(extra_bm, bn_primary, primary_bk, ctas=1, emit_alt_sk=False)
+
+        # Fallback to half_k if resource constraints excluded all deeper-K candidates.
+        if not branches and half_k in valid_bks:
+            fallback_bm = min(128, max(8, self._align_m(problem, problem.shape_m, 1)))
+            for bn in valid_bns:
+                emit(fallback_bm, bn, half_k, ctas=1)
+
+        if not branches:
+            return
+        yield from self._finalize_proposed_configs(problem, branches)
 
     def _refine_cta_group_and_residency(
         self,

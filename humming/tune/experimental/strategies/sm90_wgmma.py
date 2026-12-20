@@ -5,32 +5,9 @@ from typing import Any, ClassVar
 from humming import dtypes
 from humming.config import GemmType, MmaType
 from humming.tune.candidate import DeviceProfile, TuningProblem
-from humming.tune.experimental.strategies.base import BaseMmaStrategy, _ProblemEvalContext
+from humming.tune.experimental.strategies.base import BaseMmaStrategy
 from humming.utils.math import round_up
 
-_SM90_CLEAN_M_STEPS = (8, 16, 24, 32, 48, 64, 80, 96, 112, 128, 144, 160, 176, 192, 208, 224, 240, 256)
-_SM90_MOE_CLEAN_M_STEPS = (
-    8,
-    16,
-    24,
-    32,
-    40,
-    48,
-    56,
-    64,
-    80,
-    96,
-    112,
-    128,
-    144,
-    160,
-    176,
-    192,
-    208,
-    224,
-    240,
-    256,
-)
 _PER_OPERAND_TMA_KEYS = (
     "use_tma_a",
     "use_tma_b",
@@ -254,9 +231,15 @@ class Sm90WgmmaStrategy(BaseMmaStrategy):
         non_accum = (
             (28 if (is_same_width and is_warp_spec) else (40 if (is_same_width or is_warp_spec) else 52))
             + (16 if not is_warp_spec else 0)
-            + (12 if has_partial_a8 else 0)
+            + (24 if (has_partial_a8 and not is_same_width) else (12 if has_partial_a8 else 0))
         )
         return total_acc + non_accum <= self._math_register_budget(problem, config)
+
+    def _has_multi_scale_subiters_a8(self, problem: TuningProblem, *, bk: int) -> bool:
+        layer = problem.layer_config
+        group_sizes = [gs for gs in (layer.input_scale_group_size, layer.weight_scale_group_size) if gs > 0]
+        min_scale_group = min(group_sizes, default=0)
+        return self._has_partial_accum_a8(problem) and min_scale_group > 0 and bk > min_scale_group
 
     def _ws_consumer_stage_unroll(
         self,
@@ -269,12 +252,7 @@ class Sm90WgmmaStrategy(BaseMmaStrategy):
         # When each K-stage already runs multiple partial-accum scale sub-iterations
         # (e.g. gs=32/64 with bk=64/128) on wide tiles, unrolling 2 stages inflates
         # live registers and slows the inner loop by 10-37%.
-        layer = problem.layer_config
-        group_sizes = [gs for gs in (layer.input_scale_group_size, layer.weight_scale_group_size) if gs > 0]
-        min_scale_group = min(group_sizes, default=0)
-        has_multi_scale_subiters = (
-            self._has_partial_accum_a8(problem) and min_scale_group > 0 and bk > min_scale_group and bn >= 128
-        )
+        has_multi_scale_subiters = self._has_multi_scale_subiters_a8(problem, bk=bk) and bn >= 128
         return 1 if has_multi_scale_subiters else min(num_stages, 2)
 
     def _stage_unroll_for_config(
@@ -286,10 +264,14 @@ class Sm90WgmmaStrategy(BaseMmaStrategy):
         use_stream_k: bool,
     ) -> tuple[int, int]:
         del use_stream_k
+        _, bn, bk = config["block_shape"]
         if config.get("use_warp_spec", False):
-            _, bn, bk = config["block_shape"]
             consumer_unroll = self._ws_consumer_stage_unroll(problem, bn=bn, bk=bk, num_stages=num_stages)
             return (1, consumer_unroll)
+        # Unrolling all stages on non-WS partial-accum A8 with multiple scale sub-iters per stage
+        # (e.g. gs=32/64, bk=128, stages=5) explodes register/icache pressure by 10-16x.
+        if self._has_multi_scale_subiters_a8(problem, bk=bk):
+            return (1, 1)
         return (num_stages, num_stages)
 
     def _make_tile(
@@ -359,11 +341,11 @@ class Sm90WgmmaStrategy(BaseMmaStrategy):
         for use_tma_c in tma_c_order:
             for reuse_mode in reuse_order:
                 for num_stages in range(top_stages, 2, -1):
-                    producer_unroll = 1 if use_warp_spec else num_stages
-                    consumer_unroll = (
-                        self._ws_consumer_stage_unroll(problem, bn=bn, bk=bk, num_stages=num_stages)
-                        if use_warp_spec
-                        else num_stages
+                    producer_unroll, consumer_unroll = self._stage_unroll_for_config(
+                        problem,
+                        {"block_shape": (bm, bn, bk), "use_warp_spec": use_warp_spec},
+                        num_stages=num_stages,
+                        use_stream_k=False,
                     )
                     candidate = {
                         "mma_type": "wgmma",
@@ -391,106 +373,9 @@ class Sm90WgmmaStrategy(BaseMmaStrategy):
         tile_cache[cache_key] = None
         return None
 
-    def _score_wgmma_config(
-        self,
-        problem: TuningProblem,
-        config: dict[str, Any],
-        *,
-        eval_ctx: _ProblemEvalContext | None = None,
-    ) -> float:
-        """Physical SM-cycle latency estimator for Hopper SM90 WGMMA (smaller = faster)."""
-        if eval_ctx is None:
-            eval_ctx = self._make_eval_context(problem)
-        layer, device = problem.layer_config, problem.device
-        assert device.num_sms is not None
-        use_sk = bool(config["use_stream_k"])
-        lctx = eval_ctx.layer
-        ts = eval_ctx.get_tile_static(config)
-        bm, bn, bk = ts.bm, ts.bn, ts.bk
-        wn, wk = ts.wn, ts.wk
-        ctas = ts.ctas
-        use_ws = ts.use_ws
-        use_tma = ts.use_tma
-        cluster_size = ts.cluster_size
-        k_scale = lctx.k_scale
-        is_moe = lctx.is_moe
-        a_bits = lctx.a_bits
-        tiles = eval_ctx.get_tile_geometry(ts)[0]
-
-        k_ratio = bk / (64.0 * k_scale)
-        has_partial_a8 = self._has_partial_accum_a8(problem)
-
-        math_warps = (bn // wn) * (bk // wk)
-        num_wgs = max(1, math_warps // 4)
-        active_ctas = ctas if use_sk else min(ctas, max(1, (tiles + device.num_sms - 1) // device.num_sms))
-        total_wgs = num_wgs * active_ctas
-
-        # Two active math warpgroups per SM saturate Hopper WGMMA; 4 math WGs (2-WG x 2 CTA)
-        # further hide short-K prologue/epilogue latency on compact tiles.
-        wg_eff = 0.90 if total_wgs >= 4 else (1.0 if total_wgs >= 2 else (1.42 if bm <= 32 else 1.72))
-        ws_tc_scale = 0.90 if (use_ws and bm >= 32) else 1.0
-        is_non_tma_a_ws = is_moe and use_ws and not config.get("use_tma_a", True) and bm <= 16
-        is_tiny_moe_ws = is_moe and use_ws and bm <= 16
-        tma_load_eff = 1.0 if is_moe else 0.90
-        if is_tiny_moe_ws:
-            load_eff = 1.06
-        elif use_ws:
-            load_eff = 0.94 if is_non_tma_a_ws else 0.78
-        else:
-            load_eff = tma_load_eff if use_tma else 1.0
-        extra_iter_clk = 0.0
-        scale_group = max(layer.input_scale_group_size, layer.weight_scale_group_size)
-        is_h20 = self.compute_to_bw_scale > 1.5
-        if has_partial_a8 and scale_group > 0 and bk < scale_group:
-            extra_iter_clk += 100.0
-        if k_ratio > 1.0 and bm >= 64:
-            extra_iter_clk += 90.0 * (k_ratio - 1.0)
-        if is_moe and is_h20 and a_bits == 16 and bm <= 32 and k_ratio > 1.0:
-            extra_iter_clk += 160.0 * (k_ratio - 1.0)
-        exempt_split_k = (
-            (layer.use_packed_k_layout and bm <= 64)
-            or (bn == 64 and num_wgs >= 2)
-            or (is_moe and not is_h20 and bm <= 16 and (bn >= 256 or (a_bits == 16 and wk == 32)))
-        )
-        if wk < bk and not exempt_split_k:
-            extra_iter_clk += 130.0 if bm >= 64 else 55.0
-        if cluster_size > 1:
-            extra_iter_clk += 35.0
-
-        # Two 1-WG CTAs fill Hopper's 2 SM WG slots; >=3 large CTAs contend for registers & SMEM.
-        iter_mult = 1.15 if (active_ctas >= 3 and bm > 32) else 1.0
-        cta_slice_div = math.sqrt(active_ctas) if active_ctas > 1 else 1.0
-        if is_tiny_moe_ws:
-            mode_epilogue = 460.0
-        else:
-            mode_epilogue = 280.0 if use_ws else (180.0 if use_tma else 120.0)
-        cluster_epilogue = 85.0 if cluster_size > 1 else 0.0
-        eff_bm_tc = float(max(bm, 12)) if is_moe else float(max(bm, 24))
-        spill_excess = ts.spill_partial if has_partial_a8 else ts.spill_no_partial
-        return self._score_physical_cycles(
-            problem,
-            config,
-            mma_type="wgmma",
-            eff_bm_tc=eff_bm_tc,
-            warps_m_dequant=1,
-            tc_warp_eff=wg_eff * ws_tc_scale,
-            alu_warp_eff=min(1.0, total_wgs * 0.65),
-            mem_warp_eff=math.sqrt(wg_eff),
-            load_eff=load_eff,
-            compute_to_bw_scale=self.compute_to_bw_scale,
-            mem_lat_clk=520.0,
-            loop_overhead_clk=50.0,
-            extra_iter_clk=extra_iter_clk,
-            iter_mult=iter_mult,
-            spill_excess=spill_excess,
-            math_warps=math_warps,
-            sk_drain_mult=1.35,
-            sk_barrier_clk=300.0,
-            cta_slice_div=cta_slice_div,
-            epilogue_base_clk=mode_epilogue + cluster_epilogue,
-            eval_ctx=eval_ctx,
-            tile_static=ts,
-        )
+    def _pick_schedules(self, problem: TuningProblem, config: dict[str, Any]) -> tuple[bool, ...]:
+        """Constructive DP vs Stream-K preference for SM90 WGMMA (first = primary)."""
+        return self._pick_tma_stream_k_schedules(problem, config)
 
     def _get_candidate_depths(self, problem: TuningProblem) -> list[int]:
         layer = problem.layer_config
@@ -523,243 +408,559 @@ class Sm90WgmmaStrategy(BaseMmaStrategy):
             and (not is_batch_invariant or self._is_bi_partial_accum_depth_valid(problem, bk))
         ]
 
-    def _get_max_bm_and_anchors(self, problem: TuningProblem) -> tuple[int, tuple[int, ...]]:
+    def _get_max_bm(self, problem: TuningProblem) -> int:
         layer = problem.layer_config
         a_bits = layer.a_dtype.num_bits
         is_same_width = a_bits == layer.b_dtype.num_bits
         is_h20 = self.compute_to_bw_scale > 1.5
-        has_partial_a8 = self._has_partial_accum_a8(problem)
-
         if is_h20:
-            return 128, (32, 64, 96, 128)
-        if has_partial_a8:
-            return 192, (64, 96, 128, 144, 160, 176, 192)
-        if a_bits == 16:
-            max_bm = 256 if (is_same_width or problem.use_f16_accum) else 192
-            anchors = (64, 128, 144, 160, 176, 192, 256) if max_bm == 256 else (64, 128, 144, 160, 176, 192)
-            return max_bm, anchors
-        if is_same_width:
-            return 256, (64, 128, 144, 160, 176, 192, 256)
-        max_bm = 256 if problem.use_f16_accum else 192
-        anchors = (64, 128, 144, 160, 176, 192, 256) if max_bm == 256 else (64, 128, 144, 160, 176, 192)
-        return max_bm, anchors
+            return 128
+        if self._has_partial_accum_a8(problem):
+            return 192
+        if is_same_width or problem.use_f16_accum:
+            return 256
+        return 192
 
-    @classmethod
-    def _get_warp_k_options(cls, problem: TuningProblem, bm: int, bk: int) -> tuple[int, ...]:
-        layer = problem.layer_config
-        if layer.use_packed_k_layout:
-            return (128,)
-        if problem.use_batch_invariant:
-            return (bk,)
-        a_bits = layer.a_dtype.num_bits
-        max_wk = 1024 // a_bits
-        min_wk = 512 // a_bits
-        if bk > max_wk:
-            if cls._is_moe(problem) and a_bits == 16 and bk == 128 and bm <= 32:
-                return (max_wk, min_wk)
-            return (max_wk,)
-        half_k = bk // 2
-        can_split_k = half_k >= min_wk and (
-            a_bits == 16 or bm <= 64 or layer.weight_scale_group_size == half_k
+    def _align_bm(self, problem: TuningProblem, rows: int, max_bm: int) -> int:
+        step = 16 if (problem.layer_config.a_dtype == dtypes.int8 and rows > 32) else 8
+        return min(max_bm, max(8, round_up(rows, step)))
+
+    def _wave_matched_bm(
+        self,
+        problem: TuningProblem,
+        *,
+        bn: int,
+        ctas: int,
+        mc_a: int,
+        max_bm: int,
+        min_bm: int,
+    ) -> int:
+        step = 16 if (problem.layer_config.a_dtype == dtypes.int8 and max_bm > 32) else 8
+        return self._wave_matched_block_m(
+            problem,
+            bn=bn,
+            ctas=ctas,
+            group_n=mc_a,
+            max_bm=max_bm,
+            min_bm=min_bm,
+            step=step,
+            align_bm=lambda rows: self._align_bm(problem, rows, max_bm),
         )
-        return (bk, half_k) if can_split_k else (bk,)
 
-    def _build_candidate_pool(
-        self, problem: TuningProblem, *, eval_ctx: _ProblemEvalContext | None = None
-    ) -> list[dict[str, Any]]:
-        layer, device = problem.layer_config, problem.device
-        assert device.num_sms is not None
-        shape_m = problem.shape_m
-        is_moe = self._is_moe(problem)
-        eff_m = self._moe_tpe(problem) if is_moe else float(shape_m)
-        shape_n = layer.shape_n - layer.pad_shape_n
+    def _default_wn_wk(
+        self, problem: TuningProblem, bn: int, bk: int, *, prefer_wide_wn: bool = False
+    ) -> tuple[int, int]:
+        layer = problem.layer_config
         a_bits = layer.a_dtype.num_bits
-        is_same_width = a_bits == layer.b_dtype.num_bits
-        is_h20 = self.compute_to_bw_scale > 1.5
-
-        bks = self._get_candidate_depths(problem)
-        if not bks:
-            return []
-
-        max_bm, anchors = self._get_max_bm_and_anchors(problem)
-        allow_narrow_bn64 = a_bits != 16 and (layer.shape_n <= 512 or layer.shape_n % 128 != 0)
-        if is_moe:
-            bns: tuple[int, ...] = (64, 128, 256, 512) if allow_narrow_bn64 else (128, 256, 512)
+        if bn == 64:
+            wn = 16
+        elif bn == 128:
+            wn = 32 if (a_bits == 16 or not prefer_wide_wn) else 16
+        elif bn == 512:
+            wn = 64
         else:
-            bns = (64, 128, 256) if allow_narrow_bn64 else (128, 256)
-        clean_steps = _SM90_MOE_CLEAN_M_STEPS if is_moe else _SM90_CLEAN_M_STEPS
-
-        def align_bm(rows: int) -> int:
-            step = 16 if (layer.a_dtype == dtypes.int8 and rows > 32) else 8
-            return min(max_bm, max(8, round_up(rows, step)))
-
-        if eval_ctx is None:
-            eval_ctx = self._make_eval_context(problem)
-        pool: list[dict[str, Any]] = []
-        seen_keys: set[tuple] = set()
-        tile_cache = eval_ctx.layer.tile_cache
-
-        for bn in self._valid_block_ns(problem, bns):
-            block_ms = self._dynamic_block_m_candidates(
-                problem,
-                bn,
-                min_bm=8,
-                max_bm=max_bm,
-                align_fn=align_bm,
-                ctas_options=(1, 2),
-                anchors=anchors,
-                clean_steps=clean_steps,
-            )
-            if bn == 64:
-                wns: tuple[int, ...] = (16,)
-            elif bn == 128:
-                wns = (32,) if a_bits == 16 else ((32, 16) if is_same_width else (16, 32))
-            elif bn == 512:
-                wns = (64, 32)
-            else:
-                wns = (32, 64)
-
-            for bm in block_ms:
-                n_tiles = math.ceil(shape_n / bn)
-                m_tiles = math.ceil(shape_m / bm)
-                can_mc = (
-                    not is_moe
-                    and self.use_multicast
-                    and bm >= 64
-                    and bn >= 128
-                    and m_tiles * n_tiles >= device.num_sms
-                )
-                mc_options: list[tuple[int, int]] = [(1, 1)]
-                if can_mc:
-                    mc_n_width = bn * 2
-                    if shape_n % mc_n_width == 0 or (
-                        shape_n >= mc_n_width
-                        and (math.ceil(shape_n / mc_n_width) * mc_n_width) / shape_n <= 1.15
-                    ):
-                        mc_options.append((2, 1))
-                    if m_tiles >= 2:
-                        mc_options.append((1, 2))
-
-                for bk in bks:
-                    if a_bits == 8 and bk >= 512 and (bm > 32 or bn > 64):
-                        continue
-                    is_small_large_m_bk64 = (
-                        a_bits == 8
-                        and bk == 64
-                        and len(bks) > 1
-                        and eff_m >= 128
-                        and bm * bn < 128 * 128
-                        and layer.shape_k >= 1024
-                    )
-                    if is_small_large_m_bk64:
-                        continue
-                    wks = self._get_warp_k_options(problem, bm, bk)
-                    allow_16_warps = (
-                        (bm <= 32 and bn == 64 and bk >= 512)
-                        or (is_moe and bn == 512 and bm <= 64)
-                        or (is_moe and a_bits == 16 and bm <= 32 and bk == 128 and bn <= 256)
-                    )
-                    max_math_warps = 16 if allow_16_warps else 8
-                    for wn in wns:
-                        for wk in wks:
-                            if (bn // wn) * (bk // wk) > max_math_warps:
-                                continue
-                            if is_moe and bm <= 48 and bn <= 256:
-                                is_light_wg = wn == 64 or (bn <= 128 and wn == 32) or is_h20
-                                ws_ctas: tuple[int, ...] = (1, 2, 3, 4) if is_light_wg else (1, 2, 3)
-                            elif is_moe and bm <= 64 and bn == 512 and wn == 64:
-                                ws_ctas = (1, 2, 3)
-                            elif bn == 256 and wn == 32:
-                                ws_ctas = (1, 2) if bm <= 64 else (1,)
-                            elif bm <= 64 and bn == 128 and is_h20:
-                                ws_ctas = (1, 2, 3)
-                            elif bm <= 128 and (bn <= 128 or (wn == 64 and bm <= 64)):
-                                ws_ctas = (1, 2)
-                            else:
-                                ws_ctas = (1,)
-                            for ctas in ws_ctas:
-                                cur_mcs = mc_options if ctas == 1 else [(1, 1)]
-                                for multi_cast_a, multi_cast_b in cur_mcs:
-                                    tile = self._make_tile(
-                                        problem,
-                                        mode="warp_spec",
-                                        bm=bm,
-                                        bn=bn,
-                                        bk=bk,
-                                        wn=wn,
-                                        wk=wk,
-                                        ctas=ctas,
-                                        multi_cast_a=multi_cast_a,
-                                        multi_cast_b=multi_cast_b,
-                                        tile_cache=tile_cache,
-                                    )
-                                    self._append_scheduled_tile(
-                                        problem, tile, pool, seen_keys, eval_ctx=eval_ctx
-                                    )
-
-                            # Non-WS plain and plain+TMA tiles excel at small-M, short-K, and low-TFLOPS H20.
-                            if bm <= 64:
-                                if is_moe:
-                                    plain_ctas: tuple[int, ...] = (1, 2, 3, 4) if bm <= 48 else (1, 2, 3)
-                                else:
-                                    plain_ctas = (1, 2, 3) if (bm <= 64 and bn <= 128) else (1, 2)
-                                for mode in ("plain", "tma"):
-                                    for ctas in plain_ctas:
-                                        tile = self._make_tile(
-                                            problem,
-                                            mode=mode,
-                                            bm=bm,
-                                            bn=bn,
-                                            bk=bk,
-                                            wn=wn,
-                                            wk=wk,
-                                            ctas=ctas,
-                                            tile_cache=tile_cache,
-                                        )
-                                        self._append_scheduled_tile(
-                                            problem, tile, pool, seen_keys, eval_ctx=eval_ctx
-                                        )
-        return pool
+            wn = 64 if prefer_wide_wn else 32
+        max_wk = 128 if layer.use_packed_k_layout else (1024 // a_bits)
+        wk = min(bk, max_wk)
+        return wn, wk
 
     def propose(self, problem: TuningProblem) -> Iterator[dict[str, Any]]:
         if not self.is_applicable(problem):
             return
-        eval_ctx = self._make_eval_context(problem)
-        pool = self._build_candidate_pool(problem, eval_ctx=eval_ctx)
-        if not pool:
+        layer, device = problem.layer_config, problem.device
+        assert device.num_sms is not None
+        num_sms = device.num_sms
+        is_moe = self._is_moe(problem)
+        is_indexed = problem.gemm_type == GemmType.INDEXED
+        is_h20 = self.compute_to_bw_scale > 1.5
+        a_bits = layer.a_dtype.num_bits
+        is_same_width = a_bits == layer.b_dtype.num_bits
+        eff_n = max(1, layer.shape_n - layer.pad_shape_n)
+        eff_k = max(1, layer.shape_k - layer.pad_shape_k)
+        tile_cache = self._get_layer_tile_cache(problem)
+
+        bks = self._get_candidate_depths(problem)
+        if not bks:
             return
-        scored = [(self._score_wgmma_config(problem, cfg, eval_ctx=eval_ctx), cfg) for cfg in pool]
-
-        def get_regime_key(cfg: dict[str, Any]) -> tuple:
-            ts = eval_ctx.get_tile_static(cfg)
-            mode = "warp_spec" if ts.use_ws else ("tma" if ts.use_tma else "plain")
-            return (
-                mode,
-                bool(cfg["use_stream_k"]),
-                ts.bm,
-                ts.bn,
-                ts.bk,
-                ts.wn,
-                ts.wk,
-                eval_ctx.effective_ctas(cfg, ts),
-                ts.cluster_size,
-            )
-
-        ranked = self._select_diverse_top_k(
-            scored,
-            regime_key_fn=get_regime_key,
-            axis_fn=lambda cfg: (
-                cfg["block_shape"][1],
-                cfg["block_shape"][0] >= 160,
-                bool(cfg.get("use_warp_spec", False)),
-                bool(cfg["use_stream_k"]),
-            ),
-            top_k=self.max_candidates,
-            diverse_prefix=4,
-            axis_ratio_limit=1.65,
-            config_key_fn=eval_ctx.config_key,
+        max_bm = self._get_max_bm(problem)
+        allow_narrow_bn64 = a_bits != 16 and (layer.shape_n <= 512 or layer.shape_n % 128 != 0)
+        raw_bns: tuple[int, ...] = (
+            ((64, 128, 256, 512) if allow_narrow_bn64 else (128, 256, 512))
+            if is_moe
+            else ((64, 128, 256) if allow_narrow_bn64 else (128, 256))
         )
-        yield from self._finalize_proposed_configs(problem, ranked)
+        valid_bns = self._valid_block_ns(problem, raw_bns)
+        if not valid_bns:
+            return
+
+        eff_m = self._moe_tpe(problem) if is_moe else float(problem.shape_m)
+        is_tiny_l2_dense = not is_moe and eff_n <= 1024 and eff_k <= 1024
+        if a_bits == 16:
+            want_bk128_tiny = is_tiny_l2_dense and eff_m <= 256.0 and 128 in bks
+            primary_bk = (
+                128
+                if want_bk128_tiny
+                else (
+                    64 if (64 in bks and (eff_m > 48.0 or eff_k <= 1024)) else (128 if 128 in bks else bks[0])
+                )
+            )
+        else:
+            want_bk256_a8 = (
+                a_bits == 8
+                and not is_moe
+                and 256 in bks
+                and eff_k >= 2048
+                and ((allow_narrow_bn64 and eff_n <= 256) or (eff_m <= 16.0 and not is_h20))
+            )
+            if want_bk256_a8:
+                primary_bk = 256
+            else:
+                primary_bk = 128 if 128 in bks else bks[0]
+        alt_bks = [bk for bk in bks if bk != primary_bk]
+
+        bn_128 = 128 if 128 in valid_bns else valid_bns[0]
+        bn_256 = 256 if 256 in valid_bns else None
+        bn_512 = 512 if (is_moe and 512 in valid_bns) else None
+        bn_64 = 64 if 64 in valid_bns else None
+
+        can_mc_a_128 = (
+            not is_moe
+            and self.use_multicast
+            and (eff_n % 256 == 0 or (eff_n >= 256 and (math.ceil(eff_n / 256) * 256) / eff_n <= 1.15))
+        )
+        can_mc_a_256 = (
+            not is_moe
+            and self.use_multicast
+            and (eff_n % 512 == 0 or (eff_n >= 512 and (math.ceil(eff_n / 512) * 512) / eff_n <= 1.15))
+        )
+
+        branches: list[dict[str, Any]] = []
+        seen_keys: set[tuple] = set()
+
+        def emit(
+            mode: str,
+            bm: int,
+            bn: int,
+            bk: int,
+            *,
+            wn: int | None = None,
+            wk: int | None = None,
+            ctas: int = 1,
+            mc_a: int = 1,
+            mc_b: int = 1,
+            sk_override: bool | None = None,
+            emit_alt_sk: bool = False,
+        ) -> bool:
+            if len(branches) >= self.max_candidates:
+                return False
+            if bn not in valid_bns:
+                return False
+            if wn is None or wk is None:
+                d_wn, d_wk = self._default_wn_wk(problem, bn, bk)
+                wn = d_wn if wn is None else wn
+                wk = d_wk if wk is None else wk
+            bm_aligned = self._align_bm(problem, bm, max_bm)
+            tile = self._make_tile(
+                problem,
+                mode=mode,
+                bm=bm_aligned,
+                bn=bn,
+                bk=bk,
+                wn=wn,
+                wk=wk,
+                ctas=ctas,
+                multi_cast_a=mc_a,
+                multi_cast_b=mc_b,
+                tile_cache=tile_cache,
+            )
+            if tile is None:
+                return False
+            schedules = (sk_override,) if sk_override is not None else self._pick_schedules(problem, tile)
+            if not emit_alt_sk:
+                schedules = schedules[:1]
+            added = False
+            for use_sk in schedules:
+                if len(branches) >= self.max_candidates:
+                    break
+                if use_sk and self._disallows_stream_k(problem, tile):
+                    continue
+                cfg = self._apply_schedule(problem, tile, use_sk)
+                key = self._config_key(cfg)
+                if key in seen_keys:
+                    continue
+                seen_keys.add(key)
+                branches.append(cfg)
+                added = True
+            return added
+
+        if is_moe:
+            tpe = eff_m
+            if tpe <= 8.0:
+                # Regime 1 (MoE Small-M): plain WGMMA with multi-CTA dominates tiny tpe;
+                # keep warp_spec and wide bn=256/512 in Top-4.
+                bm_lead = min(24, max(8, self._align_bm(problem, max(8, math.ceil(tpe * 1.5)), max_bm)))
+                lead_mode = "plain" if (tpe <= 4.0 or is_indexed) else "warp_spec"
+                alt_mode = "warp_spec" if lead_mode == "plain" else "plain"
+                bn_lead = bn_256 if (bn_256 is not None and eff_n >= 1024 and tpe >= 2.0) else bn_128
+                wn_lead = 64 if (bn_lead == 256 and bm_lead <= 24) else (32 if bn_lead >= 128 else 16)
+                for c in (4, 3, 2, 1):
+                    if emit(lead_mode, bm_lead, bn_lead, primary_bk, wn=wn_lead, ctas=c):
+                        break
+                for c in (4, 3, 2, 1):
+                    if emit(alt_mode, bm_lead, bn_lead, primary_bk, wn=wn_lead, ctas=c):
+                        break
+                other_bn = bn_128 if bn_lead != bn_128 else bn_256
+                if other_bn is not None:
+                    wn_other = 64 if (other_bn == 256 and bm_lead <= 24) else (32 if other_bn >= 128 else 16)
+                    for c in (4, 3, 2, 1):
+                        if emit(lead_mode, bm_lead, other_bn, primary_bk, wn=wn_other, ctas=c):
+                            break
+                if bn_512 is not None:
+                    for c in (3, 2, 1):
+                        if emit(lead_mode, bm_lead, bn_512, primary_bk, wn=64, ctas=c):
+                            break
+                for abk in alt_bks:
+                    for c in (4, 3, 2, 1):
+                        if emit(lead_mode, bm_lead, bn_lead, abk, wn=wn_lead, ctas=c):
+                            break
+                    for c in (3, 2, 1):
+                        if emit(alt_mode, bm_lead, bn_128, abk, ctas=c):
+                            break
+                emit("tma", bm_lead, bn_lead, primary_bk, wn=wn_lead, ctas=2)
+                emit(lead_mode, 8, bn_128, primary_bk, ctas=4, emit_alt_sk=True)
+                if bn_256 is not None:
+                    emit(alt_mode, bm_lead, bn_256, primary_bk, wn=32, ctas=2)
+                if bn_64 is not None:
+                    emit(lead_mode, bm_lead, bn_64, primary_bk, wn=16, ctas=3)
+            elif tpe <= 64.0:
+                # Regime 2 (MoE Medium-M): warp_spec leads; bn=256 (wn=32/64) vs bn=128 ctas=2 vs bn=512.
+                bm_ws = min(max_bm, max(24, self._align_bm(problem, math.ceil(tpe * 1.1), max_bm)))
+                bm_c2 = min(64, max(24, self._align_bm(problem, math.ceil(tpe * 0.85), max_bm)))
+                bn_lead = bn_256 if bn_256 is not None else bn_128
+                wn_256 = 64 if bm_ws <= 32 else 32
+                if bn_lead == 256:
+                    if bm_ws >= 32:
+                        emit("warp_spec", bm_ws, 256, primary_bk, wn=32, ctas=1)
+                        emit("warp_spec", bm_ws, 256, primary_bk, wn=wn_256, ctas=2)
+                    elif not emit("warp_spec", bm_ws, 256, primary_bk, wn=wn_256, ctas=2):
+                        emit("warp_spec", bm_ws, 256, primary_bk, wn=32, ctas=1)
+                    emit("warp_spec", bm_c2, bn_128, primary_bk, ctas=2)
+                    if alt_bks:
+                        emit("warp_spec", bm_ws, 256, alt_bks[0], wn=32, ctas=1)
+                else:
+                    emit("warp_spec", bm_c2, bn_128, primary_bk, ctas=2)
+                    emit("warp_spec", bm_ws, bn_128, primary_bk, ctas=1)
+                    if alt_bks:
+                        emit("warp_spec", bm_c2, bn_128, alt_bks[0], ctas=2)
+                if bn_512 is not None:
+                    emit("warp_spec", min(48, bm_c2), bn_512, primary_bk, wn=64, ctas=1)
+                if bm_c2 <= 48:
+                    emit("plain", bm_c2, bn_lead, primary_bk, wn=wn_256 if bn_lead == 256 else 32, ctas=2)
+                for abk in alt_bks:
+                    if bn_256 is not None:
+                        emit("warp_spec", bm_ws, 256, abk, wn=32, ctas=1)
+                    emit("warp_spec", bm_c2, bn_128, abk, ctas=2)
+                if bn_256 is not None:
+                    emit("warp_spec", bm_ws, 256, primary_bk, wn=32, ctas=1, emit_alt_sk=True)
+                emit("warp_spec", bm_ws, bn_128, primary_bk, ctas=1, emit_alt_sk=True)
+                if a_bits == 8 and bn_128 == 128:
+                    emit("warp_spec", bm_ws, 128, primary_bk, wn=16, ctas=1)
+            else:
+                # Regime 3 (MoE Large-M): saturated compute-bound warp_spec WGMMA.
+                bm_uncapped = min(max_bm, max(64, self._align_bm(problem, math.ceil(tpe * 0.85), max_bm)))
+                has_partial_a8 = self._has_partial_accum_a8(problem)
+                bm_big = min(bm_uncapped, 64 if not is_same_width else 96) if has_partial_a8 else bm_uncapped
+                bm_c2 = min(
+                    128 if not is_h20 else 64, max(48, self._align_bm(problem, math.ceil(tpe * 0.5), max_bm))
+                )
+                # For mixed-width A8 with dual partial accumulators (e.g. FP8xW2/W3/FP6, INT8xW2/W3/W5),
+                # tall [128, 128] wn=16 halves A-traffic; INT8xW4 has fast unpack and prefers [64, 256] wn=32.
+                is_int8_w4 = layer.a_dtype == dtypes.int8 and layer.b_dtype.num_bits == 4
+                if has_partial_a8 and not is_same_width and not is_int8_w4 and bn_128 == 128 and not is_h20:
+                    bm_w16 = min(128, bm_uncapped)
+                    emit("warp_spec", bm_w16, 128, primary_bk, wn=16, ctas=1)
+                if is_h20:
+                    # H20 is compute-bound above M~32: prefer 2-CTA bn=128 with smaller bm
+                    # to minimize M-padding TFLOPS waste and keep both WGMMA pipelines full.
+                    emit("warp_spec", bm_c2, bn_128, primary_bk, wn=32, ctas=2)
+                    if bn_256 is not None:
+                        emit("warp_spec", bm_big, 256, primary_bk, wn=32, ctas=1)
+                else:
+                    if bn_256 is not None:
+                        emit("warp_spec", bm_big, 256, primary_bk, wn=32, ctas=1)
+                    emit("warp_spec", bm_c2, bn_128, primary_bk, wn=32, ctas=2)
+                emit("warp_spec", bm_big, bn_128, primary_bk, wn=32, ctas=1)
+                if bn_512 is not None:
+                    emit("warp_spec", min(48, bm_big), bn_512, primary_bk, wn=64, ctas=1)
+                if a_bits == 8 and bn_128 == 128:
+                    emit("warp_spec", min(128, bm_uncapped), 128, primary_bk, wn=16, ctas=1)
+                for abk in alt_bks:
+                    if bn_256 is not None:
+                        emit("warp_spec", bm_big, 256, abk, wn=32, ctas=1)
+                    emit("warp_spec", bm_c2, bn_128, abk, wn=32, ctas=2)
+                    emit("warp_spec", bm_big, bn_128, abk, wn=32, ctas=1)
+                for extra_bm in (64, 96, 128, 160):
+                    if extra_bm <= max_bm and bn_256 is not None:
+                        emit("warp_spec", extra_bm, 256, primary_bk, wn=32, ctas=1)
+        else:
+            # Dense WGMMA: 3-regime constructive branches.
+            m = problem.shape_m
+            bm_tight = self._align_bm(problem, m, max_bm)
+            n_tiles_128 = max(1, math.ceil(eff_n / bn_128))
+            sat_tiles = math.ceil(m / 64) * n_tiles_128
+
+            if m <= 32:
+                # Regime 1 (Dense Small-M): plain vs warp_spec on tight bm; bn=128 primary + bn=256/64.
+                # On H20 (high HBM3 BW/SM), wide-N deep-K small-M is 100% weight-BW bound so
+                # TMA warp_spec with bn=256 saturates HBM3 cleanly (wins 55/58 on H20).
+                is_h20_wide_deep = is_h20 and bn_256 is not None and eff_n >= 2048 and eff_k >= 4096
+                if is_h20_wide_deep:
+                    bn_lead = 256
+                    lead_mode = "warp_spec"
+                else:
+                    bn_lead = bn_64 if (bn_64 is not None and eff_n <= 256) else bn_128
+                    lead_mode = (
+                        "warp_spec"
+                        if ((bn_lead == 64 and eff_k >= 2048) or (a_bits == 8 and primary_bk == 256))
+                        else ("plain" if (m <= 16 or eff_k <= 1024) else "warp_spec")
+                    )
+                alt_mode = "warp_spec" if lead_mode == "plain" else "plain"
+                prefer_c2_small = not is_h20_wide_deep and math.ceil(eff_n / bn_lead) > num_sms
+                c_lead = 2 if prefer_c2_small else 1
+                c_alt = 1 if prefer_c2_small else 2
+                bm_r1 = 8 if is_tiny_l2_dense else bm_tight
+                emit(lead_mode, bm_r1, bn_lead, primary_bk, ctas=c_lead, emit_alt_sk=True)
+                emit(alt_mode, bm_r1, bn_lead, primary_bk, ctas=c_lead, emit_alt_sk=False)
+                if alt_bks:
+                    emit(lead_mode, bm_r1, bn_lead, alt_bks[0], ctas=c_lead, emit_alt_sk=False)
+                emit(lead_mode, bm_r1, bn_lead, primary_bk, ctas=c_alt, emit_alt_sk=False)
+                if bm_r1 != bm_tight:
+                    emit(lead_mode, bm_tight, bn_lead, primary_bk, ctas=c_lead, emit_alt_sk=False)
+                if is_h20_wide_deep:
+                    emit("plain", bm_tight, bn_128, primary_bk, ctas=1, emit_alt_sk=False)
+                    emit("warp_spec", bm_tight, bn_128, primary_bk, ctas=1, emit_alt_sk=False)
+                elif bn_256 is not None:
+                    emit(alt_mode, bm_tight, bn_256, primary_bk, wn=32, ctas=1, emit_alt_sk=False)
+                    emit(lead_mode, bm_tight, bn_256, primary_bk, wn=64, ctas=1, emit_alt_sk=False)
+                for abk in alt_bks:
+                    emit(lead_mode, bm_tight, bn_lead, abk, ctas=1, emit_alt_sk=False)
+                    emit(alt_mode, bm_tight, bn_lead, abk, ctas=1, emit_alt_sk=False)
+                emit("tma", bm_tight, bn_lead, primary_bk, ctas=1, emit_alt_sk=False)
+                emit(alt_mode, bm_tight, bn_lead, primary_bk, ctas=2, emit_alt_sk=False)
+                if a_bits == 8 and bn_lead == 128:
+                    emit("warp_spec", bm_tight, 128, primary_bk, wn=16, ctas=1, emit_alt_sk=False)
+                if bn_64 is not None and bn_lead != 64:
+                    emit(lead_mode, bm_tight, 64, primary_bk, wn=16, ctas=1, emit_alt_sk=False)
+                if bm_tight > 8:
+                    emit(lead_mode, max(8, bm_tight // 2), bn_lead, primary_bk, ctas=1, emit_alt_sk=False)
+            elif m <= 256 or sat_tiles < 2 * num_sms:
+                # Regime 2 (Dense Wave-Transition): under Stream-K, tight bm maximizes weight reuse
+                # and TC efficiency; under DP, wave-matched bm avoids tail-wave waste.
+                has_partial_a8 = self._has_partial_accum_a8(problem)
+                is_int8_w4 = layer.a_dtype == dtypes.int8 and layer.b_dtype.num_bits == 4
+                bn_lead = bn_64 if (bn_64 is not None and eff_n <= 256) else bn_128
+                use_w16_c1 = (
+                    a_bits == 8
+                    and bn_lead == 128
+                    and (is_h20 or (has_partial_a8 and not is_same_width and not is_int8_w4))
+                )
+                max_bm_r2_c1 = min(max_bm, 128 if use_w16_c1 else (96 if has_partial_a8 else max_bm))
+                max_bm_r2_c2 = min(max_bm, 96 if has_partial_a8 else 128)
+                bm_w1 = self._wave_matched_bm(
+                    problem, bn=bn_lead, ctas=1, mc_a=1, max_bm=max_bm_r2_c1, min_bm=16
+                )
+                bm_w2 = self._wave_matched_bm(
+                    problem, bn=bn_lead, ctas=2, mc_a=1, max_bm=max_bm_r2_c2, min_bm=16
+                )
+                is_sk_deep_k = (
+                    eff_k >= 2048 and n_tiles_128 >= 4 and math.ceil(m / bm_tight) * n_tiles_128 < num_sms
+                )
+                bm_primary = bm_tight if (is_sk_deep_k and m <= max_bm_r2_c1) else bm_w1
+                wn_r2_c1 = 16 if (use_w16_c1 and bm_primary >= 32) else None
+                # On Hopper, bn=128 wn=32 is a 1-WG CTA; 2 CTAs/SM saturates both WGMMA slots
+                # whenever the grid has >= num_sms tiles (even at bm=128).
+                # For wide N (>= 2048) and M >= 96 without partial A8 accum, 2-WG bn=256 leads.
+                prefer_bn256 = (
+                    bn_256 is not None
+                    and not is_h20
+                    and not self._has_partial_accum_a8(problem)
+                    and ((m >= 96 and eff_n >= 2048) or (m >= 48 and eff_n >= 8192 and eff_k >= 8192))
+                )
+                bm_256 = None
+                if bn_256 is not None:
+                    max_bm_256 = (
+                        64
+                        if (self._has_partial_accum_a8(problem) and not is_same_width)
+                        else (96 if self._has_partial_accum_a8(problem) else max_bm)
+                    )
+                    bm_256 = self._wave_matched_bm(
+                        problem, bn=256, ctas=1, mc_a=1, max_bm=min(max_bm, max_bm_256), min_bm=24
+                    )
+                    bm_256_lead = (
+                        bm_tight
+                        if (
+                            eff_k >= 2048
+                            and m <= max_bm_256
+                            and math.ceil(m / bm_tight) * math.ceil(eff_n / 256) < num_sms
+                        )
+                        else bm_256
+                    )
+                prefer_c2 = (
+                    (not is_sk_deep_k or (n_tiles_128 > num_sms // 2 and eff_k <= 4096))
+                    and bm_w2 <= 128
+                    and (math.ceil(m / bm_w2) * n_tiles_128 >= num_sms)
+                )
+                if prefer_bn256 and bm_256 is not None:
+                    emit("warp_spec", bm_256_lead, 256, primary_bk, wn=32, ctas=1, emit_alt_sk=False)
+                is_tiny_l2_plain = is_tiny_l2_dense and m <= 256 and bm_w1 <= 32
+                if is_tiny_l2_plain:
+                    emit("plain", bm_w1, bn_lead, primary_bk, ctas=1, emit_alt_sk=False)
+                    emit("plain", bm_w2, bn_lead, primary_bk, ctas=2, emit_alt_sk=False)
+                if prefer_c2:
+                    emit("warp_spec", bm_w2, bn_lead, primary_bk, ctas=2, emit_alt_sk=False)
+                    if (
+                        not emit(
+                            "warp_spec",
+                            bm_primary,
+                            bn_lead,
+                            primary_bk,
+                            wn=wn_r2_c1,
+                            ctas=1,
+                            emit_alt_sk=False,
+                        )
+                        and bn_lead == 128
+                        and has_partial_a8
+                    ):
+                        emit("warp_spec", 64, 128, primary_bk, wn=16, ctas=1, emit_alt_sk=False)
+                else:
+                    if (
+                        not emit(
+                            "warp_spec",
+                            bm_primary,
+                            bn_lead,
+                            primary_bk,
+                            wn=wn_r2_c1,
+                            ctas=1,
+                            emit_alt_sk=False,
+                        )
+                        and bn_lead == 128
+                        and has_partial_a8
+                    ):
+                        emit("warp_spec", 64, 128, primary_bk, wn=16, ctas=1, emit_alt_sk=False)
+                    emit("warp_spec", bm_w2, bn_lead, primary_bk, ctas=2, emit_alt_sk=False)
+                if alt_bks:
+                    emit("warp_spec", bm_primary, bn_lead, alt_bks[0], wn=wn_r2_c1, ctas=1, emit_alt_sk=False)
+                if bm_w1 != bm_primary:
+                    emit("warp_spec", bm_w1, bn_lead, primary_bk, ctas=1, emit_alt_sk=False)
+                if bn_256 is not None and bm_256 is not None and not prefer_bn256:
+                    emit("warp_spec", bm_256, 256, primary_bk, wn=32, ctas=1, emit_alt_sk=False)
+                elif prefer_bn256 and bm_256 is not None and bm_256_lead != bm_256:
+                    emit("warp_spec", bm_256, 256, primary_bk, wn=32, ctas=1, emit_alt_sk=False)
+                if a_bits == 8 and bn_lead == 128:
+                    emit("warp_spec", bm_w1, 128, primary_bk, wn=16, ctas=1, emit_alt_sk=False)
+                if bm_w1 <= 64:
+                    emit("plain", bm_w1, bn_lead, primary_bk, ctas=1, emit_alt_sk=False)
+                    emit("plain", bm_w2, bn_lead, primary_bk, ctas=2, emit_alt_sk=False)
+                if can_mc_a_128 and bm_w1 >= 64:
+                    emit("warp_spec", bm_w1, 128, primary_bk, ctas=1, mc_a=2, emit_alt_sk=False)
+                emit("warp_spec", bm_w1, bn_lead, primary_bk, ctas=1, emit_alt_sk=True)
+                for abk in alt_bks:
+                    emit("warp_spec", bm_w1, bn_lead, abk, ctas=1, emit_alt_sk=False)
+                    emit("warp_spec", bm_w2, bn_lead, abk, ctas=2, emit_alt_sk=False)
+                    if bn_256 is not None:
+                        emit("warp_spec", bm_256, 256, abk, wn=32, ctas=1, emit_alt_sk=False)
+                if bm_tight != bm_w1:
+                    emit("warp_spec", bm_tight, bn_lead, primary_bk, ctas=1, emit_alt_sk=False)
+            else:
+                # Regime 3 (Dense Saturated Compute-Bound): warp_spec dominates (>95%).
+                has_partial_a8 = self._has_partial_accum_a8(problem)
+                max_bm_256 = (
+                    64 if (has_partial_a8 and not is_same_width) else (96 if has_partial_a8 else max_bm)
+                )
+                max_bm_128_w32 = 96 if has_partial_a8 else max_bm
+                max_bm_128_w16 = 128 if has_partial_a8 else max_bm
+                bm_256 = (
+                    self._wave_matched_bm(
+                        problem, bn=256, ctas=1, mc_a=1, max_bm=min(max_bm, max_bm_256), min_bm=64
+                    )
+                    if bn_256
+                    else max_bm
+                )
+                bm_128_c2 = self._wave_matched_bm(
+                    problem, bn=bn_128, ctas=2, mc_a=1, max_bm=min(128, max_bm_128_w32), min_bm=48
+                )
+                bm_128_c1 = self._wave_matched_bm(
+                    problem, bn=bn_128, ctas=1, mc_a=1, max_bm=min(max_bm, max_bm_128_w32), min_bm=64
+                )
+                bm_128_w16 = self._wave_matched_bm(
+                    problem, bn=bn_128, ctas=1, mc_a=1, max_bm=min(max_bm, max_bm_128_w16), min_bm=64
+                )
+                is_int8_w4 = layer.a_dtype == dtypes.int8 and layer.b_dtype.num_bits == 4
+                prefer_bn128_r3 = (
+                    is_h20
+                    or bn_256 is None
+                    or (has_partial_a8 and not is_same_width and not is_int8_w4 and m > 64)
+                )
+                if prefer_bn128_r3:
+                    if is_h20 or bn_256 is None:
+                        emit("warp_spec", bm_128_c2, bn_128, primary_bk, wn=32, ctas=2, emit_alt_sk=False)
+                        if bn_256 is not None:
+                            emit("warp_spec", bm_256, 256, primary_bk, wn=32, ctas=1, emit_alt_sk=False)
+                        if a_bits == 8 and bn_128 == 128:
+                            if not emit(
+                                "warp_spec", bm_128_w16, 128, primary_bk, wn=16, ctas=1, emit_alt_sk=False
+                            ):
+                                emit("warp_spec", 64, 128, primary_bk, wn=16, ctas=1, emit_alt_sk=False)
+                        emit("warp_spec", bm_128_c1, bn_128, primary_bk, wn=32, ctas=1, emit_alt_sk=False)
+                    else:
+                        if a_bits == 8 and bn_128 == 128:
+                            if not emit(
+                                "warp_spec", bm_128_w16, 128, primary_bk, wn=16, ctas=1, emit_alt_sk=False
+                            ):
+                                emit("warp_spec", 64, 128, primary_bk, wn=16, ctas=1, emit_alt_sk=False)
+                        emit("warp_spec", bm_128_c1, bn_128, primary_bk, wn=32, ctas=1, emit_alt_sk=False)
+                        emit("warp_spec", bm_128_c2, bn_128, primary_bk, wn=32, ctas=2, emit_alt_sk=False)
+                        emit("warp_spec", bm_256, 256, primary_bk, wn=32, ctas=1, emit_alt_sk=False)
+                else:
+                    mc_a_256 = 2 if (can_mc_a_256 and eff_n >= 1024) else 1
+                    emit(
+                        "warp_spec", bm_256, 256, primary_bk, wn=32, ctas=1, mc_a=mc_a_256, emit_alt_sk=False
+                    )
+                    emit("warp_spec", bm_128_c2, bn_128, primary_bk, wn=32, ctas=2, emit_alt_sk=False)
+                    if a_bits == 8 and bn_128 == 128:
+                        if not emit(
+                            "warp_spec", bm_128_w16, 128, primary_bk, wn=16, ctas=1, emit_alt_sk=False
+                        ):
+                            emit("warp_spec", 64, 128, primary_bk, wn=16, ctas=1, emit_alt_sk=False)
+                    if mc_a_256 == 2:
+                        emit("warp_spec", bm_256, 256, primary_bk, wn=32, ctas=1, mc_a=1, emit_alt_sk=False)
+                    emit("warp_spec", bm_128_c1, bn_128, primary_bk, wn=32, ctas=1, emit_alt_sk=False)
+                if can_mc_a_128 and bn_128 == 128:
+                    emit("warp_spec", bm_128_c1, 128, primary_bk, wn=32, ctas=1, mc_a=2, emit_alt_sk=False)
+                if self.use_multicast and bn_256 is not None and math.ceil(m / bm_256) >= 2:
+                    emit("warp_spec", bm_256, 256, primary_bk, wn=32, ctas=1, mc_b=2, emit_alt_sk=False)
+                for abk in alt_bks:
+                    if bn_256 is not None:
+                        emit("warp_spec", bm_256, 256, abk, wn=32, ctas=1, emit_alt_sk=False)
+                    emit("warp_spec", bm_128_c2, bn_128, abk, wn=32, ctas=2, emit_alt_sk=False)
+                    if a_bits == 8 and bn_128 == 128:
+                        emit("warp_spec", bm_128_c1, 128, abk, wn=16, ctas=1, emit_alt_sk=False)
+                if bn_256 is not None:
+                    emit("warp_spec", bm_256, 256, primary_bk, wn=32, ctas=1, emit_alt_sk=True)
+                emit("warp_spec", bm_128_c2, bn_128, primary_bk, wn=32, ctas=2, emit_alt_sk=True)
+                if bn_64 is not None:
+                    emit("warp_spec", min(128, max_bm), 64, primary_bk, wn=16, ctas=1, emit_alt_sk=False)
+
+        # Fallback if tight resource limits rejected all preferred branches.
+        if not branches:
+            for mode in ("warp_spec", "plain", "tma"):
+                for bn in valid_bns:
+                    for bk in bks:
+                        emit(mode, min(64, max_bm), bn, bk, ctas=1)
+
+        if not branches:
+            return
+        yield from self._finalize_proposed_configs(problem, branches)
 
     def _refine_plain_wgmma(
         self,

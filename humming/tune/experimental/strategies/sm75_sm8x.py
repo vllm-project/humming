@@ -452,13 +452,13 @@ class Sm75Sm8xMmaStrategy(BaseMmaStrategy):
                     )
                 )
                 # Avoid splitting SK across too many CTAs per tile when tiles < num_sms.
-                low_sk_ctas = -ctas if (use_sk and tiles < num_sms) else 0
+                low_sk_ctas = -ctas if (not is_moe and use_sk and tiles < num_sms) else 0
                 rank_key = (
                     not_sm75_stall,
                     good_stages,
+                    low_sk_ctas,
                     occ_tier,
                     prefer_multi_cta,
-                    low_sk_ctas,
                     -warp_idx,
                     stages,
                 )
@@ -635,6 +635,9 @@ class Sm75Sm8xMmaStrategy(BaseMmaStrategy):
                 k_iters = math.ceil(eff_k / bk)
                 if k_iters < min_iters:
                     continue
+                k_pad = (k_iters * bk) / max(1, eff_k)
+                if eff_k % bk != 0 and k_pad > (1.10 if bm >= 48 else 1.15):
+                    continue
                 cfg = self._build_best_branch_config(
                     problem,
                     bm=bm,
@@ -647,6 +650,13 @@ class Sm75Sm8xMmaStrategy(BaseMmaStrategy):
                 if cfg is None:
                     continue
                 if device.sm_version >= 80 and cfg["num_stages"] < 3:
+                    continue
+                if (
+                    device.sm_version == 75
+                    and bk >= 256 * k_scale
+                    and base_stages >= 3
+                    and cfg["num_stages"] < 3
+                ):
                     continue
                 ctas = cfg["num_ctas_per_sm"]
                 eff_ctas = min(ctas, max_useful_ctas)
@@ -668,6 +678,18 @@ class Sm75Sm8xMmaStrategy(BaseMmaStrategy):
 
         def pick_sk_bk(bm: int, bn: int) -> int:
             return pick_bk(bm, bn, use_sk=True)
+
+        def dp_ctas(bm: int, bn: int, bk: int) -> int:
+            cfg = self._build_best_branch_config(
+                problem,
+                bm=bm,
+                bn=bn,
+                bk=bk,
+                use_sk=False,
+                batch_invariant=batch_invariant,
+                eval_ctx=eval_ctx,
+            )
+            return cfg["num_ctas_per_sm"] if cfg is not None else 1
 
         def pick_pad_bm() -> int | None:
             if is_moe or problem.shape_m <= 128:
@@ -714,11 +736,19 @@ class Sm75Sm8xMmaStrategy(BaseMmaStrategy):
                 # Subcase 1a: Underfilled SMs — lead with SK when K is long enough to amortize SK.
                 bk_1a_dp = pick_bk_for_bm(bm, 64)
                 bk_1a_sk = pick_sk_bk(bm, 64)
-                sk_first_1a = (
-                    not batch_invariant
-                    and tiles_64 < int(0.75 * num_sms)
-                    and eff_k >= 16 * max(bk_1a_sk, 64 * k_scale)
-                )
+                if is_moe:
+                    sk_first_1a = (
+                        not batch_invariant
+                        and tiles_64 < int(0.75 * num_sms)
+                        and eff_k >= 16 * max(bk_1a_sk, 64 * k_scale)
+                    )
+                else:
+                    sk_first_1a = self._should_lead_dense_stream_k(
+                        problem,
+                        tiles=tiles_64,
+                        ctas=dp_ctas(bm, 64, bk_1a_dp),
+                        bk=bk_1a_sk,
+                    )
                 if sk_first_1a:
                     emit(bm, 64, bk_1a_sk, True)
                     emit(bm, 64, bk_1a_dp, False)
@@ -761,15 +791,24 @@ class Sm75Sm8xMmaStrategy(BaseMmaStrategy):
                     emit(bm * 2, 128, pick_bk_for_bm(bm * 2), True)
             else:
                 # Subcase 1b: Half-to-full SMs (e.g. 8192x8192 M=1, 24576x768 M=1).
+                bk_1b_dp = pick_bk_for_bm(bm, 128) if 128 in valid_bns else bk_big
                 bk_1b_sk = pick_sk_bk(bm, 128) if 128 in valid_bns else bk_big
-                lead_sk_1b = (
-                    not batch_invariant
-                    and 128 in valid_bns
-                    and tiles_128 < int(0.75 * num_sms)
-                    and eff_k >= 16 * max(bk_1b_sk, 64 * k_scale)
-                )
+                if is_moe:
+                    lead_sk_1b = (
+                        not batch_invariant
+                        and 128 in valid_bns
+                        and tiles_128 < int(0.75 * num_sms)
+                        and eff_k >= 16 * max(bk_1b_sk, 64 * k_scale)
+                    )
+                else:
+                    lead_sk_1b = 128 in valid_bns and self._should_lead_dense_stream_k(
+                        problem,
+                        tiles=tiles_128,
+                        ctas=dp_ctas(bm, 128, bk_1b_dp),
+                        bk=bk_1b_sk,
+                    )
                 if 128 in valid_bns:
-                    emit(bm, 128, bk_1b_sk if lead_sk_1b else pick_bk_for_bm(bm, 128), lead_sk_1b)
+                    emit(bm, 128, bk_1b_sk if lead_sk_1b else bk_1b_dp, lead_sk_1b)
                 emit(bm, 64, bk_big, False)
                 half_bm = bm // 2
                 if is_moe and bm >= 16 and half_bm >= min_bm:
@@ -814,7 +853,16 @@ class Sm75Sm8xMmaStrategy(BaseMmaStrategy):
         # ------------------------------------------------------------------
         elif ref_tiles < 4 * num_sms:
             # Find best Full-SM DP branch (cut bm/bn just enough to fill SMs cleanly).
-            raw_dp_bms = [tighten_bm(b) for b in (128, 96, 64, 48, 32, 16)]
+            raw_dp_bms = [
+                tighten_bm(b)
+                for b in (
+                    (128, 96, 64, 48, 32)
+                    if (
+                        (eff_m >= 64.0 and layer.shape_n >= 2048) or (eff_m >= 256.0 and layer.shape_n >= 512)
+                    )
+                    else (128, 96, 64, 48, 32, 16)
+                )
+            ]
             if pad_bm is not None and pad_bm not in raw_dp_bms:
                 raw_dp_bms.insert(1, pad_bm)
             dp_bms = list(dict.fromkeys(bm for bm in raw_dp_bms if min_bm <= bm <= bm_anchor))
@@ -844,6 +892,7 @@ class Sm75Sm8xMmaStrategy(BaseMmaStrategy):
 
             best_dp: tuple[int, int] | None = None
             best_dp_key: tuple | None = None
+            base_m_tiles = math.ceil(eff_m / max(1, bm_anchor))
             for cand_bm in dp_bms:
                 for cand_bn in dp_bns:
                     if cand_bm > cand_bn and cand_bn < max(dp_bns):
@@ -854,10 +903,17 @@ class Sm75Sm8xMmaStrategy(BaseMmaStrategy):
                     wave_eff = tiles / (math.ceil(tiles / num_sms) * num_sms)
                     fills_sm = int(tiles >= int(0.70 * num_sms) and wave_eff >= 0.72)
                     high_wave = int(tiles >= int(0.85 * num_sms) and wave_eff >= 0.85)
-                    pad_m = (math.ceil(eff_m / cand_bm) * cand_bm) / max(1.0, eff_m)
+                    m_tiles = math.ceil(eff_m / cand_bm)
+                    low_reread = int(
+                        layer.shape_n < 2048
+                        or m_tiles <= base_m_tiles
+                        or (ref_tiles < num_sms and m_tiles <= 2 * base_m_tiles)
+                    )
+                    pad_m = (m_tiles * cand_bm) / max(1.0, eff_m)
                     good_pad = int(pad_m <= 1.10)
                     key = (
                         fills_sm,
+                        low_reread,
                         good_pad,
                         high_wave,
                         min(tiles, num_sms) if not fills_sm else 0,
@@ -889,15 +945,29 @@ class Sm75Sm8xMmaStrategy(BaseMmaStrategy):
             dp_wave_eff = dp_tiles / (math.ceil(dp_tiles / num_sms) * num_sms)
             has_long_k_r2 = eff_k >= 16 * max(bk_sk, 64 * k_scale)
             sk_wave_eff_thresh = 0.75 if eff_k >= 32 * max(bk_sk, 64 * k_scale) else 0.65
-            dp_leads = (
-                batch_invariant
-                or not has_long_k_r2
-                or (
-                    dp_tiles >= int(0.85 * num_sms)
-                    and dp_wave_eff >= sk_wave_eff_thresh
-                    and bm_dp >= max(min_bm, bm_anchor // 2)
-                )
+            dp_splits_large_n = (
+                math.ceil(eff_m / bm_dp) > base_m_tiles and eff_m <= 64.0 and layer.shape_n >= 8192
             )
+            if is_moe:
+                dp_leads = (
+                    batch_invariant
+                    or not has_long_k_r2
+                    or (
+                        not dp_splits_large_n
+                        and dp_tiles >= int(0.85 * num_sms)
+                        and dp_wave_eff >= sk_wave_eff_thresh
+                        and bm_dp >= max(min_bm, bm_anchor // 2)
+                    )
+                )
+            else:
+                want_sk_r2 = dp_splits_large_n and has_long_k_r2 and not batch_invariant
+                want_sk_r2 = want_sk_r2 or self._should_lead_dense_stream_k(
+                    problem,
+                    tiles=dp_tiles,
+                    ctas=dp_ctas(bm_dp, bn_dp, bk_dp),
+                    bk=bk_sk,
+                )
+                dp_leads = not want_sk_r2
             tiles_at_128_64 = (
                 self._estimate_tiles(problem, min(128, bm_anchor), 64, eval_ctx=eval_ctx)
                 if 64 in valid_bns
@@ -947,11 +1017,16 @@ class Sm75Sm8xMmaStrategy(BaseMmaStrategy):
             elif 256 in valid_bns and not has_partial:
                 emit(bm_anchor, 256, pick_bk_for_bm(bm_anchor, 256), False)
 
-            # Branch D: Padding-aligned bm, short-K bn=64, or alternate bm/bk contrast.
+            # Branch D: Padding-aligned bm, half-bm on narrow/medium N, short-K bn=64, or alternate bk.
+            bk_dp_alt = pick_alt_bk(bk_dp, bm_dp)
             if pad_bm is not None and pad_bm != bm_dp and pad_bm != bm_sk:
                 emit(pad_bm, bn_dp, pick_bk_for_bm(pad_bm, bn_dp), False)
+            elif layer.shape_n <= 1536 and bm_dp == 32 and min_bm <= 16 and eff_m <= 256.0:
+                emit(16, bn_dp, pick_bk_for_bm(16, bn_dp), False)
             elif k_ratio <= 512 and 64 in valid_bns and (bm_dp != 64 or bn_dp != 64):
                 emit(64 if bm_anchor >= 64 else bm_dp, 64, pick_bk_for_bm(64, 64), False)
+            elif bk_dp_alt > bk_dp and bm_dp <= 64:
+                emit(bm_dp, bn_dp, bk_dp_alt, False)
             elif bm_dp <= 32 and bm_dp != bm_sk:
                 emit(bm_dp, bn_dp, bk_dp, True)
             else:
@@ -1042,20 +1117,41 @@ class Sm75Sm8xMmaStrategy(BaseMmaStrategy):
             bm_r3_lead = bm_mid if prefer_64x256_smem else bm_big
             lead_tiles_r3 = self._estimate_tiles(problem, bm_r3_lead, bn_r3_lead, eval_ctx=eval_ctx)
             lead_wave_eff_r3 = lead_tiles_r3 / (math.ceil(lead_tiles_r3 / num_sms) * num_sms)
+            bk_r3_dp = pick_bk_for_bm(bm_r3_lead, bn_r3_lead)
             bk_r3_sk = pick_sk_bk(bm_r3_lead, bn_r3_lead)
-            lead_sk_r3 = (
-                not batch_invariant
-                and lead_tiles_r3 < 4 * num_sms
-                and lead_wave_eff_r3 < 0.75
-                and eff_k >= 16 * max(bk_r3_sk, 64 * k_scale)
-            )
+            if is_moe:
+                lead_sk_r3 = (
+                    not batch_invariant
+                    and lead_tiles_r3 < 4 * num_sms
+                    and lead_wave_eff_r3 < 0.75
+                    and eff_k >= 16 * max(bk_r3_sk, 64 * k_scale)
+                )
+            else:
+                lead_sk_r3 = self._should_lead_dense_stream_k(
+                    problem,
+                    tiles=lead_tiles_r3,
+                    ctas=dp_ctas(bm_r3_lead, bn_r3_lead, bk_r3_dp),
+                    bk=bk_r3_sk,
+                )
             if lead_sk_r3:
                 emit(bm_r3_lead, bn_r3_lead, bk_r3_sk, True)
 
             if has_partial:
                 # Dual-accumulator: bn=256 spills/underperforms at large M; 128 and 64 lead.
-                emit(bm_big, 128, pick_bk_for_bm(bm_big, 128), False)
-                emit(bm_mid, 128, pick_bk_for_bm(bm_mid, 128), False)
+                # On A100 (>=164KB smem) int8 large M, bm=64 c=2 (16 warps/SM) hides dequant + dual-accum ALU.
+                prefer_mid_int8_a100 = (
+                    device.max_smem_size >= 160 * 1024
+                    and layer.a_dtype == dtypes.int8
+                    and eff_m >= 256.0
+                    and bm_mid == 64
+                    and bm_big > 64
+                )
+                if prefer_mid_int8_a100:
+                    emit(bm_mid, 128, pick_bk_for_bm(bm_mid, 128), False)
+                    emit(bm_big, 128, pick_bk_for_bm(bm_big, 128), False)
+                else:
+                    emit(bm_big, 128, pick_bk_for_bm(bm_big, 128), False)
+                    emit(bm_mid, 128, pick_bk_for_bm(bm_mid, 128), False)
                 emit(bm_mid, 64, pick_bk_for_bm(bm_mid, 64), False)
                 emit(bm_big, 64, pick_bk_for_bm(bm_big, 64), False)
             elif layer.shape_n <= 512 or k_ratio <= 512:

@@ -1,6 +1,6 @@
 import math
 from abc import ABC, abstractmethod
-from collections.abc import Callable, Iterable, Iterator
+from collections.abc import Iterable, Iterator
 from dataclasses import dataclass, field
 from functools import lru_cache
 from typing import Any, ClassVar
@@ -11,11 +11,9 @@ from humming.config.mma import get_mma_b_dtype, get_register_budget_error
 from humming.tune.candidate import DeviceProfile, TuningProblem
 from humming.tune.workload import (
     MoeRowProfile,
-    analyze_moe_row_quantiles,
     analyze_moe_rows,
     get_moe_distributions,
 )
-from humming.utils.math import round_up
 from humming.utils.smem import estimate_smem_size_config
 
 _MAX_SK_SLICES_PER_TILE = 10
@@ -99,7 +97,6 @@ class _LayerEvalCache:
     tile_cache: dict[tuple, dict[str, Any] | None] = field(default_factory=dict)
     tile_static_by_id: dict[int, _TileStatic] = field(default_factory=dict)
     tile_static_by_key: dict[tuple, _TileStatic] = field(default_factory=dict)
-    hw_specs: dict[tuple[str, float], tuple[float, float, float, float]] = field(default_factory=dict)
     shape_n: int = 0
     shape_k: int = 0
     effective_k: int = 0
@@ -117,7 +114,6 @@ class _LayerEvalCache:
     a_scale_bits: float = 0.0
     weight_bytes: float = 0.0
     dense_b_l2_miss: float = 1.0
-    dequant_ops: float = 0.0
 
 
 @dataclass(slots=True)
@@ -139,14 +135,6 @@ class _ProblemEvalContext:
         if ts is not None:
             return ts
         return BaseMmaStrategy._register_tile_static(self.problem, self.layer, tile, cache_id=cache_id)
-
-    def get_hw_specs(self, mma_type: str, compute_to_bw_scale: float) -> tuple[float, float, float, float]:
-        key = (mma_type, compute_to_bw_scale)
-        specs = self.layer.hw_specs.get(key)
-        if specs is None:
-            specs = BaseMmaStrategy._device_hw_specs(self.problem, mma_type, compute_to_bw_scale)
-            self.layer.hw_specs[key] = specs
-        return specs
 
     def get_moe_profile(self, bm: int) -> MoeRowProfile:
         profile = self.moe_profiles.get(bm)
@@ -207,13 +195,6 @@ class _ProblemEvalContext:
             self.dense_sk[key] = res
         return res
 
-    def effective_ctas(self, cfg: dict[str, Any], ts: _TileStatic) -> int:
-        if cfg["use_stream_k"]:
-            return ts.ctas
-        tiles = self.get_tile_geometry(ts)[0]
-        max_useful_ctas = max(1, math.ceil(tiles / max(1, ts.single_cta_grid)))
-        return min(ts.ctas, max_useful_ctas)
-
     def config_key(self, cfg: dict[str, Any]) -> tuple:
         ts = self.layer.tile_static_by_id.get(id(cfg))
         if ts is not None:
@@ -243,11 +224,6 @@ class BaseMmaStrategy(Strategy):
     @staticmethod
     def _k_scale(problem: TuningProblem) -> int:
         return 16 // problem.layer_config.a_dtype.num_bits
-
-    @classmethod
-    def _effective_k(cls, problem: TuningProblem) -> int:
-        layer = problem.layer_config
-        return (layer.shape_k - layer.pad_shape_k) // cls._k_scale(problem)
 
     @staticmethod
     def _has_partial_accum(problem: TuningProblem) -> bool:
@@ -473,42 +449,6 @@ class BaseMmaStrategy(Strategy):
                 return False
         return True
 
-    def _append_scheduled_tile(
-        self,
-        problem: TuningProblem,
-        tile: dict[str, Any] | None,
-        pool: list[dict[str, Any]],
-        seen_keys: set[tuple],
-        *,
-        schedules: Iterable[bool] | None = None,
-        eval_ctx: _ProblemEvalContext | None = None,
-    ) -> None:
-        if tile is None:
-            return
-        if eval_ctx is None:
-            eval_ctx = self._make_eval_context(problem)
-        ts = eval_ctx.get_tile_static(tile, cache_id=True)
-        active_schedules = (
-            self._get_schedules(problem, tile, eval_ctx=eval_ctx, tile_static=ts)
-            if schedules is None
-            else schedules
-        )
-        # Transposed MMA (m16n8 -> M=8) halves TC work per CTA, so bm=8 at M>8 only
-        # helps SM-underfilled DP; under Stream-K or SM-saturated DP it only doubles B traffic.
-        is_dense_bm8_over_m8 = not eval_ctx.layer.is_moe and problem.shape_m > 8 and ts.bm == 8
-        is_n_saturated = ts.n_groups * ts.cluster_size >= max(1, ts.single_cta_grid)
-        tiles = eval_ctx.get_tile_geometry(ts)[0]
-        max_useful_dp_ctas = max(1, math.ceil(tiles / max(1, ts.single_cta_grid)))
-        for use_stream_k in active_schedules:
-            if is_dense_bm8_over_m8 and (use_stream_k or is_n_saturated):
-                continue
-            if not use_stream_k and ts.ctas > max_useful_dp_ctas:
-                continue
-            key = (ts.base_key, use_stream_k)
-            if key not in seen_keys:
-                seen_keys.add(key)
-                pool.append(ts.template_sk if use_stream_k else ts.template_dp)
-
     def _finalize_proposed_configs(
         self, problem: TuningProblem, configs: list[dict[str, Any]]
     ) -> list[dict[str, Any]]:
@@ -692,7 +632,6 @@ class BaseMmaStrategy(Strategy):
         dense_b_l2_miss = (
             min(1.0, max(0.05, (weight_bytes / l2_bytes - 0.45) / 0.50)) if l2_bytes > 0 else 1.0
         )
-        dequant_ops = BaseMmaStrategy._estimate_dequant_ops_cached(layer, is_moe)
         return _LayerEvalCache(
             shape_n=shape_n,
             shape_k=shape_k,
@@ -711,7 +650,6 @@ class BaseMmaStrategy(Strategy):
             a_scale_bits=a_scale_bits,
             weight_bytes=weight_bytes,
             dense_b_l2_miss=dense_b_l2_miss,
-            dequant_ops=dequant_ops,
         )
 
     def _get_layer_eval_cache(self, problem: TuningProblem) -> _LayerEvalCache:
@@ -946,6 +884,209 @@ class BaseMmaStrategy(Strategy):
         # Keep at least 2 CTAs/SM reachable in refine: __launch_bounds__(threads, 2)
         # and SM80's 4-stage unroll can still beat 1 CTA/SM even when tiles <= num_sms.
         return max(2, math.ceil(tiles / max(1, ts.single_cta_grid)))
+
+    def _should_lead_dense_stream_k(
+        self,
+        problem: TuningProblem,
+        *,
+        tiles: int,
+        ctas: int,
+        bk: int,
+        is_bw_starved: bool = False,
+    ) -> bool:
+        """CTAs-aware Dense Stream-K lead decision grounded in 6-GPU SK-vs-DP measurements."""
+        if problem.use_batch_invariant or self._is_moe(problem):
+            return False
+        layer, device = problem.layer_config, problem.device
+        assert device.num_sms is not None
+        eff_k = max(1, layer.shape_k - layer.pad_shape_k)
+        k_scale = self._k_scale(problem)
+        min_k = 1024 if layer.a_dtype.num_bits >= 8 else 512
+        if eff_k < min_k or eff_k < 8 * bk:
+            return False
+
+        # On bandwidth-starved GPUs (e.g. GB10 LPDDR5X), small-M half-card SMs already saturate DRAM.
+        if is_bw_starved and problem.shape_m <= 32 and tiles >= device.num_sms // 2:
+            return False
+
+        resident = max(1, device.num_sms * max(1, ctas))
+        rem = tiles % resident
+        if rem == 0:
+            return False
+
+        waves = math.ceil(tiles / resident)
+        total_fill = tiles / (waves * resident)
+        last_wave_fill = rem / resident
+        is_deep_k = eff_k >= 4096 and eff_k >= 16 * bk
+        if is_deep_k:
+            if waves == 1:
+                return total_fill < 0.85
+            if waves <= 5:
+                return total_fill < 0.88 or last_wave_fill < 0.65
+            return eff_k >= 8192 and waves <= 8 and last_wave_fill < 0.40
+
+        if device.sm_version == 80:
+            return waves == 1 and total_fill < 0.55 and eff_k >= 16 * max(bk, 64 * k_scale)
+        if waves == 1:
+            return total_fill < 0.65
+        return waves <= 3 and (total_fill < 0.78 or last_wave_fill < 0.45)
+
+    def _pick_tma_stream_k_schedules(
+        self,
+        problem: TuningProblem,
+        config: dict[str, Any],
+        *,
+        moe_dp_preferred: bool = False,
+        min_sk_overhead: float | None = None,
+    ) -> tuple[bool, ...]:
+        """Shared Dense & MoE DP vs Stream-K schedule order for SM90/SM10x TMA/WGMMA/UMMA."""
+        if self._disallows_stream_k(problem, config):
+            return (False,)
+        layer, device = problem.layer_config, problem.device
+        assert device.num_sms is not None
+        bm, bn, bk = config["block_shape"]
+        stages = config["num_stages"]
+        ctas = config["num_ctas_per_sm"]
+        group_n, _, cluster_size = self._get_cluster_dims(config)
+        eff_n = max(1, layer.shape_n - layer.pad_shape_n)
+        eff_k = max(1, layer.shape_k - layer.pad_shape_k)
+        k_iters = math.ceil(eff_k / bk)
+        resident_ctas = (device.num_sms // cluster_size) * ctas
+        if resident_ctas <= 0 or eff_k < 1024 or k_iters < 8:
+            return (False,)
+
+        n_groups = max(1, math.ceil(eff_n / (bn * group_n)))
+        if self._is_moe(problem):
+            expected_tiles = self._moe_profile(problem, bm).expected_m_blocks * n_groups
+            if moe_dp_preferred:
+                # On Blackwell UMMA MoE, DP wins on >96% of shapes (warp-spec TMEM fixup
+                # and atomic turnstiles outweigh tail-wave savings). Only prefer Stream-K
+                # for severely underfilled 1-CTA deep-K grids (e.g. M <= 16).
+                if ctas >= 2 or k_iters < 12:
+                    return (False,)
+                if expected_tiles < 0.70 * resident_ctas and k_iters >= 16:
+                    return (True, False)
+                if expected_tiles < 0.90 * resident_ctas:
+                    return (False, True)
+                return (False,)
+            if expected_tiles < 0.70 * resident_ctas and k_iters >= 12:
+                return (True, False)
+            waves = math.ceil(expected_tiles / resident_ctas)
+            wave_eff = (
+                (expected_tiles % resident_ctas) / resident_ctas
+                if expected_tiles >= resident_ctas
+                else (expected_tiles / resident_ctas)
+            )
+            if waves <= 2 and wave_eff < 0.65 and k_iters >= 16:
+                return (True, False)
+            if waves <= 4 and wave_eff < 0.80 and k_iters >= 12:
+                return (False, True)
+            return (False,)
+
+        output_tiles = math.ceil(problem.shape_m / bm) * n_groups
+        return self._pick_dense_stream_k_schedules(
+            problem,
+            output_tiles=output_tiles,
+            resident_ctas=resident_ctas,
+            k_iters=k_iters,
+            stages=stages,
+            min_sk_overhead=min_sk_overhead,
+        )
+
+    def _pick_dense_stream_k_schedules(
+        self,
+        problem: TuningProblem,
+        *,
+        output_tiles: int,
+        resident_ctas: int,
+        k_iters: int,
+        stages: int,
+        min_sk_overhead: float | None = None,
+    ) -> tuple[bool, ...]:
+        """Shared Dense DP vs Stream-K schedule order for SM90/SM10x TMA/WGMMA/UMMA."""
+        if resident_ctas <= 0 or output_tiles % resident_ctas == 0:
+            return (False,)
+        layer = problem.layer_config
+        eff_k = max(1, layer.shape_k - layer.pad_shape_k)
+        waves = math.ceil(output_tiles / resident_ctas)
+        last_wave = output_tiles % resident_ctas
+        wave_eff = last_wave / resident_ctas
+        if waves >= 8 and wave_eff > 0.75:
+            return (False,)
+        single_wave_cap = 0.85 if (eff_k >= 4096 and k_iters >= 32) else 0.75
+        if waves == 1 and wave_eff >= single_wave_cap:
+            return (False, True)
+
+        slices_per_tile = min(4.0, resident_ctas / max(1, output_tiles))
+        base_overhead = float(min(stages, 3)) if min_sk_overhead is None else min_sk_overhead
+        sk_overhead = base_overhead + (1.0 * slices_per_tile if output_tiles < resident_ctas else 0.0)
+        sk_work = (output_tiles * k_iters) / resident_ctas
+        dp_work = waves * k_iters
+        if sk_work + sk_overhead < dp_work:
+            return (True, False)
+        return (False, True)
+
+    def _wave_matched_block_m(
+        self,
+        problem: TuningProblem,
+        *,
+        bn: int,
+        ctas: int,
+        group_n: int,
+        max_bm: int,
+        min_bm: int,
+        step: int,
+        align_bm,
+        tc_ref_bm: float = 64.0,
+    ) -> int:
+        """Shared block_m selector balancing wave-fill, M-padding waste, weight reuse, and TC saturation."""
+        device = problem.device
+        assert device.num_sms is not None
+        layer = problem.layer_config
+        eff_n = max(1, layer.shape_n - layer.pad_shape_n)
+        eff_k = max(1, layer.shape_k - layer.pad_shape_k)
+        n_groups = max(1, math.ceil(eff_n / (bn * group_n)))
+        resident = max(1, (device.num_sms // group_n) * ctas)
+        m = problem.shape_m
+        tight = min(max_bm, max(min_bm, align_bm(m)))
+        # Keep single M-tile when it already fills >=50% of resident CTAs, or when deep-K Stream-K
+        # will balance an underfilled single M-tile without 2x weight HBM traffic.
+        if m <= max_bm and (n_groups >= 0.50 * resident or (eff_k >= 4096 and n_groups >= 0.30 * resident)):
+            return tight
+
+        is_tiny_l2_mat = eff_n <= 1024 and eff_k <= 1024
+        is_narrow_n = n_groups <= 2
+        if is_tiny_l2_mat or is_narrow_n:
+            eff_min_bm = min(tight, max(min_bm, 16))
+        else:
+            eff_min_bm = max(min_bm, int(tc_ref_bm)) if m >= 128 else max(min_bm, 32)
+            eff_min_bm = min(eff_min_bm, tight)
+        start = min(max_bm, max(eff_min_bm, align_bm(min(m, max_bm))))
+        base_m_tiles = math.ceil(m / start)
+        k_blocks_est = max(1, eff_k // 64)
+        best_bm = start
+        best_cost = float("inf")
+        for cand_bm in range(start, eff_min_bm - 1, -step):
+            cand = min(max_bm, max(eff_min_bm, align_bm(cand_bm)))
+            m_tiles = math.ceil(m / cand)
+            total_tiles = m_tiles * n_groups
+            waves = math.ceil(total_tiles / resident)
+            wave_waste = (waves * resident - total_tiles) / max(1, total_tiles)
+            m_pad_waste = (m_tiles * cand - m) / max(1, m)
+            # When deep-K Stream-K has >=16 K-blocks per resident CTA, it absorbs DP wave
+            # imbalance; splitting M beyond base_m_tiles mainly multiplies HBM weight reads.
+            sk_absorbs_wave = (
+                eff_k >= 4096 and not is_tiny_l2_mat and (total_tiles * k_blocks_est) >= 16 * resident
+            )
+            eff_wave_waste = (0.08 if sk_absorbs_wave else 1.0) * wave_waste
+            split_weight = 0.0 if is_tiny_l2_mat else (0.70 if sk_absorbs_wave else 0.25)
+            split_penalty = split_weight * max(0.0, (m_tiles / max(1, base_m_tiles)) - 1.0)
+            tc_penalty = (0.10 if is_tiny_l2_mat else 0.35) * max(0.0, (tc_ref_bm - cand) / tc_ref_bm)
+            cost = eff_wave_waste + 0.60 * m_pad_waste + split_penalty + tc_penalty
+            if cost < best_cost - 0.03:
+                best_cost = cost
+                best_bm = cand
+        return best_bm
 
     def _can_flip_stream_k_in_refine(self, problem: TuningProblem, config: dict[str, Any]) -> bool:
         if self._disallows_stream_k(problem, config):
@@ -1241,128 +1382,6 @@ class BaseMmaStrategy(Strategy):
         return block_k == min_block_k
 
     @staticmethod
-    def _device_hw_specs(
-        problem: TuningProblem,
-        mma_type: str,
-        compute_to_bw_scale: float,
-    ) -> tuple[float, float, float, float]:
-        a_dtype = problem.layer_config.a_dtype
-        a_bits = a_dtype.num_bits
-        a_is_fp = a_dtype.is_floating_point_type
-        a_is_int = a_dtype.is_integer_type
-        use_f16_accum = problem.use_f16_accum
-        device = problem.device
-        assert device.num_sms is not None
-        sm = device.sm_version
-        num_sms = device.num_sms
-        memory_bandwidth_gbps = device.memory_bandwidth_gbps
-        sm_clock_khz = device.sm_clock_khz
-        if sm >= 120:
-            # SM120 / SM121 run FP16/BF16/FP8 FP32-accum at half rate; FP4 MXMMA runs full rate.
-            is_half_rate = a_is_fp and a_bits >= 8 and not use_f16_accum
-            tc_base = 256.0 if is_half_rate else 512.0
-        elif sm >= 100:
-            tc_base = 4096.0 if mma_type == "umma" else 1024.0
-        elif sm == 90:
-            tc_base = (2048.0 if mma_type == "wgmma" else 1024.0) / max(1.0, compute_to_bw_scale)
-        elif sm in (80, 87):
-            tc_base = 1024.0
-        else:
-            # SM75 / SM86 / SM89 run float FP32-accum at half rate vs integer / FP16-accum.
-            is_half_rate = a_is_fp and not use_f16_accum
-            tc_base = 256.0 if is_half_rate else 512.0
-
-        tc_dtype_mult = 16.0 / a_bits
-        f16_acc_boost = 1.15 if (use_f16_accum and sm == 90) else 1.0
-        # Hopper / Blackwell dropped native INT4 Tensor Cores (ptxas software emulation);
-        # SM103 (B300) also runs warp-level INT8 MMA far below tcgen05 UMMA throughput.
-        if sm >= 90 and a_is_int and a_bits == 4:
-            tc_macs = 100.0
-        elif sm == 103 and mma_type != "umma" and a_is_int and a_bits == 8:
-            tc_macs = 280.0
-        else:
-            tc_macs = tc_base * tc_dtype_mult * f16_acc_boost
-        # 32-bit SIMD ALU instructions (lop3/prmt/hsub2) unpack 32/a_bits elements per lane.
-        alu_ops = 80.0 * (16.0 / a_bits)
-
-        if memory_bandwidth_gbps > 0.0 and sm_clock_khz > 0:
-            bw_per_sm = memory_bandwidth_gbps / num_sms
-            clock_ghz = sm_clock_khz / 1_000_000.0
-            hbm_bw = max(0.5, bw_per_sm / max(0.2, clock_ghz))
-        else:
-            fallback_bw = {
-                75: 5.9,
-                80: 13.4,
-                86: 6.7,
-                87: 12.0,
-                89: 3.5,
-                90: 26.0 if compute_to_bw_scale > 1.5 else 18.8,
-                100: 25.5,
-                103: 25.5,
-                107: 25.5,
-                110: 25.5,
-                120: 3.5,
-                121: 2.4,
-            }
-            hbm_bw = fallback_bw.get(sm, 10.0)
-
-        l2_bw = min(64.0, max(32.0, 2.5 * hbm_bw))
-        return tc_macs, alu_ops, hbm_bw, l2_bw
-
-    @staticmethod
-    @lru_cache(maxsize=2048)
-    def _estimate_dequant_ops_cached(layer: LayerConfig, is_moe: bool) -> float:
-        a_dtype, b_dtype = layer.a_dtype, layer.b_dtype
-        a_bits, b_bits = a_dtype.num_bits, b_dtype.num_bits
-        is_native_block_scaled = (
-            layer.use_block_scaled_mma
-            if not is_moe
-            else (
-                layer.use_block_scaled_mma
-                and layer.mxmma_supported
-                and b_dtype.is_floating_point_type
-                and b_bits in (4, 6)
-            )
-        )
-        if b_bits >= a_bits or layer.use_raw_weight or is_native_block_scaled:
-            return 0.0
-
-        if layer.use_native_dequant:
-            # PTX cvt.rn.{f16x2,bf16x2}.{e2m1,e3m2,e2m3,e4m3,e5m2}x2 (FP6 still needs 6-bit unpacking).
-            ops = 1.6 if b_bits == 6 else 0.7
-        elif layer.use_fused_e8m0_scale:
-            # fused_dequant_for_mxfp4: dp4a + 2x/4x prmt + lop3 (+ sign xor for INT8).
-            ops = 2.6 if a_dtype.is_integer_type else 1.8
-        else:
-            # dequant_b3567 (3/5/6/7-bit) requires cross-word bit-stitching via get_quanted_value_group.
-            unpack_ops = 0.0 if b_bits in (1, 2, 4, 8) else 1.3
-            if b_dtype.is_floating_point_type and a_dtype.is_floating_point_type:
-                conv_ops = 1.3
-            elif a_dtype.is_integer_type:
-                conv_ops = 1.6 if b_dtype.is_floating_point_type else 1.1
-            else:
-                mantissa_limit = a_dtype.mantissa_bits - (1 if layer.has_zero_point else 0)
-                if a_bits == 16 and b_bits <= mantissa_limit:
-                    conv_ops = 1.4  # uint_to_f16: lop3 + hsub2
-                else:
-                    # normalized_uint_to_fp (BF16 W8, FP8 W4A8, etc.): heavier with zero-point.
-                    conv_ops = 3.4 if layer.has_zero_point else 2.1
-            ops = unpack_ops + conv_ops
-
-        if layer.is_group_weight_scale and not layer.use_fused_e8m0_scale:
-            ops += 0.9 if a_bits == 16 else 1.2
-            if layer.has_zero_point:
-                ops += 0.5
-            if 0 < layer.weight_scale_group_size <= 32:
-                ops += 0.4
-        elif layer.has_zero_point:
-            ops += 0.4
-
-        if layer.use_packed_k_layout:
-            ops *= 0.80
-        return ops
-
-    @staticmethod
     def _stream_k_block_alignment(problem: TuningProblem, block_k: int) -> int:
         """Return Scheduler::kStreamKBlockAlignment (group-scale and block-scaled AS word boundary)."""
         layer = problem.layer_config
@@ -1454,536 +1473,6 @@ class BaseMmaStrategy(Strategy):
             exp_slices += prob * actual_slices
             exp_tiles += prob * tiles
         return exp_dp_waves, exp_sk_work, exp_sk_iters, exp_slices, exp_tiles
-
-    def _score_physical_cycles(
-        self,
-        problem: TuningProblem,
-        config: dict[str, Any],
-        *,
-        mma_type: str,
-        eff_bm_tc: float,
-        warps_m_dequant: int,
-        tc_warp_eff: float,
-        alu_warp_eff: float,
-        mem_warp_eff: float,
-        load_eff: float = 1.0,
-        dequant_parallel_with_tc: bool = False,
-        cta_group_tc_eff: float = 1.0,
-        compute_to_bw_scale: float = 1.0,
-        mem_lat_clk: float = 420.0,
-        loop_overhead_clk: float = 45.0,
-        extra_iter_clk: float = 0.0,
-        iter_mult: float = 1.0,
-        spill_excess: int = 0,
-        math_warps: int = 4,
-        sk_drain_mult: float = 1.35,
-        sk_barrier_clk: float = 320.0,
-        cta_slice_div: float = 1.0,
-        epilogue_base_clk: float = 180.0,
-        cold_fill_mult: float = 0.0,
-        eval_ctx: _ProblemEvalContext | None = None,
-        tile_static: _TileStatic | None = None,
-    ) -> float:
-        """Unified SM-clock-cycle Roofline + Dequant-ALU + Stream-K latency estimator."""
-        if eval_ctx is None:
-            eval_ctx = self._make_eval_context(problem)
-        use_sk = bool(config["use_stream_k"])
-        lctx = eval_ctx.layer
-        ts = eval_ctx.get_tile_static(config) if tile_static is None else tile_static
-        bm, bn, bk = ts.bm, ts.bn, ts.bk
-        ctas = ts.ctas
-        stages = ts.stages
-        num_sms = lctx.num_sms
-        sm_version = lctx.sm_version
-        shape_k = lctx.shape_k
-        is_moe = lctx.is_moe
-        k_iters = ts.k_iters
-        if is_moe:
-            exp_dp_waves, exp_sk_work, exp_sk_iters, exp_slices, exp_tiles = eval_ctx.get_moe_schedule(ts)
-            waves_f = exp_dp_waves
-            tiles_f = exp_tiles
-            if use_sk:
-                eff_k_work = exp_sk_work
-                sk_iters = exp_sk_iters
-                actual_slices = exp_slices
-            else:
-                actual_slices = 1.0
-                sk_iters = float(k_iters)
-                eff_k_work = exp_dp_waves * k_iters
-            active_ctas = ctas if use_sk else min(ctas, max(1, math.ceil(tiles_f / num_sms)))
-        else:
-            tiles, _, waves = eval_ctx.get_tile_geometry(ts)
-            waves_f = float(waves)
-            tiles_f = float(tiles)
-            if use_sk:
-                eff_k_work, sk_iters, actual_slices = eval_ctx.get_dense_stream_k(ts, tiles)
-            else:
-                actual_slices = 1.0
-                sk_iters = float(k_iters)
-                eff_k_work = float(waves * k_iters)
-            active_ctas = ctas if use_sk else min(ctas, max(1, (tiles + num_sms - 1) // num_sms))
-        tc_macs, alu_ops, hbm_bw, l2_bw = eval_ctx.get_hw_specs(mma_type, compute_to_bw_scale)
-        dequant_ops = lctx.dequant_ops
-        n_tiles = ts.n_tiles
-        l2_bytes = lctx.l2_bytes
-        weight_bytes = lctx.weight_bytes
-        a_bytes_total = eval_ctx.a_bytes_total
-        a_l2_miss = eval_ctx.a_l2_miss
-        if is_moe:
-            profile = eval_ctx.get_moe_profile(bm)
-            m_tiles_f = profile.expected_m_blocks
-            active_experts = profile.expected_active_experts
-            tiles_per_expert = max(1.0, m_tiles_f / active_experts)
-            grid_ctas = float(ts.grid if ts.grid > 1 else 1)
-            ctas_per_expert = max(1.0, n_tiles * tiles_per_expert)
-            concurrent_experts = min(active_experts, max(1.0, grid_ctas / ctas_per_expert))
-            total_weight_footprint = concurrent_experts * weight_bytes
-            b_l2_miss = (
-                min(1.0, max(0.05, (total_weight_footprint / l2_bytes - 0.45) / 0.50))
-                if l2_bytes > 0
-                else 1.0
-            )
-            eff_b_miss = (1.0 + (tiles_per_expert - 1.0) * b_l2_miss) / tiles_per_expert
-            total_b_hbm = active_experts * weight_bytes * (1.0 + (tiles_per_expert - 1.0) * b_l2_miss)
-            has_b_reuse = m_tiles_f / max(1.0, active_experts) >= 2.0
-        else:
-            m_tiles_f = float((eval_ctx.shape_m + bm - 1) // bm)
-            b_l2_miss = lctx.dense_b_l2_miss
-            eff_b_miss = (1.0 + (m_tiles_f - 1.0) * b_l2_miss) / max(1.0, m_tiles_f)
-            total_b_hbm = weight_bytes * (1.0 + (m_tiles_f - 1.0) * b_l2_miss)
-            has_b_reuse = m_tiles_f >= 2
-        b_bytes_cta = ts.b_bytes_cta
-        a_bytes_cta = ts.a_bytes_cta
-        is_ws_or_umma = ts.use_ws or mma_type == "umma"
-        c_tile_bytes = ts.c_tile_bytes
-
-        # 1. Tensor Core cycles per K-iteration on one SM.
-        t_tc_clk = (active_ctas * eff_bm_tc * bn * bk / tc_macs) * tc_warp_eff * cta_group_tc_eff
-
-        # 2. Weight dequantization CUDA-core ALU cycles (scales with bn*bk, independent of bm).
-        # Non-power-of-2 bit-widths (3/5/6/7-bit) straddle 32-bit word boundaries and amortize
-        # bit-extraction/unpack overhead better with wider block_n >= 128 and warp_n >= 64.
-        non_pow2_dequant_mult = 1.0
-        if problem.layer_config.b_dtype.num_bits in (3, 5, 6, 7):
-            wn = config["warp_shape"][1]
-            if bn < 128:
-                non_pow2_dequant_mult *= 1.15
-            if wn < 64:
-                non_pow2_dequant_mult *= 1.10
-        dequant_elems = active_ctas * warps_m_dequant * bn * bk
-        t_dequant_clk = (dequant_elems * dequant_ops * non_pow2_dequant_mult) / max(
-            1.0, alu_ops * alu_warp_eff
-        )
-
-        if dequant_parallel_with_tc:
-            t_compute_clk = max(t_tc_clk, t_dequant_clk)
-        else:
-            t_compute_clk = max(t_tc_clk, t_dequant_clk) + 0.45 * min(t_tc_clk, t_dequant_clk)
-
-        # 3. HBM / L2 / SMEM memory cycles per K-iteration on one SM.
-        eff_a_miss = (1.0 + (n_tiles - 1) * a_l2_miss) / max(1, n_tiles)
-
-        # Partial-chip launches gain modest extra per-SM HBM BW up to ~75% SM saturation.
-        active_sms = float(num_sms) if use_sk else float(min(num_sms, max(1.0, tiles_f)))
-        per_sm_hbm_bw = min(l2_bw, (num_sms * hbm_bw) / max(active_sms, 0.75 * num_sms))
-
-        b_time_per_byte = eff_b_miss / per_sm_hbm_bw + (1.0 - eff_b_miss) / l2_bw
-        a_time_per_byte = eff_a_miss / per_sm_hbm_bw + (1.0 - eff_a_miss) / l2_bw
-        b_cta_mult = active_ctas * (0.94 if (active_ctas > 1 and has_b_reuse) else 1.0)
-        # Non-TMA loaders issue 128-bit (int4) loads across math_warps * 32 threads.
-        # Tiny low-bit B tiles (e.g. w1a16/w2a16 bn=64, bk=64) have fewer int4s than
-        # load threads, leaving most warps idle and hurting memory-level parallelism.
-        b_load_underfill = 1.0
-        if not ts.use_tma:
-            b_bits = problem.layer_config.b_dtype.num_bits
-            b_int4s = (bn * bk * b_bits) / 128.0
-            load_threads = float(max(32, math_warps * 32))
-            if b_int4s < load_threads:
-                b_load_underfill = (load_threads / max(1.0, b_int4s)) ** 0.45
-        t_b_clk = b_cta_mult * b_bytes_cta * b_time_per_byte * b_load_underfill
-        t_a_clk = active_ctas * a_bytes_cta * a_time_per_byte
-        t_smem_clk = active_ctas * (a_bytes_cta + b_bytes_cta) / 128.0
-        t_mem_clk = max((t_b_clk + t_a_clk) * load_eff * mem_warp_eff, t_smem_clk)
-
-        # 4. Per-CTA pipeline overlap & latency hiding, register spill, and per-iteration cycles.
-        # Plain cp.async (SM80+, non-WS) with stages==2 calls wait_group<0>, serializing load and math;
-        # SM75 double buffering and WarpSpec TMA mbarrier overlap 2-stage pipelines cleanly.
-        if stages <= 2:
-            overlap_loss = 0.0 if sm_version < 80 else (0.12 if is_ws_or_umma else 0.55)
-            if is_moe and k_iters <= 1:
-                overlap_loss = 0.0
-            elif active_ctas >= 2 and (is_moe or sm_version < 90):
-                overlap_loss /= active_ctas
-        elif stages == 3:
-            overlap_loss = 0.0 if sm_version < 80 else (0.04 if is_ws_or_umma else 0.14)
-            if active_ctas >= 2 and sm_version < 90:
-                overlap_loss /= active_ctas
-        else:
-            overlap_loss = 0.0
-        t_body_clk = max(t_compute_clk, t_mem_clk) + overlap_loss * min(t_compute_clk, t_mem_clk)
-        per_cta_body_clk = t_body_clk / active_ctas
-        if is_moe and k_iters <= 2:
-            stage_stall_clk = 0.0
-        elif is_moe and k_iters <= 4 and active_ctas >= 2:
-            stage_stall_clk = (
-                max(0.0, (mem_lat_clk / active_ctas) - (stages - 1) * per_cta_body_clk) * 0.65 * active_ctas
-            )
-        else:
-            stage_stall_clk = (
-                max(0.0, (mem_lat_clk / math.sqrt(active_ctas)) - (stages - 1) * per_cta_body_clk)
-                * 0.65
-                * active_ctas
-            )
-        if spill_excess > 0:
-            if is_moe and spill_excess <= 16:
-                spill_clk = (spill_excess * 128.0 * max(1, math_warps)) / l2_bw + (
-                    spill_excess / 16.0
-                ) * t_body_clk
-            else:
-                spill_clk = (spill_excess * 128.0 * max(1, math_warps)) / l2_bw + 3.0 * t_body_clk
-        else:
-            spill_clk = 0.0
-        t_overhead_clk = loop_overhead_clk * active_ctas + stage_stall_clk + spill_clk + extra_iter_clk
-        iter_clk = (t_body_clk + t_overhead_clk) * iter_mult
-
-        # 5. Global HBM traffic floor prevents Stream-K from scaling past chip DRAM bandwidth.
-        total_a_hbm = a_bytes_total * (1.0 + (n_tiles - 1) * a_l2_miss) / max(1, n_tiles)
-        t_hbm_global_clk = (total_b_hbm + total_a_hbm) / (num_sms * hbm_bw)
-        main_work_clk = max(eff_k_work * iter_clk, t_hbm_global_clk + eff_k_work * t_overhead_clk)
-
-        # 6. Stream-K pipeline drain + L2 partial-sum fixup & atomic turnstile (same cycle unit).
-        if use_sk and sk_iters > 0.0:
-            eff_slices = (
-                actual_slices
-                if active_ctas == 1 or cta_slice_div <= 1.0
-                else (1.0 + (actual_slices - 1.0) / cta_slice_div)
-            )
-            eff_stages = min(float(stages), max(4.0, sk_iters))
-            base_iter_clk = iter_clk / active_ctas
-            sk_drain_clk = sk_drain_mult * eff_stages * base_iter_clk
-            extra_slices = max(0.0, eff_slices - 1.0)
-            if extra_slices > 0.0:
-                sync_clk = extra_slices * (sk_barrier_clk + 0.5 * mem_lat_clk)
-                if ts.use_tma_c:
-                    # TMA-C issues parallel hardware L2 reduce-add in c_dtype across slices.
-                    fixup_data_clk = (1.0 + 0.25 * extra_slices) * (c_tile_bytes / l2_bw)
-                else:
-                    fixup_data_clk = extra_slices * (2.0 * c_tile_bytes / l2_bw)
-                sk_fixup_clk = sync_clk + fixup_data_clk
-            else:
-                sk_fixup_clk = 0.0
-            if is_moe and (shape_k <= 256 or k_iters < 4):
-                sk_drain_clk += 2.0 * mem_lat_clk
-        else:
-            sk_drain_clk = 0.0
-            sk_fixup_clk = 0.0
-
-        # 7. Cold fill, epilogue, and memory-weighted B-reuse tie-breaker.
-        cold_fill_clk = cold_fill_mult * (t_b_clk + t_a_clk) / active_ctas
-        if is_moe:
-            # Each wave pays exposed cold-load latency before the first K-iteration computes;
-            # higher CTA residency reduces wave count and hides per-wave fill latency.
-            lat_weight = 0.55 if cold_fill_mult == 0.0 else 0.45
-            cold_fill_clk += lat_weight * mem_lat_clk / math.sqrt(active_ctas)
-        epilogue_waves = max(1.0, tiles_f / max(1.0, float(ts.grid))) if use_sk else waves_f
-        epilogue_clk = epilogue_waves * (epilogue_base_clk + c_tile_bytes / l2_bw + cold_fill_clk)
-        mem_frac = min(1.0, t_mem_clk / max(1.0, t_body_clk))
-        b_amp_clk = 0.14 * mem_frac * (total_b_hbm / (num_sms * hbm_bw))
-        return main_work_clk + sk_drain_clk + sk_fixup_clk + epilogue_clk + b_amp_clk
-
-    @classmethod
-    def _dynamic_block_m_candidates(
-        cls,
-        problem: TuningProblem,
-        block_n: int,
-        *,
-        min_bm: int,
-        max_bm: int,
-        align_fn: Callable[[int], int],
-        ctas_options: Iterable[int] = (1,),
-        cta_group: int = 1,
-        anchors: Iterable[int] = (64, 128, 256),
-        clean_steps: tuple[int, ...] = (
-            8,
-            16,
-            24,
-            32,
-            48,
-            64,
-            80,
-            96,
-            112,
-            128,
-            144,
-            160,
-            176,
-            192,
-            208,
-            224,
-            240,
-            256,
-        ),
-    ) -> list[int]:
-        """Generate dimensionless M-tile candidates from SM-wave, padding, and steady-state geometry."""
-        layer, device = problem.layer_config, problem.device
-        assert device.num_sms is not None
-        shape_m = problem.shape_m
-        shape_n = layer.shape_n - layer.pad_shape_n
-        n_groups = max(1, math.ceil(shape_n / (block_n * cta_group)))
-
-        candidates: set[int] = set()
-
-        tight_bm = min(max_bm, max(min_bm, align_fn(shape_m)))
-
-        def add_bm(raw_bm: int) -> None:
-            clamped = min(max_bm, max(min_bm, align_fn(raw_bm)))
-            candidates.add(clamped)
-
-        if cls._is_moe(problem):
-            distributions = get_moe_distributions(problem.expert_probability_cv)
-            mean_tpe, p75_rows, p95_rows = analyze_moe_row_quantiles(
-                shape_m, layer.num_experts, distributions
-            )
-            # Always include min_bm for sparse decode and skewed-ceiling targets
-            # (~1.5x..2.5x tpe / p75 / p95) to avoid the Exact-bm Ceiling Trap.
-            add_bm(min_bm)
-            for target_rows in (
-                math.ceil(mean_tpe),
-                math.ceil(mean_tpe * 1.5),
-                math.ceil(mean_tpe * 2.2),
-                p75_rows,
-                p95_rows,
-            ):
-                add_bm(target_rows)
-            # Include clean steps spanning the skewed per-expert row regime up to max_bm.
-            upper_bound = min(max_bm, max(min_bm * 2, round_up(p95_rows, 16)))
-            for step in clean_steps:
-                if min_bm <= step <= upper_bound:
-                    add_bm(step)
-            # Include wave-balanced bm targets when large tpe / Pure EP enters multi-wave regimes.
-            if p95_rows >= 32:
-                for ctas in ctas_options:
-                    resident_groups = max(1, (device.num_sms // cta_group) * ctas)
-                    max_m_tiles_one_wave = max(1, resident_groups // n_groups)
-                    ideal_one_wave = math.ceil(shape_m / max_m_tiles_one_wave)
-                    if ideal_one_wave <= p95_rows * 2:
-                        add_bm(ideal_one_wave)
-                for anchor in anchors:
-                    if min_bm <= anchor <= max_bm and anchor <= max(p95_rows * 2, 64):
-                        add_bm(anchor)
-            return sorted(bm for bm in candidates if bm <= tight_bm)
-
-        if shape_m <= min_bm:
-            return [min_bm]
-
-        # Tight cover and balanced full-M tile (eliminates padding cliffs on non-divisible M).
-        full_m_blocks = math.ceil(shape_m / max_bm)
-        add_bm(math.ceil(shape_m / full_m_blocks))
-        if shape_m <= max_bm:
-            add_bm(shape_m)
-            for step in clean_steps:
-                if min_bm <= step <= max_bm and step >= shape_m:
-                    add_bm(step)
-                    break
-
-        # Exact 1-wave and multi-wave SM saturation M-tiles for each target CTA residency.
-        for ctas in ctas_options:
-            resident_groups = max(1, (device.num_sms // cta_group) * ctas)
-            max_m_tiles_one_wave = max(1, resident_groups // n_groups)
-            ideal_one_wave = math.ceil(shape_m / max_m_tiles_one_wave)
-            add_bm(ideal_one_wave)
-            upper_neighbor = min(max_bm, max(ideal_one_wave * 2, min_bm * 2))
-            for step in clean_steps:
-                is_in_window = ideal_one_wave // 2 <= step <= upper_neighbor
-                if is_in_window and step <= max(shape_m, min_bm * 2):
-                    add_bm(step)
-            if ideal_one_wave > max_bm:
-                min_waves = max(2, math.ceil((math.ceil(shape_m / max_bm) * n_groups) / resident_groups))
-                for target_w in (min_waves, min_waves + 1):
-                    max_m_tiles = max(1, (target_w * resident_groups) // n_groups)
-                    target_bm = math.ceil(shape_m / max_m_tiles)
-                    if min_bm <= target_bm <= max_bm:
-                        add_bm(target_bm)
-                        for step in clean_steps:
-                            if target_bm * 0.75 <= step <= target_bm * 1.25 and min_bm <= step <= max_bm:
-                                add_bm(step)
-
-        # Short-K layers cannot rely on Stream-K; retain smaller bm options at large M to reduce tail waves.
-        eff_k = max(1, layer.shape_k - layer.pad_shape_k)
-        if eff_k <= 1024 and shape_m > max_bm:
-            for small_step in (32, 48):
-                if min_bm <= small_step <= max_bm:
-                    add_bm(small_step)
-
-        # Balanced 2-way / 4-way splits and steady-state anchors.
-        if shape_m >= min_bm * 2:
-            for divisor in (2, 4):
-                split_m = math.ceil(shape_m / (full_m_blocks * divisor))
-                if split_m >= min_bm:
-                    add_bm(split_m)
-        for anchor in anchors:
-            if min_bm <= anchor <= max_bm and anchor <= max(shape_m, 64):
-                add_bm(anchor)
-
-        return sorted(bm for bm in candidates if bm <= tight_bm)
-
-    def _select_diverse_top_k(
-        self,
-        scored_configs: list[tuple[float, dict[str, Any]]],
-        *,
-        regime_key_fn: Callable[[dict[str, Any]], tuple],
-        axis_fn: Callable[[dict[str, Any]], object] | None = None,
-        top_k: int | None = None,
-        diverse_prefix: int = 4,
-        axis_ratio_limit: float = 1.35,
-        config_key_fn: Callable[[dict[str, Any]], tuple] | None = None,
-    ) -> list[dict[str, Any]]:
-        """Select lowest-cost configs while keeping key paradigm diversity inside the racing prefix."""
-        if not scored_configs:
-            return []
-        limit = self.max_candidates if top_k is None else top_k
-        ranked = sorted(scored_configs, key=lambda item: item[0])
-        key_fn = self._config_key if config_key_fn is None else config_key_fn
-
-        selected: list[dict[str, Any]] = []
-        selected_keys: set[tuple] = set()
-        used_regimes: set[tuple] = set()
-
-        def try_add(cfg: dict[str, Any], *, track_regime: bool = True) -> bool:
-            cfg_key = key_fn(cfg)
-            if cfg_key in selected_keys:
-                return False
-            selected_keys.add(cfg_key)
-            selected.append(cfg)
-            if track_regime:
-                used_regimes.add(regime_key_fn(cfg))
-            return True
-
-        def get_diversity_tags(cfg: dict[str, Any]) -> tuple[tuple[str, object, float], ...]:
-            bm, bn, bk = cfg["block_shape"]
-            mode = "warp_spec" if cfg.get("use_warp_spec") else ("tma" if cfg.get("use_tma") else "plain")
-            is_multi = cfg["num_ctas_per_sm"] > 1 or cfg.get("umma_cta_group_size", 1) > 1
-            tags: list[tuple[str, object, float]] = [
-                ("sk", bool(cfg["use_stream_k"]), 0.11),
-                ("bk", bk, 0.11),
-                ("cta", is_multi, 0.09),
-                ("mode", mode, 0.07),
-                ("bn", bn, 0.06),
-                ("bm", bm, 0.05),
-            ]
-            if axis_fn is not None:
-                tags.append(("axis", axis_fn(cfg), 0.06))
-            return tuple(tags)
-
-        feature_counts: dict[tuple[str, object], int] = {}
-
-        def record_features(cfg: dict[str, Any]) -> None:
-            for name, val, _ in get_diversity_tags(cfg):
-                key = (name, val)
-                feature_counts[key] = feature_counts.get(key, 0) + 1
-
-        best_score, best_cfg = ranked[0]
-        try_add(best_cfg)
-        record_features(best_cfg)
-
-        # Reserve 1 slot in diverse_prefix for the opposite schedule (DP vs Stream-K)
-        # only in the ambiguous zone (within 15% of best_score), so clear winners don't
-        # waste a top4 slot on a dead schedule.
-        best_sk = bool(best_cfg["use_stream_k"])
-        prefix_pool = ranked[1 : min(len(ranked), max(64, limit * 4))]
-        while len(selected) < diverse_prefix:
-            has_opposite_sk = any(bool(cfg["use_stream_k"]) != best_sk for cfg in selected)
-            if len(selected) == diverse_prefix - 1 and not has_opposite_sk:
-                for score, cfg in ranked[1:]:
-                    if score > best_score * 1.15:
-                        break
-                    if bool(cfg["use_stream_k"]) != best_sk and key_fn(cfg) not in selected_keys:
-                        try_add(cfg)
-                        record_features(cfg)
-                        break
-                if len(selected) >= diverse_prefix:
-                    break
-
-            slot_scale = 0.70 if len(selected) == 1 else 1.0
-            best_choice: tuple[float, dict[str, Any]] | None = None
-            for score, cfg in prefix_pool:
-                if score > best_score * axis_ratio_limit:
-                    break
-                if key_fn(cfg) in selected_keys or regime_key_fn(cfg) in used_regimes:
-                    continue
-                overlap = sum(
-                    weight * min(2, feature_counts.get((name, val), 0))
-                    for name, val, weight in get_diversity_tags(cfg)
-                )
-                eff_score = score * (1.0 + slot_scale * overlap)
-                if best_choice is None or eff_score < best_choice[0]:
-                    best_choice = (eff_score, cfg)
-            if best_choice is None:
-                break
-            try_add(best_choice[1])
-            record_features(best_choice[1])
-
-        # Fill remaining slots up to limit with distinct regimes by raw score first,
-        # falling back to duplicate regimes only if fewer than limit regimes exist.
-        for _, cfg in ranked[1:]:
-            if len(selected) >= limit:
-                break
-            if regime_key_fn(cfg) not in used_regimes:
-                try_add(cfg)
-
-        for _, cfg in ranked[1:]:
-            if len(selected) >= limit:
-                break
-            try_add(cfg, track_regime=False)
-
-        return selected[:limit]
-
-    def _get_schedules(
-        self,
-        problem: TuningProblem,
-        config: dict[str, Any],
-        *,
-        eval_ctx: _ProblemEvalContext | None = None,
-        tile_static: _TileStatic | None = None,
-    ) -> tuple[bool, ...]:
-        if self._disallows_stream_k(problem, config):
-            return (False,)
-        if eval_ctx is None:
-            eval_ctx = self._make_eval_context(problem)
-        lctx = eval_ctx.layer
-        ts = eval_ctx.get_tile_static(config) if tile_static is None else tile_static
-        stages = ts.stages
-        shape_k = lctx.shape_k
-        effective_k = lctx.effective_k
-        k_iters = ts.k_iters
-        block_alignment = ts.sk_block_alignment
-        if lctx.is_moe:
-            # Empirical 9-GPU law: SK loses on narrow effective_k and shallow K-iters.
-            min_moe_sk_eff_k = 128 if lctx.is_a4 else 256
-            if shape_k <= 256 or effective_k <= min_moe_sk_eff_k or k_iters < max(4, 2 * block_alignment):
-                return (False,)
-            exp_dp_waves, exp_sk_work, exp_sk_iters, _, _ = eval_ctx.get_moe_schedule(ts)
-            max_sk_waves = 10.0 if shape_k >= 2048 else 6.0
-            if exp_sk_iters <= 0 or exp_dp_waves >= max_sk_waves or exp_sk_work >= exp_dp_waves * k_iters:
-                return (False,)
-            can_amortize = exp_sk_work + min(stages, 4) < exp_dp_waves * k_iters
-            return (True, False) if can_amortize else (False, True)
-
-        tiles, grid, waves = eval_ctx.get_tile_geometry(ts)
-        is_a4 = lctx.is_a4
-        is_a4_k_rich = is_a4 and k_iters >= 16
-        min_sk_k = 256 if is_a4 else 512
-        max_sk_waves = 8 if (is_a4_k_rich or effective_k >= 2048) else 5
-        rem_tiles = tiles % max(1, grid)
-        has_tail_wave_waste = waves <= 24 and rem_tiles > 0 and rem_tiles < 0.75 * max(1, grid)
-        has_enough_k = effective_k >= min_sk_k and shape_k >= 512 and k_iters >= max(4, 2 * block_alignment)
-        if not has_enough_k or rem_tiles == 0 or (waves >= max_sk_waves and not has_tail_wave_waste):
-            return (False,)
-
-        eff_sk_work, sk_iters, _ = eval_ctx.get_dense_stream_k(ts, tiles)
-        if sk_iters <= 0 or eff_sk_work >= waves * k_iters:
-            return (False,)
-        return (True, False)
 
     @classmethod
     def _config_key(cls, config: dict[str, Any]) -> tuple:

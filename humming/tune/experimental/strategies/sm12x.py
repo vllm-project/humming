@@ -494,13 +494,13 @@ class Sm12xMmaStrategy(BaseMmaStrategy):
                         and good_stages
                         and (not use_sk or tiles >= num_sms)
                     )
-                low_sk_ctas = -ctas if (use_sk and tiles < num_sms) else 0
+                low_sk_ctas = -ctas if (not is_moe and use_sk and tiles < num_sms) else 0
                 rank_key = (
                     good_stages,
                     int(spill == 0),
+                    low_sk_ctas,
                     occ_tier,
                     prefer_ctas,
-                    low_sk_ctas,
                     -warp_idx,
                     stages,
                 )
@@ -748,6 +748,8 @@ class Sm12xMmaStrategy(BaseMmaStrategy):
                     continue
                 if not allow_two_stage_wide and base_stages >= 4 and k_iters >= 4 and cfg["num_stages"] < 3:
                     continue
+                if not allow_two_stage_wide and base_stages >= 4 and k_iters <= 3 and cfg["num_stages"] < 4:
+                    continue
                 # On BW-starved GPUs with 8-bit weights, collapsing a >=4-stage pipeline
                 # down to <4 stages fails to hide memory latency; keep base_bk instead.
                 if (
@@ -835,6 +837,13 @@ class Sm12xMmaStrategy(BaseMmaStrategy):
         ref_bn = 128 if 128 in valid_bns else valid_bns[0]
         ref_tiles = self._estimate_tiles(problem, bm_anchor, ref_bn, eval_ctx=eval_ctx)
 
+        def dp_ctas(mode: str, bm: int, bn: int) -> int:
+            bk = pick_bk(mode, bm, bn, use_sk=False)
+            cfg = self._build_best_branch_config(
+                problem, mode=mode, bm=bm, bn=bn, bk=bk, use_sk=False, eval_ctx=eval_ctx
+            )
+            return cfg["num_ctas_per_sm"] if cfg is not None else 1
+
         # ------------------------------------------------------------------
         # REGIME 1: Small-M Memory-Bound (eff_m <= 32)
         # ------------------------------------------------------------------
@@ -865,11 +874,20 @@ class Sm12xMmaStrategy(BaseMmaStrategy):
                 # Subcase 1a: Underfilled SMs — lead with SK when actual K-iters >= 16
                 # (includes TP narrow-N / long-K MoE gate_up where DP underfills SMs).
                 bk_1a = pick_bk(m_prim, bm, 64, use_sk=True)
-                sk_first_1a = (
-                    not problem.use_batch_invariant
-                    and tiles_64 < int(0.75 * num_sms)
-                    and eff_k >= 16 * max(bk_1a, 2 * base_k)
-                )
+                if is_moe:
+                    sk_first_1a = (
+                        not problem.use_batch_invariant
+                        and tiles_64 < int(0.75 * num_sms)
+                        and eff_k >= 16 * max(bk_1a, 2 * base_k)
+                    )
+                else:
+                    sk_first_1a = self._should_lead_dense_stream_k(
+                        problem,
+                        tiles=tiles_64,
+                        ctas=dp_ctas(m_prim, bm, 64),
+                        bk=bk_1a,
+                        is_bw_starved=is_bw_starved,
+                    )
                 emit_auto(m_prim, bm, 64, sk_first_1a)
                 emit_auto(m_prim, bm, 64, not sk_first_1a)
                 emit_auto(m_sec, bm, 64, False)
@@ -917,13 +935,22 @@ class Sm12xMmaStrategy(BaseMmaStrategy):
                 tiles_lead = tiles_256 if bn_lead == 256 else (tiles_128 if bn_lead == 128 else tiles_64)
                 bk_1b = pick_bk(m_prim, bm, bn_lead, use_sk=True)
                 has_long_k_1b = eff_k >= 16 * max(bk_1b, 2 * base_k)
-                lead_sk = (
-                    not problem.use_batch_invariant
-                    and not is_bw_starved
-                    and bn_lead == 128
-                    and tiles_128 < int(0.75 * num_sms)
-                    and has_long_k_1b
-                )
+                if is_moe:
+                    lead_sk = (
+                        not problem.use_batch_invariant
+                        and not is_bw_starved
+                        and bn_lead == 128
+                        and tiles_128 < int(0.75 * num_sms)
+                        and has_long_k_1b
+                    )
+                else:
+                    lead_sk = self._should_lead_dense_stream_k(
+                        problem,
+                        tiles=tiles_lead,
+                        ctas=dp_ctas(m_prim, bm, bn_lead),
+                        bk=bk_1b,
+                        is_bw_starved=is_bw_starved,
+                    )
 
                 emit_auto(m_prim, bm, bn_lead, lead_sk)
                 emit_auto(m_sec, bm, bn_lead, lead_sk)
@@ -1081,16 +1108,24 @@ class Sm12xMmaStrategy(BaseMmaStrategy):
             )
             bk_r2_sk = pick_bk("warp_spec", bm_sk, bn_sk, use_sk=True)
             has_long_k_r2 = eff_k >= 16 * max(bk_r2_sk, 2 * base_k)
-            sk_wave_eff_thresh = 0.75 if eff_k >= 32 * max(bk_r2_sk, 2 * base_k) else 0.60
             moe_low_wave_sk = is_moe and (
                 tiles_dp < num_sms or (tiles_dp < int(1.5 * num_sms) and dp_wave_eff < 0.70)
             )
-            want_sk_lead = (
-                not problem.use_batch_invariant
-                and not is_bw_starved
-                and has_long_k_r2
-                and (moe_low_wave_sk if is_moe else (tiles_dp < num_sms or dp_wave_eff < sk_wave_eff_thresh))
-            )
+            if is_moe:
+                want_sk_lead = (
+                    not problem.use_batch_invariant
+                    and not is_bw_starved
+                    and has_long_k_r2
+                    and moe_low_wave_sk
+                )
+            else:
+                want_sk_lead = self._should_lead_dense_stream_k(
+                    problem,
+                    tiles=tiles_dp,
+                    ctas=dp_ctas("warp_spec", bm_dp, bn_dp),
+                    bk=bk_r2_sk,
+                    is_bw_starved=is_bw_starved,
+                )
             if is_extreme_narrow_n:
                 if eff_m <= 64.0:
                     narrow_bm = max(min_bm, 16)
@@ -1220,13 +1255,22 @@ class Sm12xMmaStrategy(BaseMmaStrategy):
                 t_wide = self._estimate_tiles(problem, bm_target, bn_wide, eval_ctx=eval_ctx)
                 wave_eff_wide = t_wide / (math.ceil(t_wide / num_sms) * num_sms)
                 bk_wide_sk = pick_bk(mode, bm_target, bn_wide, use_sk=True)
-                lead_sk_wide = (
-                    not problem.use_batch_invariant
-                    and not is_bw_starved
-                    and t_wide < 4 * num_sms
-                    and wave_eff_wide < 0.75
-                    and eff_k >= 16 * max(bk_wide_sk, 2 * base_k)
-                )
+                if is_moe:
+                    lead_sk_wide = (
+                        not problem.use_batch_invariant
+                        and not is_bw_starved
+                        and t_wide < 4 * num_sms
+                        and wave_eff_wide < 0.75
+                        and eff_k >= 16 * max(bk_wide_sk, 2 * base_k)
+                    )
+                else:
+                    lead_sk_wide = self._should_lead_dense_stream_k(
+                        problem,
+                        tiles=t_wide,
+                        ctas=dp_ctas(mode, bm_target, bn_wide),
+                        bk=bk_wide_sk,
+                        is_bw_starved=is_bw_starved,
+                    )
                 if lead_sk_wide and emit_auto(mode, bm_target, bn_wide, True):
                     emit_auto(mode, bm_target, bn_wide, False)
                     return (bm_target, bn_wide)
