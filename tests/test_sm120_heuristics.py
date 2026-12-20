@@ -101,11 +101,14 @@ def test_sm100_mma_long_k_warp_refit_respects_register_budget(monkeypatch):
 @pytest.mark.parametrize(
     "shape_n, shape_k", [(1024, 8192), (2048, 6144), (2560, 9216), (3584, 12288), (4096, 4096)]
 )
-def test_sm121_invariant_dense_int4_decode(monkeypatch, shape_n, shape_k):
-    monkeypatch.setattr(DeviceInfo, "sm_count", property(lambda self: 48))
-    monkeypatch.setattr(DeviceInfo, "sm_version", property(lambda self: 121))
+@pytest.mark.parametrize(
+    "heuristics, sm_count", [(Sm121Heuristics, 48), (Sm120Heuristics, 170), (Sm120Heuristics, 188)]
+)
+def test_sm12x_invariant_dense_int4_decode(monkeypatch, shape_n, shape_k, heuristics, sm_count):
+    monkeypatch.setattr(DeviceInfo, "sm_count", property(lambda self: sm_count))
+    monkeypatch.setattr(DeviceInfo, "sm_version", property(lambda self: heuristics.sm_version))
     layer = LayerConfig(
-        sm_version=121,
+        sm_version=heuristics.sm_version,
         shape_n=shape_n,
         shape_k=shape_k,
         a_dtype=dtypes.bfloat16,
@@ -114,7 +117,7 @@ def test_sm121_invariant_dense_int4_decode(monkeypatch, shape_n, shape_k):
         bs_dtype=dtypes.bfloat16,
         weight_scale_group_size=128,
     )
-    configs = Sm121Heuristics.get_configs(layer, gemm_type=GemmType.DENSE, use_batch_invariant=True)
+    configs = heuristics.get_configs(layer, gemm_type=GemmType.DENSE, use_batch_invariant=True)
     for lo, hi, cfg in configs:
         assert not cfg["use_stream_k"]
         assert cfg["block_shape"][2] == cfg["warp_shape"][2]
@@ -122,7 +125,7 @@ def test_sm121_invariant_dense_int4_decode(monkeypatch, shape_n, shape_k):
             assert hi <= 32
             assert cfg["block_shape"] == (hi, 64, 64)
             assert cfg["num_stages"] == 8
-            assert cfg["use_tma"] == (shape_n > 2048)
+            assert cfg["use_tma"] == (sm_count == 48 and shape_n > 2048)
             assert not cfg["use_tma_c"]
         else:
             assert cfg["block_shape"][2] == 32
@@ -141,11 +144,14 @@ def test_sm121_invariant_dense_int4_decode(monkeypatch, shape_n, shape_k):
         {"a_dtype": dtypes.float16, "c_dtype": dtypes.float16, "bs_dtype": dtypes.float16},
     ],
 )
-def test_sm121_invariant_decode_keeps_other_layers(monkeypatch, override):
-    monkeypatch.setattr(DeviceInfo, "sm_count", property(lambda self: 48))
-    monkeypatch.setattr(DeviceInfo, "sm_version", property(lambda self: 121))
+@pytest.mark.parametrize(
+    "heuristics, sm_count", [(Sm121Heuristics, 48), (Sm120Heuristics, 170), (Sm120Heuristics, 188)]
+)
+def test_sm12x_invariant_decode_keeps_other_layers(monkeypatch, override, heuristics, sm_count):
+    monkeypatch.setattr(DeviceInfo, "sm_count", property(lambda self: sm_count))
+    monkeypatch.setattr(DeviceInfo, "sm_version", property(lambda self: heuristics.sm_version))
     kwargs = dict(
-        sm_version=121,
+        sm_version=heuristics.sm_version,
         shape_n=2560,
         shape_k=4096,
         a_dtype=dtypes.bfloat16,
@@ -155,6 +161,6 @@ def test_sm121_invariant_decode_keeps_other_layers(monkeypatch, override):
         weight_scale_group_size=128,
     )
     layer = LayerConfig(**(kwargs | override))
-    cfg = Sm121Heuristics.get_config(layer, shape_m=1, use_batch_invariant=True)
+    cfg = heuristics.get_config(layer, shape_m=1, use_batch_invariant=True)
     assert cfg["block_shape"][2] == cfg["warp_shape"][2] == 32
     assert not cfg["use_stream_k"]

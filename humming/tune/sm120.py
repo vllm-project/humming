@@ -182,7 +182,7 @@ class Sm120Heuristics(Sm89Heuristics):
             use_m_major_input_scale,
         )
         if use_batch_invariant:
-            if cls.sm_version == 121 and gemm_type == GemmType.DENSE and shape_m <= 32:
+            if cls.sm_version in (120, 121) and gemm_type == GemmType.DENSE and shape_m <= 32:
                 cls._tune_invariant_decode(layer_config, shape_m, config)
             return config
 
