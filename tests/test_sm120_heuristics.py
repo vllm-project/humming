@@ -5,8 +5,10 @@ from humming.config import GemmType, LayerConfig, MmaType
 from humming.config.mma import get_register_budget_error
 from humming.device import DeviceInfo
 from humming.testing.tuning import create_tuning_config
+from humming.tune.raster import raster_group_m_for_config
 from humming.tune.sm100 import Sm100MmaHeuristics
 from humming.tune.sm120 import Sm120Heuristics
+from humming.tune.sm121 import Sm121Heuristics
 
 
 @pytest.fixture(autouse=True)
@@ -27,6 +29,45 @@ def _mock_sm120_device(monkeypatch):
     monkeypatch.setattr(DeviceInfo, "is_ppu", property(lambda self: False))
     monkeypatch.setattr(DeviceInfo, "l2_cache_size", property(lambda self: 96 * 1024 * 1024))
     monkeypatch.setattr(DeviceInfo, "tensorcore_tops", property(lambda self: tensorcore_tops))
+
+
+@pytest.mark.parametrize(
+    "shape_m, shape_n, shape_k, expected_block_m",
+    [
+        (496, 4096, 4096, 256),
+        (497, 4096, 4096, 128),  # First row count in the bucket ending at 512.
+        (512, 4096, 4096, 128),
+        (2048, 5120, 17408, 128),
+        (8192, 24576, 4096, 128),
+        (768, 2048, 4096, 256),  # Narrow N regressed on GB10.
+        (2048, 8192, 2048, 256),
+    ],
+)
+def test_sm121_nvfp4_dense_prefill(monkeypatch, shape_m, shape_n, shape_k, expected_block_m):
+    monkeypatch.setattr(DeviceInfo, "sm_count", property(lambda self: 48))
+    monkeypatch.setattr(DeviceInfo, "l2_cache_size", property(lambda self: 24 * 1024 * 1024))
+    monkeypatch.setattr(DeviceInfo, "sm_version", property(lambda self: 121))
+    layer = LayerConfig(
+        sm_version=121,
+        shape_n=shape_n,
+        shape_k=shape_k,
+        a_dtype=dtypes.float4e2m1,
+        b_dtype=dtypes.float4e2m1,
+        c_dtype=dtypes.bfloat16,
+        as_dtype=dtypes.float8e4m3,
+        bs_dtype=dtypes.float8e4m3,
+        input_scale_group_size=16,
+        weight_scale_group_size=16,
+    )
+    configs = Sm121Heuristics.get_configs(layer, gemm_type=GemmType.DENSE)
+    cfg = next(cfg for lo, hi, cfg in configs if lo < shape_m <= hi)
+    assert cfg["block_shape"] == (expected_block_m, 128, 128)
+    if expected_block_m == 128:
+        assert cfg["warp_shape"] == (64, 32, 128)
+        assert cfg["num_stages"] == 4
+        assert not cfg["use_stream_k"]
+        assert cfg["raster_group_m"] == raster_group_m_for_config(layer, (256, 128, 128))
+        assert get_register_budget_error(layer, create_tuning_config(cfg)) is None
 
 
 @pytest.mark.parametrize(
