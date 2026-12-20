@@ -329,6 +329,8 @@ class CompressedTensorsInputSchema(BaseInputSchema):
         ]
         if not self.symmetric:
             raise ValueError("asymmetric input quantization is not supported by humming")
+        # compressed-tensors configs write `"group_size": null` for per-token/tensor activations.
+        self.group_size = self.group_size or 0
         self.input_scale_key = "input_global_scale" if "nvfp4" in self.format else "input_scale"
 
     def get_activation_bits(self):
