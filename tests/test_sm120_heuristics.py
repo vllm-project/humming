@@ -34,21 +34,27 @@ def _mock_sm120_device(monkeypatch):
 @pytest.mark.parametrize(
     "shape_m, shape_n, shape_k, expected_block_m",
     [
-        (496, 4096, 4096, 256),
-        (497, 4096, 4096, 128),  # First row count in the bucket ending at 512.
-        (512, 4096, 4096, 128),
+        (496, 6144, 4096, 256),
+        (497, 6144, 4096, 128),  # First row count in the bucket ending at 512.
+        (512, 6144, 4096, 128),
         (2048, 5120, 17408, 128),
         (8192, 24576, 4096, 128),
-        (768, 2048, 4096, 256),  # Narrow N regressed on GB10.
+        (4096, 2048, 4096, 256),  # Narrow N regressed on GB10.
         (2048, 8192, 2048, 256),
     ],
 )
-def test_sm121_nvfp4_dense_prefill(monkeypatch, shape_m, shape_n, shape_k, expected_block_m):
-    monkeypatch.setattr(DeviceInfo, "sm_count", property(lambda self: 48))
-    monkeypatch.setattr(DeviceInfo, "l2_cache_size", property(lambda self: 24 * 1024 * 1024))
-    monkeypatch.setattr(DeviceInfo, "sm_version", property(lambda self: 121))
+@pytest.mark.parametrize(
+    "heuristics, sm_count, l2_mib",
+    [(Sm120Heuristics, 188, 128), (Sm121Heuristics, 48, 24)],
+)
+def test_sm12x_nvfp4_dense_prefill(
+    monkeypatch, heuristics, sm_count, l2_mib, shape_m, shape_n, shape_k, expected_block_m
+):
+    monkeypatch.setattr(DeviceInfo, "sm_count", property(lambda self: sm_count))
+    monkeypatch.setattr(DeviceInfo, "l2_cache_size", property(lambda self: l2_mib * 1024 * 1024))
+    monkeypatch.setattr(DeviceInfo, "sm_version", property(lambda self: heuristics.sm_version))
     layer = LayerConfig(
-        sm_version=121,
+        sm_version=heuristics.sm_version,
         shape_n=shape_n,
         shape_k=shape_k,
         a_dtype=dtypes.float4e2m1,
@@ -59,7 +65,7 @@ def test_sm121_nvfp4_dense_prefill(monkeypatch, shape_m, shape_n, shape_k, expec
         input_scale_group_size=16,
         weight_scale_group_size=16,
     )
-    configs = Sm121Heuristics.get_configs(layer, gemm_type=GemmType.DENSE)
+    configs = heuristics.get_configs(layer, gemm_type=GemmType.DENSE)
     cfg = next(cfg for lo, hi, cfg in configs if lo < shape_m <= hi)
     assert cfg["block_shape"] == (expected_block_m, 128, 128)
     if expected_block_m == 128:

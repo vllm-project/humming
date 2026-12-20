@@ -1,6 +1,4 @@
-from humming import dtypes
 from humming.device import current_device
-from humming.tune.raster import raster_group_m_for_config
 from humming.tune.sm120 import Sm120Heuristics
 
 
@@ -13,28 +11,7 @@ class Sm121Heuristics(Sm120Heuristics):
 
     @classmethod
     def _tune_mxmma_dense(cls, layer_config, config, shape_m, is_mxmma, num_blocks_nk) -> None:
-        if not is_mxmma or shape_m < 512 or config["block_shape"] != (256, 128, 128):
-            return
-        if layer_config.a_dtype != dtypes.float4e2m1 or layer_config.b_dtype != dtypes.float4e2m1:
-            return
-        if layer_config.as_dtype != dtypes.float8e4m3 or layer_config.bs_dtype != dtypes.float8e4m3:
-            return
-        if layer_config.input_scale_group_size != 16 or layer_config.weight_scale_group_size != 16:
-            return
-        if layer_config.c_dtype != dtypes.bfloat16 or layer_config.has_bias:
-            return
-        if layer_config.pad_shape_n or layer_config.pad_shape_k:
-            return
-        if layer_config.shape_n < 4096 or layer_config.shape_k < 4096:
-            return
-
-        # Halving the tile height reduces register pressure. Keep the original
-        # raster group to avoid doubling the number of M tiles grouped on GB10.
-        config["raster_group_m"] = raster_group_m_for_config(layer_config, config["block_shape"])
-        config["block_shape"] = (128, 128, 128)
-        config["warp_shape"] = (64, 32, 128)
-        config["num_stages"] = 4
-        config["use_stream_k"] = False
+        return
 
     @classmethod
     def _use_m_tile(cls, layer_config, config, gemm_type, block_m: int, shape_m: int) -> None:
