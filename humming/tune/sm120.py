@@ -131,6 +131,38 @@ class Sm120Heuristics(Sm89Heuristics):
             a_dtype, b_dtype, group_size, use_f16_accum, use_fused_e8m0_scale, gemm_type, shape_k
         )
 
+    @staticmethod
+    def _tune_invariant_decode(layer, shape_m: int, config: dict) -> None:
+        is_int4 = layer.b_dtype == dtypes.uint4 and not layer.has_zero_point
+        is_bf16 = layer.a_dtype == layer.bs_dtype == layer.c_dtype == dtypes.bfloat16
+        if not (is_int4 and is_bf16 and layer.is_group_weight_scale and layer.weight_scale_group_size == 128):
+            return
+        if (
+            layer.pad_shape_n
+            or layer.pad_shape_k
+            or layer.has_bias
+            or layer.use_packed_k_layout
+            or layer.is_channel_weight_scale_2
+            or layer.is_tensor_weight_scale_2
+        ):
+            return
+        if layer.shape_k < 4096 or layer.shape_k % 128 or layer.shape_n % 64:
+            return
+        if not 1024 <= layer.shape_n <= 4096:
+            return
+
+        # Cover the decode rows with one tile. Keep the whole K reduction in one warp.
+        block_m = 8 if shape_m <= 8 else 16 if shape_m <= 16 else 32
+        config["block_shape"] = (block_m, 64, 64)
+        config["warp_shape"] = (max(8, block_m // 2), 32, 64)
+        config["num_stages"] = 8
+        config["num_ctas_per_sm"] = 1
+        config.pop("num_sms", None)
+        config["evict_weights_first"] = True
+        # On sparse grids ordinary loads avoid TMA setup for a single small tile per SM.
+        config["use_tma"] = layer.shape_n // 64 * 3 > current_device.sm_count * 2
+        config["use_tma_c"] = False
+
     @classmethod
     def get_config(
         cls,
@@ -150,6 +182,8 @@ class Sm120Heuristics(Sm89Heuristics):
             use_m_major_input_scale,
         )
         if use_batch_invariant:
+            if cls.sm_version == 121 and gemm_type == GemmType.DENSE and shape_m <= 32:
+                cls._tune_invariant_decode(layer_config, shape_m, config)
             return config
 
         a = layer_config.a_dtype

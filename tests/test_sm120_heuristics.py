@@ -7,6 +7,7 @@ from humming.device import DeviceInfo
 from humming.testing.tuning import create_tuning_config
 from humming.tune.sm100 import Sm100MmaHeuristics
 from humming.tune.sm120 import Sm120Heuristics
+from humming.tune.sm121 import Sm121Heuristics
 
 
 @pytest.fixture(autouse=True)
@@ -95,3 +96,65 @@ def test_sm100_mma_long_k_warp_refit_respects_register_budget(monkeypatch):
     assert (
         get_register_budget_error(layer_config, create_tuning_config(cfg | {"mma_type": MmaType.MMA})) is None
     )
+
+
+@pytest.mark.parametrize(
+    "shape_n, shape_k", [(1024, 8192), (2048, 6144), (2560, 9216), (3584, 12288), (4096, 4096)]
+)
+def test_sm121_invariant_dense_int4_decode(monkeypatch, shape_n, shape_k):
+    monkeypatch.setattr(DeviceInfo, "sm_count", property(lambda self: 48))
+    monkeypatch.setattr(DeviceInfo, "sm_version", property(lambda self: 121))
+    layer = LayerConfig(
+        sm_version=121,
+        shape_n=shape_n,
+        shape_k=shape_k,
+        a_dtype=dtypes.bfloat16,
+        b_dtype=dtypes.uint4,
+        c_dtype=dtypes.bfloat16,
+        bs_dtype=dtypes.bfloat16,
+        weight_scale_group_size=128,
+    )
+    configs = Sm121Heuristics.get_configs(layer, gemm_type=GemmType.DENSE, use_batch_invariant=True)
+    for lo, hi, cfg in configs:
+        assert not cfg["use_stream_k"]
+        assert cfg["block_shape"][2] == cfg["warp_shape"][2]
+        if lo < 32:
+            assert hi <= 32
+            assert cfg["block_shape"] == (hi, 64, 64)
+            assert cfg["num_stages"] == 8
+            assert cfg["use_tma"] == (shape_n > 2048)
+            assert not cfg["use_tma_c"]
+        else:
+            assert cfg["block_shape"][2] == 32
+        assert get_register_budget_error(layer, create_tuning_config(cfg)) is None
+
+
+@pytest.mark.parametrize(
+    "override",
+    [
+        {"weight_scale_group_size": 64},
+        {"has_zero_point": True},
+        {"has_bias": True},
+        {"shape_k": 2560},
+        {"shape_n": 8192},
+        {"shape_n": 512},
+        {"a_dtype": dtypes.float16, "c_dtype": dtypes.float16, "bs_dtype": dtypes.float16},
+    ],
+)
+def test_sm121_invariant_decode_keeps_other_layers(monkeypatch, override):
+    monkeypatch.setattr(DeviceInfo, "sm_count", property(lambda self: 48))
+    monkeypatch.setattr(DeviceInfo, "sm_version", property(lambda self: 121))
+    kwargs = dict(
+        sm_version=121,
+        shape_n=2560,
+        shape_k=4096,
+        a_dtype=dtypes.bfloat16,
+        b_dtype=dtypes.uint4,
+        c_dtype=dtypes.bfloat16,
+        bs_dtype=dtypes.bfloat16,
+        weight_scale_group_size=128,
+    )
+    layer = LayerConfig(**(kwargs | override))
+    cfg = Sm121Heuristics.get_config(layer, shape_m=1, use_batch_invariant=True)
+    assert cfg["block_shape"][2] == cfg["warp_shape"][2] == 32
+    assert not cfg["use_stream_k"]
