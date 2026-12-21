@@ -147,6 +147,12 @@ def test_sm120_blockscale_dense_prefill_scales_with_sms(monkeypatch):
     assert cfg_m4096["use_stream_k"] is False
     assert cfg_m4096["raster_group_m"] >= 4
 
+    # 5120x5120 M=512 has 160 128x128 tiles on 188 SMs (85.1% single-wave util) -> data-parallel.
+    lc_5120 = _make_blockscale_layer_config(5120, 5120)
+    cfg_5120_m512 = Sm120Heuristics.get_config(lc_5120, shape_m=512, gemm_type=GemmType.DENSE)
+    assert cfg_5120_m512["block_shape"] == (128, 128, 128)
+    assert cfg_5120_m512["use_stream_k"] is False
+
     # L2-heavy weights at M=512: 128x256 has 79.4% wave util on 188 SMs, while
     # 128x128 has 95.3% data-parallel wave util and preserves L2 rasterization.
     lc_heavy = _make_blockscale_layer_config(28672, 8192)

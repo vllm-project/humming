@@ -810,7 +810,7 @@ class Sm120Heuristics(Sm89Heuristics):
         can_use_n256 = shape_n % 256 == 0
 
         is_long_k = shape_k > 8192
-        min_dp_util = 0.93 if is_long_k else 0.88
+        min_dp_util = 0.93 if is_long_k else 0.85
         min_many_wave_util = 0.90 if is_long_k else 0.85
         many_waves_threshold = 10 if is_long_k else 6
 
