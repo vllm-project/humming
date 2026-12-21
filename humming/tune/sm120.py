@@ -810,13 +810,15 @@ class Sm120Heuristics(Sm89Heuristics):
         can_use_n256 = shape_n % 256 == 0
 
         is_long_k = shape_k > 8192
-        min_dp_util = 0.93 if is_long_k else 0.85
+        min_dp_util = 0.93 if is_long_k else 0.88
         min_many_wave_util = 0.90 if is_long_k else 0.85
         many_waves_threshold = 10 if is_long_k else 6
 
         def _is_dp_friendly(num_tiles: int) -> bool:
             num_waves = math.ceil(num_tiles / num_sms)
             wave_util = num_tiles / (num_waves * num_sms)
+            if not is_long_k and num_waves == 1 and wave_util >= 0.85:
+                return True
             if wave_util >= min_dp_util:
                 return True
             return num_waves >= many_waves_threshold and wave_util >= min_many_wave_util
