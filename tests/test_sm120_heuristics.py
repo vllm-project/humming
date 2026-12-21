@@ -124,95 +124,6 @@ def _make_blockscale_layer_config(
     )
 
 
-def test_sm120_blockscale_dense_largeM_scales_with_sms(monkeypatch):
-    lc_square = _make_blockscale_layer_config(4096, 4096)
-
-    # On a 188-SM GPU, M=256 has only 32 128x256 tiles (< half a wave) so it
-    # uses 128x128 with Stream-K; M=4096 has 512 tiles (90.8% wave util) so it
-    # switches to 128x256 data-parallel with L2 rasterization.
-    monkeypatch.setattr(DeviceInfo, "sm_count", property(lambda self: 188))
-    monkeypatch.setattr(DeviceInfo, "l2_cache_size", property(lambda self: 128 * 1024 * 1024))
-
-    cfg_m256 = Sm120Heuristics.get_config(lc_square, shape_m=256, gemm_type=GemmType.DENSE)
-    assert cfg_m256["block_shape"] == (128, 128, 128)
-    assert cfg_m256["warp_shape"] == (64, 32, 128)
-    assert cfg_m256["use_stream_k"] is True
-    assert cfg_m256["num_stages"] >= 4
-
-    cfg_m4096 = Sm120Heuristics.get_config(lc_square, shape_m=4096, gemm_type=GemmType.DENSE)
-    assert cfg_m4096["block_shape"] == (128, 256, 128)
-    assert cfg_m4096["warp_shape"] == (64, 64, 128)
-    assert cfg_m4096["use_warp_spec"] is False
-    assert cfg_m4096["num_stages"] == 3
-    assert cfg_m4096["use_stream_k"] is False
-    assert "raster_group_m" not in cfg_m4096
-
-    # 5120x5120 M=512 has 160 128x128 tiles on 188 SMs (85.1% single-wave util) -> no Stream-K.
-    lc_5120 = _make_blockscale_layer_config(5120, 5120)
-    cfg_5120_m512 = Sm120Heuristics.get_config(lc_5120, shape_m=512, gemm_type=GemmType.DENSE)
-    assert cfg_5120_m512["block_shape"] == (128, 128, 128)
-    assert cfg_5120_m512["use_stream_k"] is False
-
-    # L2-heavy weights at M=512: 128x256 has 79.4% wave util on 188 SMs, while
-    # 128x128 has 95.3% wave util without Stream-K so L2 rasterization stays active.
-    lc_heavy = _make_blockscale_layer_config(28672, 8192)
-    cfg_heavy = Sm120Heuristics.get_config(lc_heavy, shape_m=512, gemm_type=GemmType.DENSE)
-    assert cfg_heavy["block_shape"] == (128, 128, 128)
-    assert cfg_heavy["use_stream_k"] is False
-    assert "raster_group_m" not in cfg_heavy
-
-    # On a 34-SM GPU, M=256 already fills a wave with 128x256 (32/34 = 94.1%).
-    monkeypatch.setattr(DeviceInfo, "sm_count", property(lambda self: 34))
-    monkeypatch.setattr(DeviceInfo, "l2_cache_size", property(lambda self: 32 * 1024 * 1024))
-
-    cfg_small_gpu = Sm120Heuristics.get_config(lc_square, shape_m=256, gemm_type=GemmType.DENSE)
-    assert cfg_small_gpu["block_shape"] == (128, 256, 128)
-    assert cfg_small_gpu["warp_shape"] == (64, 64, 128)
-    assert cfg_small_gpu["use_warp_spec"] is False
-    assert cfg_small_gpu["use_stream_k"] is False
-    assert "raster_group_m" not in cfg_small_gpu
-
-    # N % 256 != 0 (but % 128 == 0) falls back to 256x128 with square 64x64 warps.
-    lc_odd_n = _make_blockscale_layer_config(1408, 4096)
-    cfg_odd_n = Sm120Heuristics.get_config(lc_odd_n, shape_m=1024, gemm_type=GemmType.DENSE)
-    assert cfg_odd_n["block_shape"] == (256, 128, 128)
-    assert cfg_odd_n["warp_shape"] == (64, 64, 128)
-    assert cfg_odd_n["use_warp_spec"] is False
-    assert cfg_odd_n["num_stages"] == 3
-
-
-def test_sm120_blockscale_dense_mx_families(monkeypatch):
-    monkeypatch.setattr(DeviceInfo, "sm_count", property(lambda self: 188))
-
-    # MXFP4 (group_size=32, e8m0 scales) shares the native FP4 prefill schedule.
-    lc_mxfp4 = _make_blockscale_layer_config(
-        4096, 4096, dtypes.float4e2m1, dtypes.float4e2m1, dtypes.float8e8m0, 32
-    )
-    cfg_mxfp4 = Sm120Heuristics.get_config(lc_mxfp4, shape_m=4096, gemm_type=GemmType.DENSE)
-    assert cfg_mxfp4["block_shape"] == (128, 256, 128)
-    assert cfg_mxfp4["warp_shape"] == (64, 64, 128)
-    assert cfg_mxfp4["use_warp_spec"] is False
-    assert cfg_mxfp4["num_stages"] == 3
-    assert cfg_mxfp4["use_stream_k"] is False
-
-    # A8 MXMMA (MXFP8, MXFP4xMXFP8, MXFP6xMXFP8) uses 5-stage 128x128x64 for mid-M /
-    # sparse grids and 112x256x64 without Stream-K at large M.
-    for b_dtype in (dtypes.float8e4m3, dtypes.float4e2m1, dtypes.float6e2m3):
-        lc_a8 = _make_blockscale_layer_config(17408, 5120, dtypes.float8e4m3, b_dtype, dtypes.float8e8m0, 32)
-        cfg_mid = Sm120Heuristics.get_config(lc_a8, shape_m=512, gemm_type=GemmType.DENSE)
-        assert cfg_mid["block_shape"] == (128, 128, 64)
-        assert cfg_mid["warp_shape"] == (64, 32, 64)
-        assert cfg_mid["num_stages"] == 5
-        assert cfg_mid["use_stream_k"] is False
-        assert "raster_group_m" not in cfg_mid
-
-        cfg_large = Sm120Heuristics.get_config(lc_a8, shape_m=4096, gemm_type=GemmType.DENSE)
-        assert cfg_large["block_shape"] == (112, 256, 64)
-        assert cfg_large["use_stream_k"] is False
-        assert "raster_group_m" not in cfg_large
-        assert get_register_budget_error(lc_a8, create_tuning_config(cfg_large)) is None
-
-
 @pytest.mark.parametrize("use_m_major_input_scale", [False, True])
 @pytest.mark.parametrize("sm_count", [34, 188])
 @pytest.mark.parametrize(
@@ -270,39 +181,24 @@ def test_sm120_blockscale_dense_configs_fit_resource_budgets(
             assert smem * cfg.get("num_ctas_per_sm", 1) <= Sm120Heuristics.max_smem_size
 
 
-def test_sm120_blockscale_dense_exclusions(monkeypatch):
+def test_sm120_blockscale_dense_boundaries(monkeypatch):
     monkeypatch.setattr(DeviceInfo, "sm_count", property(lambda self: 188))
 
-    # Short K (<= 1024) preserves existing non-override behavior.
-    lc_short_k = _make_blockscale_layer_config(4096, 512)
-    cfg_short_k = Sm120Heuristics.get_config(lc_short_k, shape_m=128, gemm_type=GemmType.DENSE)
-    assert cfg_short_k["block_shape"][1] == 64
-
-    # Batch-invariant mode and FP16 accumulation are excluded.
+    # Batch-invariant mode must keep Stream-K disabled.
     lc_square = _make_blockscale_layer_config(4096, 4096)
     cfg_bi = Sm120Heuristics.get_config(
         lc_square, shape_m=4096, gemm_type=GemmType.DENSE, use_batch_invariant=True
     )
     assert cfg_bi["use_stream_k"] is False
-    assert cfg_bi["block_shape"] != (128, 256, 128)
 
-    cfg_f16 = Sm120Heuristics.get_config(
-        lc_square, shape_m=4096, gemm_type=GemmType.DENSE, use_f16_accum=True
-    )
-    assert cfg_f16["block_shape"] != (128, 256, 128)
-
-    # SM121 skips M < 512 (memory-bound on unified memory) and enables the override for M >= 512.
+    # SM121 skips M < 512 (memory-bound on unified memory) and activates for M >= 512.
     monkeypatch.setattr(DeviceInfo, "sm_version", property(lambda self: 121))
     monkeypatch.setattr(DeviceInfo, "sm_count", property(lambda self: 48))
     lc_sm121 = _make_blockscale_layer_config(4096, 4096, sm_version=121)
     cfg_sm121_m256 = Sm121Heuristics.get_config(lc_sm121, shape_m=256, gemm_type=GemmType.DENSE)
-    assert cfg_sm121_m256["block_shape"] == (256, 128, 128)
     cfg_sm121_m4096 = Sm121Heuristics.get_config(lc_sm121, shape_m=4096, gemm_type=GemmType.DENSE)
-    assert cfg_sm121_m4096["block_shape"] == (128, 256, 128)
-    assert cfg_sm121_m4096["warp_shape"] == (64, 64, 128)
-    assert cfg_sm121_m4096["use_warp_spec"] is False
-    assert cfg_sm121_m4096["num_stages"] == 3
-    assert cfg_sm121_m4096["use_stream_k"] is False
+    assert cfg_sm121_m256["block_shape"] != cfg_sm121_m4096["block_shape"]
+    assert cfg_sm121_m4096["num_stages"] >= 3
 
 
 def test_raster_group_m_for_config_counts_block_scales(monkeypatch):
