@@ -809,6 +809,11 @@ class Sm120Heuristics(Sm89Heuristics):
         num_sms = current_device.sm_count
         num_k_iters = shape_k // block_k
         num_m_tiles = math.ceil(shape_m / 128)
+        num_tiles_n128 = num_m_tiles * (shape_n // 128)
+        # If even 128x128 has fewer than 10 K-iterations per SM total, leave it on
+        # the smaller-tile base heuristics so there is enough CTA parallelism.
+        if num_tiles_n128 * num_k_iters < num_sms * 10:
+            return
         can_use_n256 = shape_n % 256 == 0
 
         # Empirically fitted on SM120 (34-SM and 188-SM GPUs) to trade off tail-wave
@@ -823,7 +828,7 @@ class Sm120Heuristics(Sm89Heuristics):
             num_waves = math.ceil(num_tiles / num_sms)
             wave_util = num_tiles / (num_waves * num_sms)
             # Single-wave grids pay Stream-K reduction overhead without hiding a tail wave.
-            if not is_long_k and num_waves == 1 and wave_util >= 0.85:
+            if num_waves == 1 and wave_util >= 0.75:
                 return True
             if wave_util >= min_fixed_tile_util:
                 return True
@@ -839,11 +844,16 @@ class Sm120Heuristics(Sm89Heuristics):
             # Too few output tiles and too little K-work for Stream-K to saturate all SMs.
             is_n256_too_coarse = num_tiles_n256 * 2 < num_sms and num_tiles_n256 * num_k_iters < num_sms * 24
 
-            # If 128x256 would fall back to Stream-K on L2-heavy weights, prefer 128x128
-            # when it fills waves cleanly without Stream-K so L2 rasterization stays active.
+            # If 128x256 would fall back to Stream-K, prefer 128x128 when it fills
+            # a single wave cleanly (>= 75% SMs) or fills L2-heavy waves cleanly.
             weight_bytes = shape_n * shape_k * layer_config.b_dtype.num_bits // 8
-            num_tiles_n128 = num_m_tiles * (shape_n // 128)
             n128_wave_util = num_tiles_n128 / (math.ceil(num_tiles_n128 / num_sms) * num_sms)
+            prefer_one_wave_n128 = (
+                can_use_n256
+                and num_tiles_n256 < num_sms
+                and num_tiles_n128 <= num_sms
+                and num_tiles_n128 >= num_sms * 0.75
+            )
             prefer_n128_for_l2 = (
                 can_use_n256
                 and not is_n256_too_coarse
@@ -853,7 +863,12 @@ class Sm120Heuristics(Sm89Heuristics):
                 and n128_wave_util >= 0.93
             )
 
-            if can_use_n256 and not is_n256_too_coarse and not prefer_n128_for_l2:
+            if (
+                can_use_n256
+                and not is_n256_too_coarse
+                and not prefer_one_wave_n128
+                and not prefer_n128_for_l2
+            ):
                 # Square 64x64 warps without warp-spec keep 255 regs/thread (vs 232 with
                 # setmaxnreg) and avoid producer-warpgroup sync overhead on 3-stage TMA.
                 block_shape = (128, 256, block_k)
