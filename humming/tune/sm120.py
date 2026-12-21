@@ -20,6 +20,7 @@ class Sm120Heuristics(Sm89Heuristics):
         dtypes.float8e3m4,
     ]
     b4_allowed_dtypes: list[dtypes.DataType] = [dtypes.float4e2m1, dtypes.float4e0m3]
+    blockscale_dense_largeM_min_m: int = 128
 
     @staticmethod
     def _has_complete_warpgroups(config) -> bool:
@@ -791,10 +792,7 @@ class Sm120Heuristics(Sm89Heuristics):
     ) -> None:
         # Covers all SM120/SM121 block-scaled MMA families: W4A4 (NVFP4/MXFP4) and A8 (MXFP8/W4A8/W6A8).
         is_w4a4 = layer_config.a_dtype == dtypes.float4e2m1 and layer_config.b_dtype == dtypes.float4e2m1
-        # SM121 (unified memory) stays memory-bound through M=256 where Stream-K
-        # scratchpad traffic regresses, so start the large-M override at M >= 512.
-        min_shape_m = 512 if cls.sm_version == 121 else 128
-        if cls.sm_version not in (120, 121) or not is_mxmma or use_f16_accum or shape_m < min_shape_m:
+        if not is_mxmma or use_f16_accum or shape_m < cls.blockscale_dense_largeM_min_m:
             return
         if not (is_w4a4 or layer_config.a_dtype.num_bits == 8):
             return
@@ -824,9 +822,12 @@ class Sm120Heuristics(Sm89Heuristics):
         min_many_wave_util = 0.90 if is_long_k else 0.85
         many_waves_threshold = 10 if is_long_k else 6
 
-        def _should_disable_stream_k(num_tiles: int) -> bool:
+        def _wave_stats(num_tiles: int) -> tuple[int, float]:
             num_waves = math.ceil(num_tiles / num_sms)
-            wave_util = num_tiles / (num_waves * num_sms)
+            return num_waves, num_tiles / (num_waves * num_sms)
+
+        def _should_disable_stream_k(num_tiles: int) -> bool:
+            num_waves, wave_util = _wave_stats(num_tiles)
             # Single-wave grids pay Stream-K reduction overhead without hiding a tail wave.
             if num_waves == 1 and wave_util >= 0.75:
                 return True
@@ -834,68 +835,51 @@ class Sm120Heuristics(Sm89Heuristics):
                 return True
             return num_waves >= many_waves_threshold and wave_util >= min_many_wave_util
 
+        def _is_too_coarse(num_tiles: int) -> bool:
+            # Too few output tiles and too little K-work for Stream-K to saturate all SMs.
+            return num_tiles * 2 < num_sms and num_tiles * num_k_iters < num_sms * 24
+
         block_shape = (128, 128, block_k)
         warp_shape = (64, 32, block_k)
         use_warp_spec = True
         max_stages = 5
 
         if is_w4a4:
-            num_tiles_n256 = num_m_tiles * (shape_n // 256) if can_use_n256 else 0
-            # Too few output tiles and too little K-work for Stream-K to saturate all SMs.
-            is_n256_too_coarse = num_tiles_n256 * 2 < num_sms and num_tiles_n256 * num_k_iters < num_sms * 24
-
-            # If 128x256 would fall back to Stream-K, prefer 128x128 when it fills
-            # a single wave cleanly (>= 75% SMs) or fills L2-heavy waves cleanly.
-            weight_bytes = layer_config.weight_nbytes
-            n128_wave_util = num_tiles_n128 / (math.ceil(num_tiles_n128 / num_sms) * num_sms)
-            prefer_one_wave_n128 = (
-                can_use_n256 and num_tiles_n128 <= num_sms and num_tiles_n128 >= num_sms * 0.75
-            )
-            prefer_n128_for_l2 = (
-                can_use_n256
-                and not is_n256_too_coarse
-                and not _should_disable_stream_k(num_tiles_n256)
-                and num_m_tiles >= 4
-                and weight_bytes * 2 > current_device.l2_cache_size
-                and n128_wave_util >= 0.93
-            )
-
-            if (
-                can_use_n256
-                and not is_n256_too_coarse
-                and not prefer_one_wave_n128
-                and not prefer_n128_for_l2
-            ):
-                # Square 64x64 warps without warp-spec keep 255 regs/thread (vs 232 with
-                # setmaxnreg) and avoid producer-warpgroup sync overhead on 3-stage TMA.
-                block_shape = (128, 256, block_k)
-                warp_shape = (64, 64, block_k)
-                use_warp_spec = False
-                max_stages = 3
-            elif not can_use_n256 and shape_m >= 256:
-                num_tiles_m256 = math.ceil(shape_m / 256) * (shape_n // 128)
-                is_m256_too_coarse = (
-                    num_tiles_m256 * 2 < num_sms and num_tiles_m256 * num_k_iters < num_sms * 24
+            if can_use_n256:
+                num_tiles_n256 = num_m_tiles * (shape_n // 256)
+                is_n256_too_coarse = _is_too_coarse(num_tiles_n256)
+                # If 128x256 would fall back to Stream-K, prefer 128x128 when it fills
+                # a single wave cleanly (>= 75% SMs) or fills L2-heavy waves cleanly.
+                _, n128_wave_util = _wave_stats(num_tiles_n128)
+                prefer_one_wave_n128 = num_tiles_n128 <= num_sms and num_tiles_n128 >= num_sms * 0.75
+                prefer_n128_for_l2 = (
+                    not is_n256_too_coarse
+                    and not _should_disable_stream_k(num_tiles_n256)
+                    and num_m_tiles >= 4
+                    and layer_config.weight_nbytes * 2 > current_device.l2_cache_size
+                    and n128_wave_util >= 0.93
                 )
-                if not is_m256_too_coarse:
+                if not is_n256_too_coarse and not prefer_one_wave_n128 and not prefer_n128_for_l2:
+                    # Square 64x64 warps without warp-spec keep 255 regs/thread (vs 232 with
+                    # setmaxnreg) and avoid producer-warpgroup sync overhead on 3-stage TMA.
+                    block_shape = (128, 256, block_k)
+                    warp_shape = (64, 64, block_k)
+                    use_warp_spec = False
+                    max_stages = 3
+            elif shape_m >= 256:
+                num_tiles_m256 = math.ceil(shape_m / 256) * (shape_n // 128)
+                if not _is_too_coarse(num_tiles_m256):
                     block_shape = (256, 128, block_k)
                     warp_shape = (64, 64, block_k)
                     use_warp_spec = False
                     max_stages = 3
-        else:
+        elif can_use_n256 and shape_m >= 2048:
             # A8 MXMMA (MXFP8 / W4A8 / W6A8): prefer 5-stage 128x128 unless 112x256
             # fills multiple waves cleanly without Stream-K (high M with wide N).
-            num_tiles_112x256 = math.ceil(shape_m / 112) * (shape_n // 256) if can_use_n256 else 0
-            if (
-                can_use_n256
-                and shape_m >= 2048
-                and num_tiles_112x256 >= num_sms
-                and _should_disable_stream_k(num_tiles_112x256)
-            ):
+            num_tiles_112x256 = math.ceil(shape_m / 112) * (shape_n // 256)
+            if num_tiles_112x256 >= num_sms and _should_disable_stream_k(num_tiles_112x256):
                 block_shape = (112, 256, block_k)
                 warp_shape = (112, 32, block_k)
-                use_warp_spec = True
-                max_stages = 5
 
         block_m, block_n, _ = block_shape
         num_blocks_m = math.ceil(shape_m / block_m)

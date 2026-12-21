@@ -206,7 +206,7 @@ def test_raster_group_m_for_config_counts_block_scales(monkeypatch):
 
     monkeypatch.setattr(DeviceInfo, "sm_count", property(lambda self: 188))
     monkeypatch.setattr(DeviceInfo, "l2_cache_size", property(lambda self: 128 * 1024 * 1024))
-    # 34816x5120 NVFP4 has 89.1 MB raw weights (<= 0.7 * 128 MB = 89.6 MB), but
-    # 100.3 MB including FP8 group-16 scales (> 89.6 MB), so L2 rasterization activates.
+    # 34816x5120 NVFP4 has 85.0 MiB raw weights (<= 0.7 * 128 MiB = 89.6 MiB), but
+    # 95.6 MiB including FP8 group-16 scales (> 89.6 MiB), so L2 rasterization activates.
     lc = _make_blockscale_layer_config(34816, 5120)
     assert raster_group_m_for_config(lc, (128, 256, 128)) > 1
