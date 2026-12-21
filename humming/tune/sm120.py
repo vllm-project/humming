@@ -789,24 +789,25 @@ class Sm120Heuristics(Sm89Heuristics):
         use_f16_accum: bool,
         use_m_major_input_scale: bool,
     ) -> None:
-        is_native_fp4 = (
-            layer_config.a_dtype == dtypes.float4e2m1 and layer_config.b_dtype == dtypes.float4e2m1
-        )
-        is_mixed_mx = layer_config.a_dtype.num_bits == 8 and layer_config.b_dtype.num_bits < 8
+        is_w4a4 = layer_config.a_dtype == dtypes.float4e2m1 and layer_config.b_dtype == dtypes.float4e2m1
+        is_w4_w6_a8 = layer_config.a_dtype.num_bits == 8 and layer_config.b_dtype.num_bits < 8
+        # SM120 FP32-accum MXMMA prefill only: SM121's unified memory regresses under
+        # Stream-K at M=256, and M < 128 stays on the decode heuristics.
         if cls.sm_version != 120 or not is_mxmma or use_f16_accum or shape_m < 128:
             return
-        if not (is_native_fp4 or is_mixed_mx):
+        if not (is_w4a4 or is_w4_w6_a8):
             return
 
         shape_n = layer_config.shape_n
         shape_k = layer_config.shape_k
         block_k = 512 // layer_config.a_dtype.num_bits
+        # Short K needs smaller tiles to fill SMs; require clean tile alignment on K and N.
         if shape_k <= 1024 or shape_k % block_k != 0 or shape_n % 128 != 0:
             return
 
         num_sms = current_device.sm_count
-        k_iters = shape_k // block_k
-        m_tiles = math.ceil(shape_m / 128)
+        num_k_iters = shape_k // block_k
+        num_m_tiles = math.ceil(shape_m / 128)
         can_use_n256 = shape_n % 256 == 0
 
         is_long_k = shape_k > 8192
@@ -814,9 +815,10 @@ class Sm120Heuristics(Sm89Heuristics):
         min_many_wave_util = 0.90 if is_long_k else 0.85
         many_waves_threshold = 10 if is_long_k else 6
 
-        def _is_dp_friendly(num_tiles: int) -> bool:
+        def _prefers_data_parallel(num_tiles: int) -> bool:
             num_waves = math.ceil(num_tiles / num_sms)
             wave_util = num_tiles / (num_waves * num_sms)
+            # Single-wave grids pay Stream-K reduction overhead without hiding a tail wave.
             if not is_long_k and num_waves == 1 and wave_util >= 0.85:
                 return True
             if wave_util >= min_dp_util:
@@ -828,34 +830,38 @@ class Sm120Heuristics(Sm89Heuristics):
         use_warp_spec = True
         max_stages = 5
 
-        if is_native_fp4:
-            tiles_n256 = m_tiles * (shape_n // 256) if can_use_n256 else 0
-            is_n256_sparse = tiles_n256 * 2 < num_sms and tiles_n256 * k_iters < num_sms * 24
+        if is_w4a4:
+            num_tiles_n256 = num_m_tiles * (shape_n // 256) if can_use_n256 else 0
+            # Too few output tiles and too little K-work for Stream-K to saturate all SMs.
+            is_n256_too_coarse = num_tiles_n256 * 2 < num_sms and num_tiles_n256 * num_k_iters < num_sms * 24
 
             # If 128x256 would fall back to Stream-K on L2-heavy weights, prefer 128x128
             # when it fills data-parallel waves cleanly so L2 rasterization stays active.
             weight_bytes = shape_n * shape_k * layer_config.b_dtype.num_bits // 8
-            tiles_n128 = m_tiles * (shape_n // 128)
-            n128_wave_util = tiles_n128 / (math.ceil(tiles_n128 / num_sms) * num_sms)
-            prefer_l2_n128 = (
+            num_tiles_n128 = num_m_tiles * (shape_n // 128)
+            n128_wave_util = num_tiles_n128 / (math.ceil(num_tiles_n128 / num_sms) * num_sms)
+            prefer_n128_for_l2 = (
                 can_use_n256
-                and not is_n256_sparse
-                and not _is_dp_friendly(tiles_n256)
-                and m_tiles >= 4
+                and not is_n256_too_coarse
+                and not _prefers_data_parallel(num_tiles_n256)
+                and num_m_tiles >= 4
                 and weight_bytes * 2 > current_device.l2_cache_size
                 and n128_wave_util >= 0.93
             )
 
-            if can_use_n256 and not is_n256_sparse and not prefer_l2_n128:
-                # Square 64x64 warps without warp-spec keep 255 regs/thread and fit 3 stages.
+            if can_use_n256 and not is_n256_too_coarse and not prefer_n128_for_l2:
+                # Square 64x64 warps without warp-spec keep 255 regs/thread (vs 232 with
+                # setmaxnreg) and avoid producer-warpgroup sync overhead on 3-stage TMA.
                 block_shape = (128, 256, block_k)
                 warp_shape = (64, 64, block_k)
                 use_warp_spec = False
                 max_stages = 3
             elif not can_use_n256 and shape_m >= 256:
-                tiles_m256 = math.ceil(shape_m / 256) * (shape_n // 128)
-                is_m256_sparse = tiles_m256 * 2 < num_sms and tiles_m256 * k_iters < num_sms * 24
-                if not is_m256_sparse:
+                num_tiles_m256 = math.ceil(shape_m / 256) * (shape_n // 128)
+                is_m256_too_coarse = (
+                    num_tiles_m256 * 2 < num_sms and num_tiles_m256 * num_k_iters < num_sms * 24
+                )
+                if not is_m256_too_coarse:
                     block_shape = (256, 128, block_k)
                     warp_shape = (64, 64, block_k)
                     use_warp_spec = False
@@ -863,8 +869,8 @@ class Sm120Heuristics(Sm89Heuristics):
         else:
             # Mixed MX (W4A8 / W6A8): prefer 5-stage 128x128 unless 112x256 fills
             # many data-parallel waves cleanly (high M with wide N).
-            tiles_wide = math.ceil(shape_m / 112) * (shape_n // 256) if can_use_n256 else 0
-            if can_use_n256 and shape_m >= 2048 and _is_dp_friendly(tiles_wide):
+            num_tiles_112x256 = math.ceil(shape_m / 112) * (shape_n // 256) if can_use_n256 else 0
+            if can_use_n256 and shape_m >= 2048 and _prefers_data_parallel(num_tiles_112x256):
                 block_shape = (112, 256, block_k)
                 warp_shape = (112, 32, block_k)
                 use_warp_spec = True
@@ -877,7 +883,7 @@ class Sm120Heuristics(Sm89Heuristics):
 
         # Prefer data-parallel with L2 rasterization once tail-wave loss is smaller
         # than Stream-K's reduction overhead; longer K amortizes Stream-K better.
-        use_stream_k = not _is_dp_friendly(num_output_tiles)
+        use_stream_k = not _prefers_data_parallel(num_output_tiles)
 
         candidate = config | {
             "block_shape": block_shape,
@@ -889,9 +895,11 @@ class Sm120Heuristics(Sm89Heuristics):
             "smem_reuse_mode": "all_stages",
             "output_chunk_rows": 0,
         }
+        # Drop per-operand TMA overrides and stale Stream-K SM caps from base heuristics.
         for key in [key for key in candidate if key.startswith("use_tma_")]:
             candidate.pop(key)
         candidate.pop("num_sms", None)
+        # Group M-tiles for L2 weight reuse on data-parallel grids (Stream-K uses its own).
         if not use_stream_k and num_blocks_m >= 2 and num_blocks_n >= 4:
             if num_blocks_m >= 16:
                 candidate["raster_group_m"] = 8
@@ -906,7 +914,7 @@ class Sm120Heuristics(Sm89Heuristics):
             return
 
         fitted_stages = None
-        for num_stages in range(min(max_stages, max(2, k_iters)), 1, -1):
+        for num_stages in range(min(max_stages, max(2, num_k_iters)), 1, -1):
             smem = estimate_smem_size_layer(
                 layer_config,
                 block_shape,
