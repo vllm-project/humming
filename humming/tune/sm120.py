@@ -793,7 +793,7 @@ class Sm120Heuristics(Sm89Heuristics):
             layer_config.a_dtype == dtypes.float4e2m1 and layer_config.b_dtype == dtypes.float4e2m1
         )
         is_mixed_mx = layer_config.a_dtype.num_bits == 8 and layer_config.b_dtype.num_bits < 8
-        if cls.sm_version != 120 or not is_mxmma or use_f16_accum or shape_m < 112:
+        if cls.sm_version != 120 or not is_mxmma or use_f16_accum or shape_m < 128:
             return
         if not (is_native_fp4 or is_mixed_mx):
             return
@@ -850,7 +850,7 @@ class Sm120Heuristics(Sm89Heuristics):
                 warp_shape = (64, 64, block_k)
                 use_warp_spec = False
                 max_stages = 3
-            elif not can_use_n256 and shape_m >= 256 and m_tiles >= 2:
+            elif not can_use_n256 and shape_m >= 256:
                 tiles_m256 = math.ceil(shape_m / 256) * (shape_n // 128)
                 is_m256_sparse = tiles_m256 * 2 < num_sms and tiles_m256 * k_iters < num_sms * 24
                 if not is_m256_sparse:
