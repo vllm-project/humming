@@ -192,11 +192,21 @@ def test_sm120_blockscale_dense_boundaries(monkeypatch):
     # SM121 skips M < 512 (memory-bound on unified memory) and activates for M >= 512.
     monkeypatch.setattr(DeviceInfo, "sm_version", property(lambda self: 121))
     monkeypatch.setattr(DeviceInfo, "sm_count", property(lambda self: 48))
+    monkeypatch.setattr(DeviceInfo, "memory_bandwidth_gbps", property(lambda self: 273.0))
+    monkeypatch.setattr(DeviceInfo, "l2_cache_size", property(lambda self: 24 * 1024 * 1024))
     lc_sm121 = _make_blockscale_layer_config(4096, 4096, sm_version=121)
     cfg_sm121_m256 = Sm121Heuristics.get_config(lc_sm121, shape_m=256, gemm_type=GemmType.DENSE)
     cfg_sm121_m4096 = Sm121Heuristics.get_config(lc_sm121, shape_m=4096, gemm_type=GemmType.DENSE)
     assert cfg_sm121_m256["block_shape"] != cfg_sm121_m4096["block_shape"]
     assert cfg_sm121_m4096["num_stages"] >= 3
+
+    # Narrow odd-N at odd M on high-SM GPU must keep M-fitted base tile (not 256x128 with idle SMs).
+    monkeypatch.setattr(DeviceInfo, "sm_version", property(lambda self: 120))
+    monkeypatch.setattr(DeviceInfo, "sm_count", property(lambda self: 188))
+    monkeypatch.setattr(DeviceInfo, "memory_bandwidth_gbps", property(lambda self: 1792.0))
+    lc_odd_n = _make_blockscale_layer_config(1408, 4096)
+    cfg_odd_m = Sm120Heuristics.get_config(lc_odd_n, shape_m=192, gemm_type=GemmType.DENSE)
+    assert cfg_odd_m["block_shape"][0] <= 192
 
 
 def test_raster_group_m_for_config_counts_block_scales(monkeypatch):

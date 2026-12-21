@@ -805,30 +805,31 @@ class Sm120Heuristics(Sm89Heuristics):
         num_n_tiles = math.ceil(shape_n / bn)
         num_tiles = num_m_tiles * num_n_tiles
         num_k_iters = math.ceil(shape_k / bk)
-        resident_ctas = num_sms * cand.num_ctas_per_sm
+        effective_ctas_per_sm = min(cand.num_ctas_per_sm, max(analysis.thread_smem_cta_limit, 1))
+        resident_ctas = num_sms * effective_ctas_per_sm
 
         # Effective CTA slots unify M-padding (num_m_tiles * bm / shape_m) and wave quantization.
         if cand.use_stream_k:
-            # scheduler.cuh runs complete waves data-parallel and splits only the remainder
-            # (merging one wave when remainder is small), so charge Stream-K overhead only
-            # to the split portion.
+            # Mirror scheduler.cuh:110-132: run complete waves data-parallel, merge one
+            # preceding wave only when rem * 10 <= resident_ctas, and bound slices by
+            # kMaxSlices = 10 and kMinSliceIters = max(min(K, 2), ceil((K - 1) / 9)).
             full_waves, rem = divmod(num_tiles, resident_ctas)
             if rem == 0:
                 dp_tiles, sk_tiles = num_tiles, 0
             elif full_waves >= 1:
-                dp_tiles = (full_waves - 1) * resident_ctas
-                sk_tiles = num_tiles - dp_tiles
+                sk_tiles = rem + resident_ctas if rem * 10 <= resident_ctas else rem
+                dp_tiles = num_tiles - sk_tiles
             else:
                 dp_tiles, sk_tiles = 0, num_tiles
 
             if sk_tiles == 0:
                 effective_tiles = float(dp_tiles)
             else:
-                # scheduler.cuh caps Stream-K splits at 10 slices per tile; when
-                # sk_tiles * 10 < resident_ctas, the remaining SMs sit idle.
-                active_ctas = min(resident_ctas, sk_tiles * 10)
+                sk_total_k = sk_tiles * num_k_iters
+                min_slice_iters = max(min(num_k_iters, 2), math.ceil(max(num_k_iters - 1, 0) / 9))
+                sk_k_per_cta = max(math.ceil(sk_total_k / resident_ctas), min_slice_iters)
+                active_ctas = min(resident_ctas, math.ceil(sk_total_k / sk_k_per_cta))
                 idle_scale = resident_ctas / max(active_ctas, 1)
-                sk_k_per_cta = math.ceil((sk_tiles * num_k_iters) / max(active_ctas, 1))
                 sk_overhead = 1.0 + 1.5 / max(sk_k_per_cta, 1)
                 l2_sk_penalty = 1.02 if layer_config.weight_nbytes > 0.7 * l2_bytes else 1.0
                 effective_tiles = dp_tiles + sk_tiles * sk_overhead * l2_sk_penalty * idle_scale
@@ -850,7 +851,7 @@ class Sm120Heuristics(Sm89Heuristics):
         else:
             stage_eff = 1.00
 
-        total_threads_per_sm = max(analysis.num_threads * cand.num_ctas_per_sm, 1)
+        total_threads_per_sm = max(analysis.num_threads * effective_ctas_per_sm, 1)
         regs_per_thread = min(255, current_device.max_registers_per_sm // total_threads_per_sm)
         acc_regs = (cand.warp_shape[0] * cand.warp_shape[1]) // 32
         reg_eff = 0.78 if (regs_per_thread - acc_regs) < 52 else 1.00
