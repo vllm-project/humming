@@ -145,21 +145,21 @@ def test_sm120_blockscale_dense_largeM_scales_with_sms(monkeypatch):
     assert cfg_m4096["use_warp_spec"] is False
     assert cfg_m4096["num_stages"] == 3
     assert cfg_m4096["use_stream_k"] is False
-    assert cfg_m4096["raster_group_m"] >= 4
+    assert "raster_group_m" not in cfg_m4096
 
-    # 5120x5120 M=512 has 160 128x128 tiles on 188 SMs (85.1% single-wave util) -> data-parallel.
+    # 5120x5120 M=512 has 160 128x128 tiles on 188 SMs (85.1% single-wave util) -> no Stream-K.
     lc_5120 = _make_blockscale_layer_config(5120, 5120)
     cfg_5120_m512 = Sm120Heuristics.get_config(lc_5120, shape_m=512, gemm_type=GemmType.DENSE)
     assert cfg_5120_m512["block_shape"] == (128, 128, 128)
     assert cfg_5120_m512["use_stream_k"] is False
 
     # L2-heavy weights at M=512: 128x256 has 79.4% wave util on 188 SMs, while
-    # 128x128 has 95.3% data-parallel wave util and preserves L2 rasterization.
+    # 128x128 has 95.3% wave util without Stream-K so L2 rasterization stays active.
     lc_heavy = _make_blockscale_layer_config(28672, 8192)
     cfg_heavy = Sm120Heuristics.get_config(lc_heavy, shape_m=512, gemm_type=GemmType.DENSE)
     assert cfg_heavy["block_shape"] == (128, 128, 128)
     assert cfg_heavy["use_stream_k"] is False
-    assert cfg_heavy["raster_group_m"] == 4
+    assert "raster_group_m" not in cfg_heavy
 
     # On a 34-SM GPU, M=256 already fills a wave with 128x256 (32/34 = 94.1%).
     monkeypatch.setattr(DeviceInfo, "sm_count", property(lambda self: 34))
@@ -170,7 +170,7 @@ def test_sm120_blockscale_dense_largeM_scales_with_sms(monkeypatch):
     assert cfg_small_gpu["warp_shape"] == (64, 64, 128)
     assert cfg_small_gpu["use_warp_spec"] is False
     assert cfg_small_gpu["use_stream_k"] is False
-    assert cfg_small_gpu["raster_group_m"] == 2
+    assert "raster_group_m" not in cfg_small_gpu
 
     # N % 256 != 0 (but % 128 == 0) falls back to 256x128 with square 64x64 warps.
     lc_odd_n = _make_blockscale_layer_config(1408, 4096)
@@ -195,24 +195,22 @@ def test_sm120_blockscale_dense_mx_families(monkeypatch):
     assert cfg_mxfp4["num_stages"] == 3
     assert cfg_mxfp4["use_stream_k"] is False
 
-    # Mixed MX (MXFP4xMXFP8 and MXFP6xMXFP8) uses 5-stage 128x128x64 for mid-M /
-    # sparse grids and 112x256x64 data-parallel with L2 rasterization at large M.
-    for b_dtype in (dtypes.float4e2m1, dtypes.float6e2m3):
-        lc_mixed = _make_blockscale_layer_config(
-            17408, 5120, dtypes.float8e4m3, b_dtype, dtypes.float8e8m0, 32
-        )
-        cfg_mid = Sm120Heuristics.get_config(lc_mixed, shape_m=512, gemm_type=GemmType.DENSE)
+    # A8 MXMMA (MXFP8, MXFP4xMXFP8, MXFP6xMXFP8) uses 5-stage 128x128x64 for mid-M /
+    # sparse grids and 112x256x64 without Stream-K at large M.
+    for b_dtype in (dtypes.float8e4m3, dtypes.float4e2m1, dtypes.float6e2m3):
+        lc_a8 = _make_blockscale_layer_config(17408, 5120, dtypes.float8e4m3, b_dtype, dtypes.float8e8m0, 32)
+        cfg_mid = Sm120Heuristics.get_config(lc_a8, shape_m=512, gemm_type=GemmType.DENSE)
         assert cfg_mid["block_shape"] == (128, 128, 64)
         assert cfg_mid["warp_shape"] == (64, 32, 64)
         assert cfg_mid["num_stages"] == 5
         assert cfg_mid["use_stream_k"] is False
-        assert cfg_mid["raster_group_m"] == 4
+        assert "raster_group_m" not in cfg_mid
 
-        cfg_large = Sm120Heuristics.get_config(lc_mixed, shape_m=4096, gemm_type=GemmType.DENSE)
+        cfg_large = Sm120Heuristics.get_config(lc_a8, shape_m=4096, gemm_type=GemmType.DENSE)
         assert cfg_large["block_shape"] == (112, 256, 64)
         assert cfg_large["use_stream_k"] is False
-        assert cfg_large["raster_group_m"] == 8
-        assert get_register_budget_error(lc_mixed, create_tuning_config(cfg_large)) is None
+        assert "raster_group_m" not in cfg_large
+        assert get_register_budget_error(lc_a8, create_tuning_config(cfg_large)) is None
 
 
 @pytest.mark.parametrize("use_m_major_input_scale", [False, True])
@@ -222,10 +220,11 @@ def test_sm120_blockscale_dense_mx_families(monkeypatch):
     [
         (dtypes.float4e2m1, dtypes.float4e2m1, dtypes.float8e4m3, 16),
         (dtypes.float4e2m1, dtypes.float4e2m1, dtypes.float8e8m0, 32),
+        (dtypes.float8e4m3, dtypes.float8e4m3, dtypes.float8e8m0, 32),
         (dtypes.float8e4m3, dtypes.float4e2m1, dtypes.float8e8m0, 32),
         (dtypes.float8e4m3, dtypes.float6e2m3, dtypes.float8e8m0, 32),
     ],
-    ids=["nvfp4", "mxfp4", "w4a8_mx", "w6a8_mx"],
+    ids=["nvfp4", "mxfp4", "mxfp8", "w4a8_mx", "w6a8_mx"],
 )
 @pytest.mark.parametrize(("shape_n", "shape_k"), [(4096, 4096), (1408, 4096), (17408, 5120)])
 def test_sm120_blockscale_dense_configs_fit_resource_budgets(
@@ -278,13 +277,6 @@ def test_sm120_blockscale_dense_exclusions(monkeypatch):
     lc_short_k = _make_blockscale_layer_config(4096, 512)
     cfg_short_k = Sm120Heuristics.get_config(lc_short_k, shape_m=128, gemm_type=GemmType.DENSE)
     assert cfg_short_k["block_shape"][1] == 64
-
-    # MXFP8 (W8A8) is excluded from the prefill override.
-    lc_mxfp8 = _make_blockscale_layer_config(
-        4096, 4096, dtypes.float8e4m3, dtypes.float8e4m3, dtypes.float8e8m0, 32
-    )
-    cfg_mxfp8 = Sm120Heuristics.get_config(lc_mxfp8, shape_m=4096, gemm_type=GemmType.DENSE)
-    assert cfg_mxfp8["block_shape"] == (256, 128, 64)
 
     # Batch-invariant mode and FP16 accumulation are excluded.
     lc_square = _make_blockscale_layer_config(4096, 4096)
