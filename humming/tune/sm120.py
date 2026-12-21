@@ -789,11 +789,12 @@ class Sm120Heuristics(Sm89Heuristics):
         use_f16_accum: bool,
         use_m_major_input_scale: bool,
     ) -> None:
-        # Covers all SM120 block-scaled MMA families: W4A4 (NVFP4/MXFP4) and A8 (MXFP8/W4A8/W6A8).
+        # Covers all SM120/SM121 block-scaled MMA families: W4A4 (NVFP4/MXFP4) and A8 (MXFP8/W4A8/W6A8).
         is_w4a4 = layer_config.a_dtype == dtypes.float4e2m1 and layer_config.b_dtype == dtypes.float4e2m1
-        # SM120 FP32-accum MXMMA large-M only: SM121's unified memory regresses under
-        # Stream-K at M=256, and M < 128 stays on the small-M/decode heuristics.
-        if cls.sm_version != 120 or not is_mxmma or use_f16_accum or shape_m < 128:
+        # SM121 (unified memory) stays memory-bound through M=256 where Stream-K
+        # scratchpad traffic regresses, so start the large-M override at M >= 512.
+        min_shape_m = 512 if cls.sm_version == 121 else 128
+        if cls.sm_version not in (120, 121) or not is_mxmma or use_f16_accum or shape_m < min_shape_m:
             return
         if not (is_w4a4 or layer_config.a_dtype.num_bits == 8):
             return

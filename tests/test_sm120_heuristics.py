@@ -291,8 +291,15 @@ def test_sm120_blockscale_dense_exclusions(monkeypatch):
     )
     assert cfg_f16["block_shape"] != (128, 256, 128)
 
-    # SM121 is excluded.
+    # SM121 skips M < 512 (memory-bound on unified memory) and enables the override for M >= 512.
     monkeypatch.setattr(DeviceInfo, "sm_version", property(lambda self: 121))
+    monkeypatch.setattr(DeviceInfo, "sm_count", property(lambda self: 48))
     lc_sm121 = _make_blockscale_layer_config(4096, 4096, sm_version=121)
-    cfg_sm121 = Sm121Heuristics.get_config(lc_sm121, shape_m=4096, gemm_type=GemmType.DENSE)
-    assert cfg_sm121["block_shape"] == (256, 128, 128)
+    cfg_sm121_m256 = Sm121Heuristics.get_config(lc_sm121, shape_m=256, gemm_type=GemmType.DENSE)
+    assert cfg_sm121_m256["block_shape"] == (256, 128, 128)
+    cfg_sm121_m4096 = Sm121Heuristics.get_config(lc_sm121, shape_m=4096, gemm_type=GemmType.DENSE)
+    assert cfg_sm121_m4096["block_shape"] == (128, 256, 128)
+    assert cfg_sm121_m4096["warp_shape"] == (64, 64, 128)
+    assert cfg_sm121_m4096["use_warp_spec"] is False
+    assert cfg_sm121_m4096["num_stages"] == 3
+    assert cfg_sm121_m4096["use_stream_k"] is False
