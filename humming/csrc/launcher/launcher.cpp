@@ -1,6 +1,7 @@
 #define USE_CUDA 1
 
 #include <algorithm>
+#include <array>
 #include <atomic>
 #include <cstdint>
 #include <cuda.h>
@@ -26,10 +27,12 @@ struct RegisteredKernel {
   KernelData metadata;
 };
 
+using LoadedGemmKernel = LoadedKernel<KernelData>;
+
 static std::shared_mutex g_kernel_mutex;
 static std::unordered_map<std::string, std::tuple<int64_t, std::string>> g_path_ids;
 static std::unordered_map<int64_t, RegisteredKernel> g_registered_kernels;
-static std::unordered_map<CUcontext, std::unordered_map<int64_t, LoadedKernel>> g_loaded_kernels;
+static std::unordered_map<CUcontext, std::unordered_map<int64_t, LoadedGemmKernel>> g_loaded_kernels;
 
 inline int64_t find_kernel_configs_target_index(IntArrayRef &configs, int64_t shape_m) {
   size_t n = configs.size();
@@ -55,9 +58,10 @@ inline KernelData find_registered_kernel_data(int64_t kernel_id) {
   return it->second.metadata;
 }
 
-inline LoadedKernel get_or_load_kernel(int64_t kernel_id, CUcontext context) {
+inline LoadedGemmKernel get_or_load_kernel(int64_t kernel_id, CUcontext context) {
   std::shared_ptr<const MappedFile> cubin;
   std::string kernel_name;
+  KernelData metadata;
   {
     std::shared_lock lock(g_kernel_mutex);
     auto context_it = g_loaded_kernels.find(context);
@@ -70,13 +74,17 @@ inline LoadedKernel get_or_load_kernel(int64_t kernel_id, CUcontext context) {
     ASSERT_CHECK(registered_it != g_registered_kernels.end(), "kernel not registered.");
     cubin = registered_it->second.cubin;
     kernel_name = registered_it->second.kernel_name;
+    metadata = registered_it->second.metadata;
   }
 
-  LoadedKernel kernel = {};
+  LoadedGemmKernel kernel = {};
   check_curesult(cuModuleLoadData(&kernel.module, cubin->data()), "cuModuleLoadData");
   check_curesult(
       cuModuleGetFunction(&kernel.func, kernel.module, kernel_name.c_str()),
       "cuModuleGetFunction");
+  constexpr auto SMEM_SIZE_ATTR = CU_FUNC_ATTRIBUTE_MAX_DYNAMIC_SHARED_SIZE_BYTES;
+  check_curesult(cuFuncSetAttribute(kernel.func, SMEM_SIZE_ATTR, metadata.smem_size), "cuFuncSetAttribute");
+  kernel.metadata = metadata;
 
   std::unique_lock lock(g_kernel_mutex);
   auto &context_data = g_loaded_kernels[context];
@@ -85,27 +93,44 @@ inline LoadedKernel get_or_load_kernel(int64_t kernel_id, CUcontext context) {
   return it->second;
 }
 
-inline KernelData find_registered_kernel_data(IntArrayRef &configs, int64_t shape_m) {
-  int64_t index = find_kernel_configs_target_index(configs, shape_m);
-  int64_t kernel_id = configs[index];
-  return find_registered_kernel_data(kernel_id);
+inline KernelLaunchData find_kernel_launch_data(
+    IntArrayRef &configs, int64_t shape_m, int64_t top_k, int64_t valid_shape_m, CUcontext context) {
+  size_t n = configs.size();
+  ASSERT_CHECK(n >= 1, "configs must not be empty");
+  int64_t index = 0;
+  int64_t kernel_id = 0;
+  int64_t num_sms = 0;
+  {
+    std::shared_lock lock(g_kernel_mutex);
+    if (n > 2) {
+      int64_t target_m = valid_shape_m > 0 ? valid_shape_m : shape_m;
+      if (valid_shape_m <= 0 && top_k != 1) {
+        int64_t base_id = configs[find_kernel_configs_target_index(configs, 1)];
+        auto registered_it = g_registered_kernels.find(base_id);
+        ASSERT_CHECK(registered_it != g_registered_kernels.end(), "kernel not registered.");
+        if (registered_it->second.metadata.gemm_type_id == 1) target_m = shape_m * top_k;
+      }
+      index = find_kernel_configs_target_index(configs, target_m);
+    }
+    kernel_id = configs[index];
+    num_sms = n < 2 ? 0 : configs[index + 1];
+    auto context_it = g_loaded_kernels.find(context);
+    if (context_it != g_loaded_kernels.end()) {
+      auto kernel_it = context_it->second.find(kernel_id);
+      if (kernel_it != context_it->second.end()) {
+        return {kernel_it->second.metadata, kernel_it->second.func, num_sms};
+      }
+    }
+  }
+  LoadedGemmKernel kernel = get_or_load_kernel(kernel_id, context);
+  return {kernel.metadata, kernel.func, num_sms};
 }
-
-inline KernelLaunchData find_kernel_launch_data(IntArrayRef &configs, int64_t shape_m, CUcontext context) {
-  auto n = configs.size();
-  int64_t index = find_kernel_configs_target_index(configs, shape_m);
-  int64_t kernel_id = configs[index];
-  int64_t num_sms = n < 2 ? 0 : configs[index + 1];
-  KernelData metadata = find_registered_kernel_data(kernel_id);
-  LoadedKernel kernel = get_or_load_kernel(kernel_id, context);
-  KernelLaunchData kernel_launch_data = {metadata, kernel.func, num_sms};
-  return kernel_launch_data;
-};
 
 inline int64_t get_num_sms(int64_t num_sms, int64_t dev) {
   if (num_sms > 0) return num_sms;
-  static std::atomic<int64_t> cached_sms[64] = {};
-  if (dev >= 0 && dev < 64) {
+  constexpr int64_t MAX_CACHED_DEVS = 64;
+  static std::array<std::atomic<int64_t>, MAX_CACHED_DEVS> cached_sms{};
+  if (dev >= 0 && dev < MAX_CACHED_DEVS) {
     int64_t cached = cached_sms[dev].load(std::memory_order_relaxed);
     if (cached > 0) return cached;
   }
@@ -114,19 +139,19 @@ inline int64_t get_num_sms(int64_t num_sms, int64_t dev) {
   check_curesult(cuDeviceGet(&device, dev), "cuDeviceGet");
   char device_name[256];
   check_curesult(cuDeviceGetName(device_name, sizeof(device_name), device), "cuDeviceGetName");
-  int64_t result = 0;
+  int64_t resolved_sms = 0;
   if (std::string(device_name).find("ZW810E") != std::string::npos) {
-    result = 20;
+    resolved_sms = 20;
   } else {
     check_curesult(
         cuDeviceGetAttribute(&dev_sms, CU_DEVICE_ATTRIBUTE_MULTIPROCESSOR_COUNT, device),
         "cuDeviceGetAttribute");
-    result = static_cast<int64_t>(dev_sms);
+    resolved_sms = static_cast<int64_t>(dev_sms);
   }
-  if (dev >= 0 && dev < 64) {
-    cached_sms[dev].store(result, std::memory_order_relaxed);
+  if (dev >= 0 && dev < MAX_CACHED_DEVS) {
+    cached_sms[dev].store(resolved_sms, std::memory_order_relaxed);
   }
-  return result;
+  return resolved_sms;
 }
 
 inline uint32_t get_dp_max_ctas(
@@ -198,14 +223,9 @@ Tensor launch_kernel_impl(
   if (locks_.has_value() && locks_->numel() == 0) locks_.reset();
   int64_t dev = a.get_device();
   DeviceContextGuard context_guard(dev);
-  CUcontext context = get_current_context();
-  KernelData base_kernel_data = find_registered_kernel_data(configs, 1);
-
+  CUcontext context = context_guard.context();
   int64_t shape_m = a.size(0);
-  if (valid_shape_m <= 0) {
-    valid_shape_m = shape_m * (base_kernel_data.gemm_type_id == 1 ? top_k : 1);
-  }
-  KernelLaunchData kernel_launch_data = find_kernel_launch_data(configs, valid_shape_m, context);
+  KernelLaunchData kernel_launch_data = find_kernel_launch_data(configs, shape_m, top_k, valid_shape_m, context);
   KernelData &kernel_data = kernel_launch_data.metadata;
   int64_t &num_sms = kernel_launch_data.num_sms;
   Tensor c = may_make_tensor_c(c_, a, kernel_data, top_k);
@@ -218,8 +238,8 @@ Tensor launch_kernel_impl(
     if (dp_max_ctas < num_ctas) num_ctas = dp_max_ctas;
   }
   ASSERT_CHECK(num_ctas > 0, "not enough SMs for the requested CTA cluster");
-  Tensor tensor_map_buffer = make_tensor_map_buffer(a, kernel_data, num_ctas);
-  a = torch_contiguous(a);
+  std::optional<Tensor> tensor_map_buffer = make_tensor_map_buffer(a, kernel_data, num_ctas);
+  if (!a.is_contiguous()) a = torch_contiguous(a);
 
   if (should_check_tensor) {
     check_tensor_a(a, kernel_data, dev);
@@ -249,17 +269,17 @@ Tensor launch_kernel_impl(
   void *num_tokens_padded_ptr = num_tokens_padded_.has_value() ? num_tokens_padded_->data_ptr() : nullptr;
   void *expert_layout_ptr = expert_layout_.has_value() ? expert_layout_->data_ptr() : nullptr;
   void *locks_ptr = locks_.has_value() ? locks_->data_ptr() : nullptr;
-  void *tensor_map_buffer_ptr = tensor_map_buffer.data_ptr();
+  void *tensor_map_buffer_ptr = tensor_map_buffer.has_value() ? tensor_map_buffer->data_ptr() : nullptr;
 
-  auto tensor_map_a = make_tma_desc_a(a, kernel_data);
-  auto tensor_map_as = make_tma_desc_as(as_, kernel_data);
-  auto tensor_map_as2 = make_tma_desc_as2(as2_, kernel_data);
-  auto tensor_map_b = make_tma_desc_b(b, kernel_data);
-  auto tensor_map_c = make_tma_desc_c(c, kernel_data);
-  auto tensor_map_bs = make_tma_desc_bs(bs, kernel_data);
-  auto tensor_map_bzp = make_tma_desc_bzp(bzp_, kernel_data);
-  auto tensor_map_bias = make_tma_desc_bias(bias_, kernel_data);
-  auto tensor_map_bs2 = make_tma_desc_bs2(bs2_, kernel_data);
+  auto tensor_map_a = make_tma_desc_a(a, kernel_data, context);
+  auto tensor_map_as = make_tma_desc_as(as_, kernel_data, context);
+  auto tensor_map_as2 = make_tma_desc_as2(as2_, kernel_data, context);
+  auto tensor_map_b = make_tma_desc_b(b, kernel_data, context);
+  auto tensor_map_c = make_tma_desc_c(c, kernel_data, context);
+  auto tensor_map_bs = make_tma_desc_bs(bs, kernel_data, context);
+  auto tensor_map_bzp = make_tma_desc_bzp(bzp_, kernel_data, context);
+  auto tensor_map_bias = make_tma_desc_bias(bias_, kernel_data, context);
+  auto tensor_map_bs2 = make_tma_desc_bs2(bs2_, kernel_data, context);
   auto to_void_ptr = [&](void *ptr) { return ptr; };
   bool use_int64_expert_layout = false;
   if (expert_layout_.has_value()) {
@@ -322,8 +342,6 @@ Tensor launch_kernel_impl(
   config.hStream = get_current_cuda_stream(dev);
 
   CUfunction &func = kernel_launch_data.func;
-  constexpr auto SMEM_SIZE_ATTR = CU_FUNC_ATTRIBUTE_MAX_DYNAMIC_SHARED_SIZE_BYTES;
-  check_curesult(cuFuncSetAttribute(func, SMEM_SIZE_ATTR, kernel_data.smem_size), "cuFuncSetAttribute");
   check_curesult(cuLaunchKernelEx(&config, func, kernel_args, nullptr), "cuLaunchKernelEx");
 
   return c;
@@ -373,6 +391,7 @@ std::tuple<int64_t, std::string> register_kernel(const std::string &cubin_path) 
       reader.getUint32("OUTPUT_TILE_ROWS"),
       reader.getUint32("OUTPUT_TILE_COLUMNS"),
       reader.getUint32("NUM_STREAM_K_LOCKS_PER_TILE"),
+      reader.getUint32("STREAM_K_MERGE_DIVISOR"),
       reader.getUint32("MULTI_CAST_SIZE_A"),
       reader.getUint32("MULTI_CAST_SIZE_B"),
       reader.getUint32("GEMM_TYPE_ID"),
@@ -500,6 +519,9 @@ COMMON_TORCH_LIBRARY(humming, m) {
       "Tensor(b!)? group_scales, Tensor(c!)? token_scales, Tensor? expert_tokens, "
       "Tensor? scatter_idx, Tensor? num_valid_tokens) -> ()");
   m.def(
+      "launch_process_input.alloc(Tensor configs, Tensor inputs, Tensor? expert_tokens, "
+      "Tensor? scatter_idx, Tensor? num_valid_tokens) -> (Tensor, Tensor?, Tensor?)");
+  m.def(
       "launch_process_input.inplace(Tensor configs, Tensor(a!) inputs, "
       "Tensor? expert_tokens, Tensor? scatter_idx, Tensor? num_valid_tokens) -> ()");
 };
@@ -508,6 +530,7 @@ COMMON_TORCH_LIBRARY_IMPL(humming, CUDA, m) {
   m.impl("launch_kernel", COMMON_TORCH_BOX(&launch_kernel));
   m.impl("launch_process_input", COMMON_TORCH_BOX(&launch_process_input));
   m.impl("launch_process_input.inplace", COMMON_TORCH_BOX(&launch_process_input_inplace));
+  m.impl("launch_process_input.alloc", COMMON_TORCH_BOX(&launch_process_input_alloc));
   m.impl("launch_kernel.out", COMMON_TORCH_BOX(&launch_kernel_out));
 };
 

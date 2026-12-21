@@ -103,9 +103,9 @@ class CompressedTensorsWeightSchema(BaseWeightSchema):
         }
 
         if "pack" in self.format:
-            tensor_meta["weight_scale"]["extra_attrs"]["packed_dim"] = 1
+            tensor_meta[self.weight_key]["extra_attrs"]["packed_dim"] = 1
             packed_factor = weight_dtype.itemsize * 8 / self.num_bits
-            tensor_meta["weight_scale"]["extra_attrs"]["packed_factor"] = packed_factor
+            tensor_meta[self.weight_key]["extra_attrs"]["packed_factor"] = packed_factor
 
         if scale_type == "channel":
             tensor_meta["weight_scale"]["extra_attrs"]["output_dim"] = 0

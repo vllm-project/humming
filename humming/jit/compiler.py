@@ -89,7 +89,7 @@ class Compiler:
                 if cached_dir == dirname and now - cached_at < _CUH_MTIME_TTL_SECONDS:
                     return cached_snapshot
         data = {}
-        for filename in sorted(glob.glob(f"{dirname}/**/*.cuh", recursive=True)):
+        for filename in sorted(glob.glob(f"{glob.escape(dirname)}/**/*.cuh", recursive=True)):
             data[filename] = os.stat(filename).st_mtime
         snapshot = json.dumps(data, ensure_ascii=False)
         with _CUH_MTIME_LOCK:
@@ -648,8 +648,19 @@ class _NvrtcWorkerPool:
 
 _NVRTC_WORKER_POOL = _NvrtcWorkerPool()
 atexit.register(_NVRTC_WORKER_POOL.shutdown)
+
+
+def _reset_after_fork() -> None:
+    global _CUH_MTIME_LOCK, _FILE_HASH_LOCK, _NEXT_WORKER_ID_LOCK
+    # A vanished parent thread may have held any of these locks at fork.
+    _CUH_MTIME_LOCK = threading.Lock()
+    _FILE_HASH_LOCK = threading.Lock()
+    _NEXT_WORKER_ID_LOCK = threading.Lock()
+    _NVRTC_WORKER_POOL._reset_after_fork()
+
+
 if hasattr(os, "register_at_fork"):
-    os.register_at_fork(after_in_child=_NVRTC_WORKER_POOL._reset_after_fork)
+    os.register_at_fork(after_in_child=_reset_after_fork)
 
 
 class NVRTCCompiler(Compiler):

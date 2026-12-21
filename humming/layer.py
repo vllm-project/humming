@@ -6,7 +6,7 @@ from typing import Any
 
 import torch
 
-from humming import dtypes
+from humming import dtypes, ops
 from humming.config import GemmType, LayerConfig
 from humming.device import current_device
 from humming.forward import humming_forward, may_process_input, may_quant_input
@@ -389,8 +389,8 @@ class HummingLayer(torch.nn.Module):
 
         # Stream-K synchronization state must not be shared between layers:
         # separate layers may execute concurrently on different CUDA streams.
-        num_locks = max(4096, current_device.sm_count * 64)
-        locks = torch.zeros((num_locks,), dtype=torch.int32, device=torch.cuda.current_device())
+        device = torch.cuda.current_device()
+        locks = torch.zeros((ops.get_stream_k_locks_numel(device),), dtype=torch.int32, device=device)
         self.register_buffer("locks", locks)
 
     @property

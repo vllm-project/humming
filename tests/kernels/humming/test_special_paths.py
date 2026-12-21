@@ -1,12 +1,15 @@
+import re
+
 import pytest
 import torch
 from torch._dynamo.testing import CompileCounterWithBackend
 
-from humming import dtypes
+from humming import dtypes, ops
 from humming.config import ComputeConfig, GemmType, LayerConfig, MmaType, WeightScale2Type
 from humming.config.mma import get_default_mma_type
 from humming.device import current_device
 from humming.forward import humming_forward
+from humming.kernel.humming import HummingKernel
 from humming.testing import (
     KernelTestCase,
     KernelTestRunner,
@@ -14,6 +17,7 @@ from humming.testing import (
     skip_if_unsupported,
 )
 from humming.testing.data import generate_random_tensor
+from humming.tune import get_heuristics_config
 
 SHAPE_N = 1024
 SHAPE_K = 1024
@@ -440,3 +444,66 @@ def test_tree_k_partial_reduction(monkeypatch):
     )
     results = KernelTestRunner(case).run((16,))
     assert_kernel_test_shape_coverage(results, (16,))
+
+
+@pytest.mark.parametrize("tail_blocks", [1, 5])
+def test_stream_k_locks_bound(tail_blocks):
+    """Launch exactly at the lock bound and check the kernel stays in it and resets it."""
+    num_sms = 10
+
+    def make_layer(shape_n):
+        return LayerConfig(
+            shape_n=shape_n,
+            shape_k=1024,
+            a_dtype=dtypes.bfloat16,
+            b_dtype=dtypes.float4e2m1,
+            c_dtype=dtypes.bfloat16,
+            bs_dtype=dtypes.float8e8m0,
+            weight_scale_group_size=32,
+        )
+
+    tuning = get_heuristics_config(make_layer(1024), shape_m=16)
+    tuning.update(
+        num_sms=num_sms, num_ctas_per_sm=1, use_stream_k=True, multi_cast_size_a=1, multi_cast_size_b=1
+    )
+    if tuning.get("umma_cta_group_size", 1) != 1:
+        pytest.skip("needs single-CTA clusters")
+    # One wave of Stream-K blocks plus a tail of `tail_blocks`, which decides wave merging.
+    layer = make_layer(tuning["block_shape"][1] * (num_sms + tail_blocks))
+    compute = ComputeConfig(gemm_type=GemmType.DENSE)
+    runner = KernelTestRunner(
+        KernelTestCase(
+            name="stream-k-locks",
+            layer_config=layer,
+            compute_config=compute,
+            seed=2026,
+            weight_std_scale=256**-0.5,
+        )
+    )
+    device = torch.device("cuda", torch.cuda.current_device())
+    kernel = HummingKernel.prepare_kernels(layer.to_str(), compute.to_str(), tuning, device=device)
+    inputs = torch.randn(16, layer.shape_k, device=device, dtype=torch.bfloat16)
+
+    def launch(locks):
+        outputs = torch.empty(16, layer.shape_n, device=device, dtype=torch.bfloat16)
+        return ops.launch_kernel(
+            configs=kernel, inputs=inputs, outputs=outputs, locks=locks, **runner.kernel_tensors
+        )
+
+    with pytest.raises(RuntimeError, match="locks requires at least") as error:
+        launch(torch.zeros(1, device=device, dtype=torch.int32))
+    required = int(re.search(r"at least (\d+)", str(error.value)).group(1))
+    assert required <= ops.get_stream_k_locks_numel(device)
+    if current_device.sm_version == 90:
+        # SM90 merges only tails of at most a tenth of a wave.
+        assert required % (num_sms + num_sms // 10) == 0
+
+    sentinel = 7
+    locks = torch.full((required + 64,), sentinel, device=device, dtype=torch.int32)
+    locks[:required] = 0
+    outputs = launch(locks[:required])
+    torch.cuda.synchronize()
+    assert not locks[:required].any()
+    assert (locks[required:] == sentinel).all()
+    reference = runner._matmul_reference(inputs.float(), runner.weight_ref, runner.bias_ref).to(outputs.dtype)
+    torch.testing.assert_close(outputs, reference, rtol=2e-2, atol=2e-2)

@@ -1,4 +1,5 @@
 import importlib.util
+import multiprocessing
 import os
 import shutil
 import subprocess
@@ -79,6 +80,69 @@ def test_compiler_publishes_cache_while_holding_lock(tmp_path, monkeypatch):
     assert not list(cache_dir.rglob("kernel_tmp.cubin"))
 
 
+@pytest.mark.parametrize(
+    "install_name,sibling_name",
+    (
+        pytest.param("installed", "installed other", id="plain"),
+        pytest.param("installed [v1]", "installed v", id="brackets"),
+        pytest.param("outer[1]/installed", "outer1/installed", id="ancestor-brackets"),
+        pytest.param(
+            "installed ?v1",
+            "installed Av1",
+            id="question-mark",
+            marks=pytest.mark.skipif(sys.platform == "win32", reason="Windows filenames cannot contain ?"),
+        ),
+        pytest.param(
+            "installed *v1",
+            "installed Bv1",
+            id="asterisk",
+            marks=pytest.mark.skipif(sys.platform == "win32", reason="Windows filenames cannot contain *"),
+        ),
+    ),
+)
+@pytest.mark.parametrize("has_sibling", (False, True), ids=("alone", "with-sibling"))
+def test_compiler_cache_tracks_headers_in_literal_directory(
+    tmp_path, monkeypatch, install_name, sibling_name, has_sibling
+):
+    include_dir = tmp_path / install_name / "include"
+    header = include_dir / "humming" / "kernel.cuh"
+    header.parent.mkdir(parents=True)
+    header.write_text("version one\n")
+    cache_dir = tmp_path / "cache"
+    lock_dir = tmp_path / "locks"
+    lock_dir.mkdir()
+
+    monkeypatch.setattr(Compiler, "humming_include_dir", staticmethod(lambda: str(include_dir)))
+    monkeypatch.setattr(compiler_module, "_CUH_MTIME_CACHE", None)
+    monkeypatch.setattr(compiler_module, "_CUH_MTIME_TTL_SECONDS", 0.0)
+    monkeypatch.setattr(jit_utils, "get_humming_cache_dir", lambda: str(cache_dir))
+    monkeypatch.setattr(jit_utils, "get_humming_lock_filename", lambda name: str(lock_dir / f"{name}.lock"))
+    _FakeCompiler.compile_calls = 0
+
+    first = _FakeCompiler.compile("source", "90a", "kernel")
+    assert _FakeCompiler.compile("source", "90a", "kernel") == first
+    assert _FakeCompiler.compile_calls == 1
+
+    if has_sibling:
+        sibling_header = tmp_path / sibling_name / "include" / "humming" / "kernel.cuh"
+        sibling_header.parent.mkdir(parents=True)
+        sibling_header.write_text("unrelated installation\n")
+        assert _FakeCompiler.compile("source", "90a", "kernel") == first
+
+        sibling_stat = sibling_header.stat()
+        sibling_header.write_text("changed unrelated installation\n")
+        os.utime(sibling_header, ns=(sibling_stat.st_atime_ns, sibling_stat.st_mtime_ns + 1_000_000_000))
+        assert _FakeCompiler.compile("source", "90a", "kernel") == first
+        assert _FakeCompiler.compile_calls == 1
+
+    header_stat = header.stat()
+    header.write_text("version two\n")
+    os.utime(header, ns=(header_stat.st_atime_ns, header_stat.st_mtime_ns + 1_000_000_000))
+    updated = _FakeCompiler.compile("source", "90a", "kernel")
+    assert updated != first
+    assert _FakeCompiler.compile_calls == 2
+
+
 def test_precompiled_manifest_uses_content_hashes(tmp_path, monkeypatch):
     arch = jit_utils.get_native_arch()
     assert arch is not None
@@ -112,7 +176,8 @@ def test_precompiled_manifest_uses_content_hashes(tmp_path, monkeypatch):
 
 
 @pytest.mark.parametrize("is_directory", (False, True))
-def test_precompiled_manifest_survives_package_relocation(tmp_path, monkeypatch, is_directory):
+@pytest.mark.parametrize("install_name", ("installed", "installed [v1]"))
+def test_precompiled_manifest_survives_package_relocation(tmp_path, monkeypatch, is_directory, install_name):
     package_dir = tmp_path / "build" / "humming"
     source_dir = package_dir / "csrc" / "launcher"
     source_dir.mkdir(parents=True)
@@ -125,12 +190,16 @@ def test_precompiled_manifest_survives_package_relocation(tmp_path, monkeypatch,
     artifact.write_bytes(b"native artifact")
     jit_utils.write_precompiled_artifact_manifest(native_dir, {artifact.name: source})
 
-    installed_dir = tmp_path / "installed" / "humming"
+    installed_dir = tmp_path / install_name / "humming"
     shutil.copytree(package_dir, installed_dir)
     monkeypatch.setattr(jit_utils, "__file__", str(installed_dir / "utils" / "jit.py"))
     installed_source = installed_dir / source.relative_to(package_dir)
     installed_artifact = installed_dir / artifact.relative_to(package_dir)
     assert jit_utils.get_precompiled_artifact_path(installed_source, artifact.name) == installed_artifact
+
+    installed_file = installed_dir / source_file.relative_to(package_dir)
+    installed_file.write_bytes(b"updated native source\n")
+    assert jit_utils.get_precompiled_artifact_path(installed_source, artifact.name) is None
 
 
 @pytest.mark.parametrize(
@@ -880,6 +949,35 @@ def test_nvrtc_worker_pool_reaps_idle_workers():
         zero_pool.shutdown()
 
 
+@pytest.mark.skipif("fork" not in multiprocessing.get_all_start_methods(), reason="requires fork")
+@pytest.mark.parametrize("lock_name", ("_CUH_MTIME_LOCK", "_FILE_HASH_LOCK", "_NEXT_WORKER_ID_LOCK"))
+def test_compiler_locks_reset_after_fork(tmp_path, lock_name):
+    source = tmp_path / "helper.cpp"
+    source.write_text("native source\n")
+
+    def use_compiler_state():
+        if lock_name == "_CUH_MTIME_LOCK":
+            Compiler.cuh_last_update_time()
+        elif lock_name == "_FILE_HASH_LOCK":
+            compiler_module._get_cached_file_hash(source)
+        else:
+            compiler_module._allocate_worker_id()
+
+    process = multiprocessing.get_context("fork").Process(target=use_compiler_state)
+    # A lock held at fork stays locked in the child unless the fork handler resets it.
+    with getattr(compiler_module, lock_name):
+        process.start()
+        try:
+            process.join(timeout=5.0)
+            assert not process.is_alive(), f"child blocked on inherited {lock_name}"
+            assert process.exitcode == 0
+        finally:
+            if process.is_alive():
+                process.terminate()
+                process.join(timeout=5.0)
+            process.close()
+
+
 def test_nvrtc_split_flags_for_ptxas():
     nvrtc_flags, ptxas_flags = compiler_module.NVRTCCompiler._split_flags_for_ptxas(
         "120a",
@@ -1046,3 +1144,51 @@ def test_nvrtc_strip_unused_ptx_globals(tmp_path):
         )
         assert res_ptxas.returncode == 0, res_ptxas.stderr
         assert cubin_path.is_file() and cubin_path.stat().st_size > 0
+
+
+def test_launcher_tma_cache_handles_shape_and_non_contiguous_inputs():
+    if not torch.cuda.is_available():
+        pytest.skip("CUDA unavailable")
+    from humming.device import current_device
+    from humming.layer import HummingLayer
+
+    if current_device.sm_version != 90:
+        pytest.skip("the tuning config below uses WGMMA, which is SM90-only")
+
+    torch.manual_seed(0)
+    layer = HummingLayer(
+        shape_n=256,
+        shape_k=256,
+        weight_config={"quant_method": "humming", "dtype": "int4", "group_size": 128},
+        torch_dtype=torch.bfloat16,
+    ).cuda()
+    layer.load_from_unquantized(torch.randn(256, 256, device="cuda", dtype=torch.bfloat16))
+    layer.transform()
+
+    tuning = {
+        "mma_type": "wgmma",
+        "block_shape": (64, 128, 64),
+        "warp_shape": (64, 32, 64),
+        "num_stages": 3,
+        "use_tma": True,
+        "use_tma_c": True,
+        "use_warp_spec": True,
+    }
+
+    x_full = torch.randn(64, 256, dtype=torch.bfloat16, device="cuda")
+    out_first = layer(x_full, tuning_config=tuning)
+    out_cached = layer(x_full, tuning_config=tuning)
+    torch.testing.assert_close(out_cached, out_first, atol=0.0, rtol=0.0)
+
+    # Slices share x_full.data_ptr() with different row counts; TMA cache keys must distinguish dims.
+    for rows in (16, 32, 48):
+        x_slice = x_full[:rows]
+        assert x_slice.data_ptr() == x_full.data_ptr()
+        out_slice = layer(x_slice, tuning_config=tuning)
+        torch.testing.assert_close(out_slice, out_first[:rows], atol=0.0, rtol=0.0)
+
+    # Non-contiguous inputs must still materialize contiguous storage cleanly.
+    x_noncontig = x_full.t().contiguous().t()
+    assert not x_noncontig.is_contiguous()
+    out_noncontig = layer(x_noncontig, tuning_config=tuning)
+    torch.testing.assert_close(out_noncontig, out_first, atol=0.0, rtol=0.0)
