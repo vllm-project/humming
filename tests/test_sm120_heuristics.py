@@ -213,7 +213,7 @@ def test_sm120_nvfp4_dense_exclusions(monkeypatch):
     cfg_short_k = Sm120Heuristics.get_config(lc_short_k, shape_m=128, gemm_type=GemmType.DENSE)
     assert cfg_short_k["block_shape"][1] == 64
 
-    # MXFP4 (group_size=32, e8m0 scales) is excluded from the NVFP4 override.
+    # MXFP4 (group_size=32, e8m0 scales) shares the native FP4 prefill schedule.
     lc_mxfp4 = LayerConfig(
         sm_version=120,
         shape_n=4096,
@@ -227,7 +227,39 @@ def test_sm120_nvfp4_dense_exclusions(monkeypatch):
         weight_scale_group_size=32,
     )
     cfg_mxfp4 = Sm120Heuristics.get_config(lc_mxfp4, shape_m=4096, gemm_type=GemmType.DENSE)
-    assert cfg_mxfp4["block_shape"] != (128, 256, 128)
+    assert cfg_mxfp4["block_shape"] == (128, 256, 128)
+    assert cfg_mxfp4["warp_shape"] == (64, 64, 128)
+    assert cfg_mxfp4["use_warp_spec"] is False
+    assert cfg_mxfp4["num_stages"] == 3
+    assert cfg_mxfp4["use_stream_k"] is False
+
+    # Mixed MX (MXFP4xMXFP8 and MXFP6xMXFP8) uses 5-stage 128x128x64 for mid-M /
+    # sparse grids and 112x256x64 data-parallel with L2 rasterization at large M.
+    for b_dtype in (dtypes.float4e2m1, dtypes.float6e2m3):
+        lc_mixed = LayerConfig(
+            sm_version=120,
+            shape_n=17408,
+            shape_k=5120,
+            a_dtype=dtypes.float8e4m3,
+            b_dtype=b_dtype,
+            c_dtype=dtypes.bfloat16,
+            as_dtype=dtypes.float8e8m0,
+            bs_dtype=dtypes.float8e8m0,
+            input_scale_group_size=32,
+            weight_scale_group_size=32,
+        )
+        cfg_mid = Sm120Heuristics.get_config(lc_mixed, shape_m=512, gemm_type=GemmType.DENSE)
+        assert cfg_mid["block_shape"] == (128, 128, 64)
+        assert cfg_mid["warp_shape"] == (64, 32, 64)
+        assert cfg_mid["num_stages"] == 5
+        assert cfg_mid["use_stream_k"] is False
+        assert cfg_mid["raster_group_m"] == 4
+
+        cfg_large = Sm120Heuristics.get_config(lc_mixed, shape_m=4096, gemm_type=GemmType.DENSE)
+        assert cfg_large["block_shape"] == (112, 256, 64)
+        assert cfg_large["use_stream_k"] is False
+        assert cfg_large["raster_group_m"] == 8
+        assert get_register_budget_error(lc_mixed, create_tuning_config(cfg_large)) is None
 
     # Batch-invariant mode returns early without override.
     lc_square = _make_nvfp4_layer_config(4096, 4096)

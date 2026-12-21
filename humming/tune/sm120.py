@@ -247,7 +247,7 @@ class Sm120Heuristics(Sm89Heuristics):
                         smem_reuse_mode=config.get("smem_reuse_mode", "all_stages"),
                     ),
                 )
-            cls._tune_native_fp4_dense(
+            cls._tune_mxmma_dense_prefill(
                 layer_config,
                 config,
                 shape_m,
@@ -780,7 +780,7 @@ class Sm120Heuristics(Sm89Heuristics):
         config["num_stages"] = 4 if num_blocks_nk >= current_device.sm_count * 3 else 2
 
     @classmethod
-    def _tune_native_fp4_dense(
+    def _tune_mxmma_dense_prefill(
         cls,
         layer_config,
         config,
@@ -789,34 +789,30 @@ class Sm120Heuristics(Sm89Heuristics):
         use_f16_accum: bool,
         use_m_major_input_scale: bool,
     ) -> None:
-        is_nvfp4 = (
-            cls.sm_version == 120
-            and is_mxmma
-            and layer_config.a_dtype == dtypes.float4e2m1
-            and layer_config.b_dtype == dtypes.float4e2m1
-            and layer_config.bs_dtype == dtypes.float8e4m3
-            and layer_config.input_scale_group_size == 16
-            and layer_config.weight_scale_group_size == 16
-            and not use_f16_accum
+        is_native_fp4 = (
+            layer_config.a_dtype == dtypes.float4e2m1 and layer_config.b_dtype == dtypes.float4e2m1
         )
-        if not is_nvfp4 or shape_m < 112:
+        is_mixed_mx = layer_config.a_dtype.num_bits == 8 and layer_config.b_dtype.num_bits < 8
+        if cls.sm_version != 120 or not is_mxmma or use_f16_accum or shape_m < 112:
+            return
+        if not (is_native_fp4 or is_mixed_mx):
             return
 
         shape_n = layer_config.shape_n
         shape_k = layer_config.shape_k
-        if shape_k <= 1024 or shape_k % 128 != 0 or shape_n % 128 != 0:
+        block_k = 512 // layer_config.a_dtype.num_bits
+        if shape_k <= 1024 or shape_k % block_k != 0 or shape_n % 128 != 0:
             return
 
         num_sms = current_device.sm_count
-        k_iters = shape_k // 128
+        k_iters = shape_k // block_k
         m_tiles = math.ceil(shape_m / 128)
         can_use_n256 = shape_n % 256 == 0
-        tiles_n256 = m_tiles * (shape_n // 256) if can_use_n256 else 0
-        is_n256_sparse = tiles_n256 * 2 < num_sms and tiles_n256 * k_iters < num_sms * 24
 
-        min_dp_util = 0.93 if k_iters > 64 else 0.88
-        min_many_wave_util = 0.90 if k_iters > 64 else 0.85
-        many_waves_threshold = 10 if k_iters > 64 else 6
+        is_long_k = shape_k > 8192
+        min_dp_util = 0.93 if is_long_k else 0.88
+        min_many_wave_util = 0.90 if is_long_k else 0.85
+        many_waves_threshold = 10 if is_long_k else 6
 
         def _is_dp_friendly(num_tiles: int) -> bool:
             num_waves = math.ceil(num_tiles / num_sms)
@@ -825,41 +821,54 @@ class Sm120Heuristics(Sm89Heuristics):
                 return True
             return num_waves >= many_waves_threshold and wave_util >= min_many_wave_util
 
-        # If 128x256 would fall back to Stream-K on L2-heavy weights, prefer 128x128
-        # when it fills data-parallel waves cleanly so L2 rasterization stays active.
-        weight_bytes = shape_n * shape_k * layer_config.b_dtype.num_bits // 8
-        tiles_n128 = m_tiles * (shape_n // 128)
-        n128_wave_util = tiles_n128 / (math.ceil(tiles_n128 / num_sms) * num_sms)
-        prefer_l2_n128 = (
-            can_use_n256
-            and not is_n256_sparse
-            and not _is_dp_friendly(tiles_n256)
-            and m_tiles >= 4
-            and weight_bytes * 2 > current_device.l2_cache_size
-            and n128_wave_util >= 0.93
-        )
-
-        block_shape = (128, 128, 128)
-        warp_shape = (64, 32, 128)
+        block_shape = (128, 128, block_k)
+        warp_shape = (64, 32, block_k)
         use_warp_spec = True
         max_stages = 5
 
-        if can_use_n256 and not is_n256_sparse and not prefer_l2_n128:
-            # Square 64x64 warps without warp-spec keep 255 regs/thread and fit 3 stages.
-            block_shape = (128, 256, 128)
-            warp_shape = (64, 64, 128)
-            use_warp_spec = False
-            max_stages = 3
-        elif not can_use_n256 and shape_m >= 256 and m_tiles >= 2:
-            tiles_m256 = math.ceil(shape_m / 256) * (shape_n // 128)
-            is_m256_sparse = tiles_m256 * 2 < num_sms and tiles_m256 * k_iters < num_sms * 24
-            if not is_m256_sparse:
-                block_shape = (256, 128, 128)
-                warp_shape = (64, 64, 128)
+        if is_native_fp4:
+            tiles_n256 = m_tiles * (shape_n // 256) if can_use_n256 else 0
+            is_n256_sparse = tiles_n256 * 2 < num_sms and tiles_n256 * k_iters < num_sms * 24
+
+            # If 128x256 would fall back to Stream-K on L2-heavy weights, prefer 128x128
+            # when it fills data-parallel waves cleanly so L2 rasterization stays active.
+            weight_bytes = shape_n * shape_k * layer_config.b_dtype.num_bits // 8
+            tiles_n128 = m_tiles * (shape_n // 128)
+            n128_wave_util = tiles_n128 / (math.ceil(tiles_n128 / num_sms) * num_sms)
+            prefer_l2_n128 = (
+                can_use_n256
+                and not is_n256_sparse
+                and not _is_dp_friendly(tiles_n256)
+                and m_tiles >= 4
+                and weight_bytes * 2 > current_device.l2_cache_size
+                and n128_wave_util >= 0.93
+            )
+
+            if can_use_n256 and not is_n256_sparse and not prefer_l2_n128:
+                # Square 64x64 warps without warp-spec keep 255 regs/thread and fit 3 stages.
+                block_shape = (128, 256, block_k)
+                warp_shape = (64, 64, block_k)
                 use_warp_spec = False
                 max_stages = 3
+            elif not can_use_n256 and shape_m >= 256 and m_tiles >= 2:
+                tiles_m256 = math.ceil(shape_m / 256) * (shape_n // 128)
+                is_m256_sparse = tiles_m256 * 2 < num_sms and tiles_m256 * k_iters < num_sms * 24
+                if not is_m256_sparse:
+                    block_shape = (256, 128, block_k)
+                    warp_shape = (64, 64, block_k)
+                    use_warp_spec = False
+                    max_stages = 3
+        else:
+            # Mixed MX (W4A8 / W6A8): prefer 5-stage 128x128 unless 112x256 fills
+            # many data-parallel waves cleanly (high M with wide N).
+            tiles_wide = math.ceil(shape_m / 112) * (shape_n // 256) if can_use_n256 else 0
+            if can_use_n256 and shape_m >= 2048 and _is_dp_friendly(tiles_wide):
+                block_shape = (112, 256, block_k)
+                warp_shape = (112, 32, block_k)
+                use_warp_spec = True
+                max_stages = 5
 
-        block_m, block_n, block_k = block_shape
+        block_m, block_n, _ = block_shape
         num_blocks_m = math.ceil(shape_m / block_m)
         num_blocks_n = shape_n // block_n
         num_output_tiles = num_blocks_m * num_blocks_n
