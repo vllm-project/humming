@@ -4,7 +4,7 @@ from typing import Any, ClassVar
 
 from humming import dtypes
 from humming.tune.candidate import TuningProblem
-from humming.tune.experimental.strategies.base import BaseMmaStrategy, _ProblemEvalContext
+from humming.tune.experimental.strategies.base import BaseMmaStrategy
 from humming.utils.math import round_up
 
 _CLEAN_M_STEPS = (8, 16, 32, 48, 64, 96, 128)
@@ -341,7 +341,6 @@ class Sm75Sm8xMmaStrategy(BaseMmaStrategy):
         bk: int,
         use_sk: bool,
         batch_invariant: bool,
-        eval_ctx: _ProblemEvalContext,
         alt_warp: bool = False,
     ) -> dict[str, Any] | None:
         """Build the single best (warp_shape, ctas, stages) for a fixed (bm, bn, bk, sk)."""
@@ -354,9 +353,9 @@ class Sm75Sm8xMmaStrategy(BaseMmaStrategy):
         k_scale = self._k_scale(problem)
         eff_k = layer.shape_k - layer.pad_shape_k
         k_iters = max(1, math.ceil(eff_k / bk))
-        tiles = self._estimate_tiles(problem, bm, bn, eval_ctx=eval_ctx)
+        tiles = self._estimate_tiles(problem, bm, bn)
         accum_div, max_total_accum, non_accum_regs = self._get_register_budget(problem)
-        tile_cache = eval_ctx.layer.tile_cache
+        tile_cache = self._get_layer_tile_cache(problem)
 
         if batch_invariant:
             use_sk = False
@@ -517,8 +516,6 @@ class Sm75Sm8xMmaStrategy(BaseMmaStrategy):
                 bm_anchor = 128
         else:
             bm_anchor = tighten_bm(128)
-
-        eval_ctx = self._make_eval_context(problem)
         selected: list[dict[str, Any]] = []
         seen_keys: set[tuple] = set()
         max_cands = self.max_candidates
@@ -535,12 +532,11 @@ class Sm75Sm8xMmaStrategy(BaseMmaStrategy):
                 bk=bk,
                 use_sk=use_sk,
                 batch_invariant=batch_invariant,
-                eval_ctx=eval_ctx,
                 alt_warp=alt_warp,
             )
             if cfg is None:
                 return False
-            ck = eval_ctx.config_key(cfg)
+            ck = self._config_key(cfg)
             if ck in seen_keys:
                 return False
             seen_keys.add(ck)
@@ -569,7 +565,7 @@ class Sm75Sm8xMmaStrategy(BaseMmaStrategy):
             if not cands:
                 return valid_bks[0]
 
-            tiles = self._estimate_tiles(problem, bm, bn_check, eval_ctx=eval_ctx)
+            tiles = self._estimate_tiles(problem, bm, bn_check)
             if use_sk:
                 if bm <= 16 and k_ratio >= 4096:
                     min_work = num_sms // 2
@@ -593,7 +589,6 @@ class Sm75Sm8xMmaStrategy(BaseMmaStrategy):
                 bk=base_bk,
                 use_sk=use_sk,
                 batch_invariant=batch_invariant,
-                eval_ctx=eval_ctx,
             )
             probe_sk = use_sk
             if base_cfg is None and use_sk:
@@ -605,7 +600,6 @@ class Sm75Sm8xMmaStrategy(BaseMmaStrategy):
                     bk=base_bk,
                     use_sk=False,
                     batch_invariant=batch_invariant,
-                    eval_ctx=eval_ctx,
                 )
             base_ctas = base_cfg["num_ctas_per_sm"] if base_cfg is not None else 1
             base_stages = base_cfg["num_stages"] if base_cfg is not None else 2
@@ -645,7 +639,6 @@ class Sm75Sm8xMmaStrategy(BaseMmaStrategy):
                     bk=bk,
                     use_sk=probe_sk,
                     batch_invariant=batch_invariant,
-                    eval_ctx=eval_ctx,
                 )
                 if cfg is None:
                     continue
@@ -687,7 +680,6 @@ class Sm75Sm8xMmaStrategy(BaseMmaStrategy):
                 bk=bk,
                 use_sk=False,
                 batch_invariant=batch_invariant,
-                eval_ctx=eval_ctx,
             )
             return cfg["num_ctas_per_sm"] if cfg is not None else 1
 
@@ -884,7 +876,6 @@ class Sm75Sm8xMmaStrategy(BaseMmaStrategy):
                     bk=valid_bks[0],
                     use_sk=False,
                     batch_invariant=batch_invariant,
-                    eval_ctx=eval_ctx,
                 )
                 ok = cfg is not None
                 fit_cache[key] = ok
@@ -941,7 +932,7 @@ class Sm75Sm8xMmaStrategy(BaseMmaStrategy):
             bn_sk = 64 if use_bn64_sk else ref_bn
             bk_sk = pick_sk_bk(bm_sk, bn_sk)
 
-            dp_tiles = self._estimate_tiles(problem, bm_dp, bn_dp, eval_ctx=eval_ctx)
+            dp_tiles = self._estimate_tiles(problem, bm_dp, bn_dp)
             dp_wave_eff = dp_tiles / (math.ceil(dp_tiles / num_sms) * num_sms)
             has_long_k_r2 = eff_k >= 16 * max(bk_sk, 64 * k_scale)
             sk_wave_eff_thresh = 0.75 if eff_k >= 32 * max(bk_sk, 64 * k_scale) else 0.65
@@ -969,7 +960,7 @@ class Sm75Sm8xMmaStrategy(BaseMmaStrategy):
                 )
                 dp_leads = not want_sk_r2
             tiles_at_128_64 = (
-                self._estimate_tiles(problem, min(128, bm_anchor), 64, eval_ctx=eval_ctx)
+                self._estimate_tiles(problem, min(128, bm_anchor), 64)
                 if 64 in valid_bns
                 else num_sms
             )
@@ -1094,7 +1085,6 @@ class Sm75Sm8xMmaStrategy(BaseMmaStrategy):
                     bk=pick_bk_for_bm(bm_big, 256),
                     use_sk=False,
                     batch_invariant=batch_invariant,
-                    eval_ctx=eval_ctx,
                 )
                 cfg_mid_256 = self._build_best_branch_config(
                     problem,
@@ -1103,7 +1093,6 @@ class Sm75Sm8xMmaStrategy(BaseMmaStrategy):
                     bk=pick_bk_for_bm(bm_mid, 256),
                     use_sk=False,
                     batch_invariant=batch_invariant,
-                    eval_ctx=eval_ctx,
                 )
                 prefer_64x256_smem = (
                     cfg_mid_256 is not None
@@ -1115,7 +1104,7 @@ class Sm75Sm8xMmaStrategy(BaseMmaStrategy):
                 )
 
             bm_r3_lead = bm_mid if prefer_64x256_smem else bm_big
-            lead_tiles_r3 = self._estimate_tiles(problem, bm_r3_lead, bn_r3_lead, eval_ctx=eval_ctx)
+            lead_tiles_r3 = self._estimate_tiles(problem, bm_r3_lead, bn_r3_lead)
             lead_wave_eff_r3 = lead_tiles_r3 / (math.ceil(lead_tiles_r3 / num_sms) * num_sms)
             bk_r3_dp = pick_bk_for_bm(bm_r3_lead, bn_r3_lead)
             bk_r3_sk = pick_sk_bk(bm_r3_lead, bn_r3_lead)

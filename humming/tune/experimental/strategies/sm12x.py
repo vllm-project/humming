@@ -6,7 +6,7 @@ from humming import dtypes
 from humming.config import GemmType
 from humming.config.mma import get_mxmma_scale_config, supports_undocumented_fp_dtypes
 from humming.tune.candidate import TuningProblem
-from humming.tune.experimental.strategies.base import BaseMmaStrategy, _ProblemEvalContext
+from humming.tune.experimental.strategies.base import BaseMmaStrategy
 from humming.utils.math import round_up
 
 _SM12X_CLEAN_M_STEPS = (8, 16, 24, 32, 48, 64, 80, 96, 112, 128, 144, 160)
@@ -383,7 +383,6 @@ class Sm12xMmaStrategy(BaseMmaStrategy):
         bn: int,
         bk: int,
         use_sk: bool,
-        eval_ctx: _ProblemEvalContext,
         alt_warp: bool = False,
     ) -> dict[str, Any] | None:
         """Build the best (warp_shape, ctas, stages) for a fixed (mode, bm, bn, bk, sk)."""
@@ -395,9 +394,9 @@ class Sm12xMmaStrategy(BaseMmaStrategy):
         has_partial = self._has_partial_accum(problem)
         eff_k = layer.shape_k - layer.pad_shape_k
         k_iters = max(1, math.ceil(eff_k / bk))
-        tiles = self._estimate_tiles(problem, bm, bn, eval_ctx=eval_ctx)
+        tiles = self._estimate_tiles(problem, bm, bn)
         mma_type = self._mma_type_str(problem)
-        tile_cache = eval_ctx.layer.tile_cache
+        tile_cache = self._get_layer_tile_cache(problem)
 
         if use_ws:
             min_ws_bm = 8 if (is_moe and layer.a_dtype == dtypes.int4) else 16
@@ -487,8 +486,7 @@ class Sm12xMmaStrategy(BaseMmaStrategy):
                 )
                 if tile is None:
                     continue
-                ts = eval_ctx.get_tile_static(tile, cache_id=True)
-                spill = ts.spill_partial if has_partial else ts.spill_no_partial
+                spill = self._mma_spill_excess(problem, tile, has_partial=has_partial)
                 if ctas >= 2 and spill > max_multi_cta_spill:
                     continue
                 stages = tile["num_stages"]
@@ -604,8 +602,6 @@ class Sm12xMmaStrategy(BaseMmaStrategy):
                 bm_anchor = 128
         else:
             bm_anchor = tighten_bm(128, 128)
-
-        eval_ctx = self._make_eval_context(problem)
         selected: list[dict[str, Any]] = []
         seen_keys: set[tuple] = set()
         max_cands = self.max_candidates
@@ -630,12 +626,11 @@ class Sm12xMmaStrategy(BaseMmaStrategy):
                 bn=bn,
                 bk=bk,
                 use_sk=use_sk,
-                eval_ctx=eval_ctx,
                 alt_warp=alt_warp,
             )
             if cfg is None:
                 return False
-            ck = eval_ctx.config_key(cfg)
+            ck = self._config_key(cfg)
             if ck in seen_keys:
                 return False
             seen_keys.add(ck)
@@ -658,7 +653,7 @@ class Sm12xMmaStrategy(BaseMmaStrategy):
                 fit_cache[key] = False
                 return False
             cfg = self._build_best_branch_config(
-                problem, mode=mode, bm=bm, bn=bn, bk=mode_bks[0], use_sk=False, eval_ctx=eval_ctx
+                problem, mode=mode, bm=bm, bn=bn, bk=mode_bks[0], use_sk=False
             )
             ok = cfg is not None
             fit_cache[key] = ok
@@ -687,7 +682,7 @@ class Sm12xMmaStrategy(BaseMmaStrategy):
             if not cands:
                 cands = [mode_bks[0]]
 
-            tiles = self._estimate_tiles(problem, bm, bn_check, eval_ctx=eval_ctx)
+            tiles = self._estimate_tiles(problem, bm, bn_check)
             if use_sk:
                 min_work = (
                     (num_sms // 2)
@@ -705,12 +700,12 @@ class Sm12xMmaStrategy(BaseMmaStrategy):
             base_bk = cands[0]
             probe_sk = use_sk
             base_cfg = self._build_best_branch_config(
-                problem, mode=mode, bm=bm, bn=bn_check, bk=base_bk, use_sk=probe_sk, eval_ctx=eval_ctx
+                problem, mode=mode, bm=bm, bn=bn_check, bk=base_bk, use_sk=probe_sk
             )
             if base_cfg is None and use_sk:
                 probe_sk = False
                 base_cfg = self._build_best_branch_config(
-                    problem, mode=mode, bm=bm, bn=bn_check, bk=base_bk, use_sk=False, eval_ctx=eval_ctx
+                    problem, mode=mode, bm=bm, bn=bn_check, bk=base_bk, use_sk=False
                 )
             base_ctas = base_cfg["num_ctas_per_sm"] if base_cfg is not None else 1
             base_stages = base_cfg["num_stages"] if base_cfg is not None else 2
@@ -746,7 +741,7 @@ class Sm12xMmaStrategy(BaseMmaStrategy):
                 if eff_k % bk != 0 and k_pad > (1.10 if bm >= 48 else 1.20):
                     continue
                 cfg = self._build_best_branch_config(
-                    problem, mode=mode, bm=bm, bn=bn_check, bk=bk, use_sk=probe_sk, eval_ctx=eval_ctx
+                    problem, mode=mode, bm=bm, bn=bn_check, bk=bk, use_sk=probe_sk
                 )
                 if cfg is None:
                     continue
@@ -853,12 +848,12 @@ class Sm12xMmaStrategy(BaseMmaStrategy):
         is_moderate_narrow_n = n_tiles_64 <= max(8, num_sms // 12)
 
         ref_bn = 128 if 128 in valid_bns else valid_bns[0]
-        ref_tiles = self._estimate_tiles(problem, bm_anchor, ref_bn, eval_ctx=eval_ctx)
+        ref_tiles = self._estimate_tiles(problem, bm_anchor, ref_bn)
 
         def dp_ctas(mode: str, bm: int, bn: int) -> int:
             bk = pick_bk(mode, bm, bn, use_sk=False)
             cfg = self._build_best_branch_config(
-                problem, mode=mode, bm=bm, bn=bn, bk=bk, use_sk=False, eval_ctx=eval_ctx
+                problem, mode=mode, bm=bm, bn=bn, bk=bk, use_sk=False
             )
             return cfg["num_ctas_per_sm"] if cfg is not None else 1
 
@@ -867,9 +862,9 @@ class Sm12xMmaStrategy(BaseMmaStrategy):
         # ------------------------------------------------------------------
         if eff_m <= 32.0:
             bm = bm_anchor
-            tiles_64 = self._estimate_tiles(problem, bm, 64, eval_ctx=eval_ctx) if 64 in valid_bns else 0
-            tiles_128 = self._estimate_tiles(problem, bm, 128, eval_ctx=eval_ctx) if 128 in valid_bns else 0
-            tiles_256 = self._estimate_tiles(problem, bm, 256, eval_ctx=eval_ctx) if 256 in valid_bns else 0
+            tiles_64 = self._estimate_tiles(problem, bm, 64) if 64 in valid_bns else 0
+            tiles_128 = self._estimate_tiles(problem, bm, 128) if 128 in valid_bns else 0
+            tiles_256 = self._estimate_tiles(problem, bm, 256) if 256 in valid_bns else 0
 
             # Primary and contrast mode for Regime 1 based on empirical SM120/SM121 physics.
             if is_moe:
@@ -916,7 +911,7 @@ class Sm12xMmaStrategy(BaseMmaStrategy):
                 half_fills_sm = (
                     can_split_bm
                     and 64 in valid_bns
-                    and self._estimate_tiles(problem, half_bm, 64, eval_ctx=eval_ctx) >= int(0.65 * num_sms)
+                    and self._estimate_tiles(problem, half_bm, 64) >= int(0.65 * num_sms)
                 )
                 if not is_bw_starved and can_split_bm and (high_m_pad or half_fills_sm):
                     emit_auto(m_prim, half_bm, 64, False)
@@ -1014,7 +1009,7 @@ class Sm12xMmaStrategy(BaseMmaStrategy):
 
                 for bn_alt in r1b_bns:
                     emit_auto(m_tert, bm, bn_alt, False)
-                    t_alt = self._estimate_tiles(problem, bm, bn_alt, eval_ctx=eval_ctx)
+                    t_alt = self._estimate_tiles(problem, bm, bn_alt)
                     if t_alt < num_sms or (not is_moe and t_alt % num_sms != 0 and t_alt < 2 * num_sms):
                         emit_auto(m_prim, bm, bn_alt, True)
                         emit_auto(m_sec, bm, bn_alt, True)
@@ -1042,7 +1037,7 @@ class Sm12xMmaStrategy(BaseMmaStrategy):
             best_dp_key: tuple[float, ...] | None = None
             max_r2_bm = 256 if allow_large_m_mxmma else 128
             tiles_at_128_64 = self._estimate_tiles(
-                problem, min(128, bm_anchor), 64 if 64 in valid_bns else ref_bn, eval_ctx=eval_ctx
+                problem, min(128, bm_anchor), 64 if 64 in valid_bns else ref_bn
             )
             if problem.use_batch_invariant or is_narrow_n:
                 min_dp_bm = min_bm
@@ -1059,7 +1054,7 @@ class Sm12xMmaStrategy(BaseMmaStrategy):
             ) or [bm_anchor]
 
             tiles_128_anchor = (
-                self._estimate_tiles(problem, min(128, bm_anchor), 128, eval_ctx=eval_ctx)
+                self._estimate_tiles(problem, min(128, bm_anchor), 128)
                 if 128 in valid_bns
                 else 0
             )
@@ -1071,7 +1066,7 @@ class Sm12xMmaStrategy(BaseMmaStrategy):
                         continue
                     if not (can_build(m_prim, cand_bm, cand_bn) or can_build(m_sec, cand_bm, cand_bn)):
                         continue
-                    t = self._estimate_tiles(problem, cand_bm, cand_bn, eval_ctx=eval_ctx)
+                    t = self._estimate_tiles(problem, cand_bm, cand_bn)
                     wave_eff = t / (math.ceil(t / num_sms) * num_sms)
                     m_pad = (
                         1.0
@@ -1085,7 +1080,7 @@ class Sm12xMmaStrategy(BaseMmaStrategy):
                         best_dp_tuple = (cand_bm, cand_bn)
 
             bm_dp, bn_dp = best_dp_tuple if best_dp_tuple is not None else (bm_anchor, ref_bn)
-            tiles_dp = self._estimate_tiles(problem, bm_dp, bn_dp, eval_ctx=eval_ctx)
+            tiles_dp = self._estimate_tiles(problem, bm_dp, bn_dp)
             dp_wave_eff = tiles_dp / (math.ceil(tiles_dp / num_sms) * num_sms)
 
             # Anchor SK candidate: prefer wide buildable bn (256/128) when tiles * k_iters fills SMs.
@@ -1096,7 +1091,7 @@ class Sm12xMmaStrategy(BaseMmaStrategy):
                 cand_bm_sk = tighten_bm(min(128, bm_anchor), cand_bn_sk)
                 if not can_build("warp_spec", cand_bm_sk, cand_bn_sk):
                     continue
-                t_sk = self._estimate_tiles(problem, cand_bm_sk, cand_bn_sk, eval_ctx=eval_ctx)
+                t_sk = self._estimate_tiles(problem, cand_bm_sk, cand_bn_sk)
                 k_est = max(1, math.ceil(eff_k / (base_k * 2)))
                 if t_sk >= max(16, num_sms // 6) and t_sk * k_est >= 4 * num_sms:
                     bn_sk = cand_bn_sk
@@ -1274,7 +1269,7 @@ class Sm12xMmaStrategy(BaseMmaStrategy):
 
             def emit_r3_lead(mode: str, bm_target: int) -> tuple[int, int] | None:
                 """Emit (bm_target, bn_wide) with smem fallback: 112x256 -> bm x bn_mid -> 96 x bn_mid."""
-                t_wide = self._estimate_tiles(problem, bm_target, bn_wide, eval_ctx=eval_ctx)
+                t_wide = self._estimate_tiles(problem, bm_target, bn_wide)
                 wave_eff_wide = t_wide / (math.ceil(t_wide / num_sms) * num_sms)
                 bk_wide_sk = pick_bk(mode, bm_target, bn_wide, use_sk=True)
                 if is_moe:
@@ -1495,7 +1490,6 @@ class Sm12xMmaStrategy(BaseMmaStrategy):
         )
 
         # Toggle per-SM CTA residency to explore higher or lower occupancy.
-        eval_ctx = self._make_eval_context(problem)
         has_partial = self._has_partial_accum(problem)
         max_multi_cta_spill = 8 if is_moe else 0
         max_ctas = 2 if block_m >= 64 else 4
@@ -1522,8 +1516,7 @@ class Sm12xMmaStrategy(BaseMmaStrategy):
                     if is_warp_spec and next_ctas >= 2 and (config.get("producer_registers") or 24) > 24:
                         cta_base["producer_registers"] = 24
                     if delta > 0 and next_ctas >= 2:
-                        ts = eval_ctx.get_tile_static(cta_base, cache_id=False)
-                        spill = ts.spill_partial if has_partial else ts.spill_no_partial
+                        spill = self._mma_spill_excess(problem, cta_base, has_partial=has_partial)
                         if spill > max_multi_cta_spill:
                             continue
                     cta_cfg = validate(self._apply_schedule(problem, cta_base, next_sk))

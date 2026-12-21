@@ -1,7 +1,6 @@
 import math
 from abc import ABC, abstractmethod
 from collections.abc import Iterable, Iterator
-from dataclasses import dataclass, field
 from functools import lru_cache
 from typing import Any, ClassVar
 
@@ -15,8 +14,6 @@ from humming.tune.workload import (
     get_moe_distributions,
 )
 from humming.utils.smem import estimate_smem_size_config
-
-_MAX_SK_SLICES_PER_TILE = 10
 
 
 class Strategy(ABC):
@@ -49,157 +46,6 @@ class Strategy(ABC):
         self, problem: TuningProblem, config: dict[str, Any], *, level: int = 1
     ) -> Iterable[dict[str, Any]]:
         raise NotImplementedError
-
-
-@dataclass(frozen=True, slots=True)
-class _TileStatic:
-    """M-independent tile attributes and precomputed schedule/roofline constants."""
-
-    base_key: tuple
-    template_dp: dict[str, Any]
-    template_sk: dict[str, Any]
-    bm: int
-    bn: int
-    bk: int
-    wm: int
-    wn: int
-    wk: int
-    ctas: int
-    stages: int
-    mma_type: str
-    use_ws: bool
-    use_tma: bool
-    use_tma_c: bool
-    mc_a: int
-    mc_b: int
-    cluster_size: int
-    n_groups: int
-    n_tiles: int
-    k_iters: int
-    grid: int
-    single_cta_grid: int
-    sk_block_alignment: int
-    merge_mode: int
-    b_bytes_cta: float
-    a_bytes_cta: float
-    c_tile_bytes: float
-    warps_m: int
-    warps_k: int
-    math_warps: int
-    spill_no_partial: int
-    spill_partial: int
-
-
-@dataclass(slots=True)
-class _LayerEvalCache:
-    """M-independent layer constants and tile caches shared across M points."""
-
-    tile_cache: dict[tuple, dict[str, Any] | None] = field(default_factory=dict)
-    tile_static_by_id: dict[int, _TileStatic] = field(default_factory=dict)
-    tile_static_by_key: dict[tuple, _TileStatic] = field(default_factory=dict)
-    shape_n: int = 0
-    shape_k: int = 0
-    effective_k: int = 0
-    k_scale: int = 1
-    a_bits: int = 16
-    b_bits: int = 4
-    c_bytes: float = 2.0
-    is_moe: bool = False
-    is_a4: bool = False
-    num_experts: int = 0
-    num_sms: int = 1
-    sm_version: int = 80
-    l2_bytes: int = 0
-    weight_bits: float = 4.0
-    a_scale_bits: float = 0.0
-    weight_bytes: float = 0.0
-    dense_b_l2_miss: float = 1.0
-
-
-@dataclass(slots=True)
-class _ProblemEvalContext:
-    """Per-M scratch cache avoiding redundant schedule and geometry work within one propose()."""
-
-    problem: TuningProblem
-    layer: _LayerEvalCache
-    shape_m: int
-    a_bytes_total: float
-    a_l2_miss: float
-    moe_profiles: dict[int, MoeRowProfile] = field(default_factory=dict)
-    moe_sched: dict[tuple, tuple[float, float, float, float, float]] = field(default_factory=dict)
-    dense_geom: dict[tuple[int, int, int, int, int], tuple[int, int, int]] = field(default_factory=dict)
-    dense_sk: dict[tuple, tuple[float, float, float]] = field(default_factory=dict)
-
-    def get_tile_static(self, tile: dict[str, Any], *, cache_id: bool = False) -> _TileStatic:
-        ts = self.layer.tile_static_by_id.get(id(tile))
-        if ts is not None:
-            return ts
-        return BaseMmaStrategy._register_tile_static(self.problem, self.layer, tile, cache_id=cache_id)
-
-    def get_moe_profile(self, bm: int) -> MoeRowProfile:
-        profile = self.moe_profiles.get(bm)
-        if profile is None:
-            distributions = get_moe_distributions(self.problem.expert_probability_cv)
-            profile = analyze_moe_rows(self.shape_m, self.layer.num_experts, bm, distributions)
-            self.moe_profiles[bm] = profile
-        return profile
-
-    def get_tile_geometry(self, ts: _TileStatic) -> tuple[int, int, int]:
-        key = (ts.bm, ts.n_groups, ts.mc_b, ts.cluster_size, ts.grid)
-        geom = self.dense_geom.get(key)
-        if geom is None:
-            if self.layer.is_moe:
-                profile = self.get_moe_profile(ts.bm)
-                m_groups = max(1, math.ceil(profile.expected_m_blocks))
-            else:
-                denom = ts.bm * ts.mc_b
-                m_groups = (self.shape_m + denom - 1) // denom
-            tiles = m_groups * ts.n_groups * ts.cluster_size
-            grid = ts.grid if ts.grid > 1 else 1
-            waves = (tiles + grid - 1) // grid
-            geom = (tiles, ts.grid, waves)
-            self.dense_geom[key] = geom
-        return geom
-
-    def get_moe_schedule(self, ts: _TileStatic) -> tuple[float, float, float, float, float]:
-        key = (ts.bm, ts.n_groups, ts.k_iters, ts.grid, ts.cluster_size, ts.merge_mode, ts.sk_block_alignment)
-        sched = self.moe_sched.get(key)
-        if sched is None:
-            sched = BaseMmaStrategy._simulate_moe_schedule_work_cached(
-                self.shape_m,
-                self.layer.num_experts,
-                ts.bm,
-                self.problem.expert_probability_cv,
-                ts.n_groups,
-                ts.k_iters,
-                ts.grid,
-                ts.cluster_size,
-                ts.merge_mode,
-                ts.sk_block_alignment,
-            )
-            self.moe_sched[key] = sched
-        return sched
-
-    def get_dense_stream_k(self, ts: _TileStatic, tiles: int) -> tuple[float, float, float]:
-        key = (tiles, ts.grid, ts.k_iters, ts.cluster_size, ts.merge_mode, ts.sk_block_alignment)
-        res = self.dense_sk.get(key)
-        if res is None:
-            res = BaseMmaStrategy._simulate_stream_k(
-                tiles=tiles,
-                grid=ts.grid,
-                k_iters=ts.k_iters,
-                cluster_size=ts.cluster_size,
-                merge_mode=ts.merge_mode,
-                block_alignment=ts.sk_block_alignment,
-            )
-            self.dense_sk[key] = res
-        return res
-
-    def config_key(self, cfg: dict[str, Any]) -> tuple:
-        ts = self.layer.tile_static_by_id.get(id(cfg))
-        if ts is not None:
-            return (ts.base_key, bool(cfg["use_stream_k"]))
-        return BaseMmaStrategy._config_key(cfg)
 
 
 class BaseMmaStrategy(Strategy):
@@ -309,25 +155,32 @@ class BaseMmaStrategy(Strategy):
                     valid.append(bn)
         return valid
 
-    def _estimate_tiles(
-        self, problem: TuningProblem, bm: int, bn: int, *, eval_ctx: _ProblemEvalContext | None = None
-    ) -> int:
+    def _estimate_tiles(self, problem: TuningProblem, bm: int, bn: int) -> int:
         layer = problem.layer_config
         eff_n = max(1, layer.shape_n - layer.pad_shape_n)
         n_tiles = max(1, math.ceil(eff_n / bn))
         if self._is_moe(problem):
-            if eval_ctx is not None:
-                m_tiles = max(1, math.ceil(eval_ctx.get_moe_profile(bm).expected_m_blocks))
-            else:
-                m_tiles = max(1, math.ceil(self._moe_profile(problem, bm).expected_m_blocks))
+            m_tiles = max(1, math.ceil(self._moe_profile(problem, bm).expected_m_blocks))
         else:
             m_tiles = max(1, math.ceil(problem.shape_m / bm))
         return m_tiles * n_tiles
 
     @staticmethod
-    def _moe_profile(problem: TuningProblem, block_m: int) -> MoeRowProfile:
-        distributions = get_moe_distributions(problem.expert_probability_cv)
-        return analyze_moe_rows(problem.shape_m, problem.layer_config.num_experts, block_m, distributions)
+    @lru_cache(maxsize=4096)
+    def _moe_profile_cached(
+        shape_m: int, num_experts: int, block_m: int, expert_probability_cv: float
+    ) -> MoeRowProfile:
+        distributions = get_moe_distributions(expert_probability_cv)
+        return analyze_moe_rows(shape_m, num_experts, block_m, distributions)
+
+    @classmethod
+    def _moe_profile(cls, problem: TuningProblem, block_m: int) -> MoeRowProfile:
+        return cls._moe_profile_cached(
+            problem.shape_m,
+            problem.layer_config.num_experts,
+            block_m,
+            problem.expert_probability_cv,
+        )
 
     def _is_supported_device_match(self, problem: TuningProblem) -> bool:
         layer, device = problem.layer_config, problem.device
@@ -504,96 +357,9 @@ class BaseMmaStrategy(Strategy):
             config.get("umma_split_async_loads", False),
         )
 
-    @classmethod
-    def _register_tile_static(
-        cls,
-        problem: TuningProblem,
-        lctx: _LayerEvalCache,
-        template: dict[str, Any],
-        *,
-        cache_id: bool = False,
-    ) -> _TileStatic:
-        base_key = cls._tile_base_key(template)
-        existing = lctx.tile_static_by_key.get(base_key)
-        if existing is not None:
-            if cache_id:
-                lctx.tile_static_by_id[id(template)] = existing
-            return existing
-
-        bm, bn, bk = template["block_shape"]
-        wm, wn, wk = template["warp_shape"]
-        ctas = template["num_ctas_per_sm"]
-        stages = template["num_stages"]
-        mma_type = cls._normalize_mma_type(template.get("mma_type", "mma"))
-        use_ws = bool(template.get("use_warp_spec", False))
-        use_tma = bool(template.get("use_tma", False))
-        use_tma_c = bool(template.get("use_tma_c", False))
-        mc_a, mc_b, cluster_size = cls._get_cluster_dims(template)
-        n_groups = math.ceil(lctx.shape_n / (bn * mc_a))
-        n_tiles = math.ceil(lctx.shape_n / bn)
-        k_iters = math.ceil(lctx.shape_k / bk)
-        grid = ((lctx.num_sms * ctas) // cluster_size) * cluster_size
-        single_cta_grid = (lctx.num_sms // cluster_size) * cluster_size
-        sk_align = cls._stream_k_block_alignment(problem, bk)
-        sm = lctx.sm_version
-        merge_mode = 1 if (sm == 89 and not use_tma_c) else (2 if (100 <= sm < 110 and use_tma_c) else 0)
-        a_share = 0.55 if mc_a > 1 else 1.0
-        b_share = 0.58 if mc_b > 1 else 1.0
-        b_bytes_cta = bn * bk * (lctx.weight_bits / 8.0) * b_share
-        a_bytes_cta = float(bm) * bk * ((lctx.a_bits + lctx.a_scale_bits) / 8.0) * a_share
-        c_tile_bytes = bm * bn * lctx.c_bytes
-        warps_m = bm // wm
-        warps_k = bk // wk
-        math_warps = warps_m * (bn // wn) * warps_k
-        spill_no_partial = cls._mma_spill_excess(problem, template, has_partial=False)
-        spill_partial = cls._mma_spill_excess(problem, template, has_partial=True)
-        template_dp = template | {"use_stream_k": False}
-        template_sk = template | {"use_stream_k": True}
-        ts = _TileStatic(
-            base_key=base_key,
-            template_dp=template_dp,
-            template_sk=template_sk,
-            bm=bm,
-            bn=bn,
-            bk=bk,
-            wm=wm,
-            wn=wn,
-            wk=wk,
-            ctas=ctas,
-            stages=stages,
-            mma_type=mma_type,
-            use_ws=use_ws,
-            use_tma=use_tma,
-            use_tma_c=use_tma_c,
-            mc_a=mc_a,
-            mc_b=mc_b,
-            cluster_size=cluster_size,
-            n_groups=n_groups,
-            n_tiles=n_tiles,
-            k_iters=k_iters,
-            grid=grid,
-            single_cta_grid=single_cta_grid,
-            sk_block_alignment=sk_align,
-            merge_mode=merge_mode,
-            b_bytes_cta=b_bytes_cta,
-            a_bytes_cta=a_bytes_cta,
-            c_tile_bytes=c_tile_bytes,
-            warps_m=warps_m,
-            warps_k=warps_k,
-            math_warps=math_warps,
-            spill_no_partial=spill_no_partial,
-            spill_partial=spill_partial,
-        )
-        lctx.tile_static_by_key[base_key] = ts
-        if cache_id:
-            lctx.tile_static_by_id[id(template)] = ts
-        lctx.tile_static_by_id[id(template_dp)] = ts
-        lctx.tile_static_by_id[id(template_sk)] = ts
-        return ts
-
     @staticmethod
     @lru_cache(maxsize=64)
-    def _layer_eval_cache_for_key(
+    def _layer_tile_cache_for_key(
         strategy_cls: type,
         layer: LayerConfig,
         device: DeviceProfile,
@@ -601,59 +367,20 @@ class BaseMmaStrategy(Strategy):
         use_f16_accum: bool,
         use_batch_invariant: bool,
         use_m_major_input_scale: bool,
-    ) -> _LayerEvalCache:
-        del strategy_cls, use_batch_invariant, use_m_major_input_scale
-        assert device.num_sms is not None
-        shape_n = layer.shape_n - layer.pad_shape_n
-        shape_k = layer.shape_k - layer.pad_shape_k
-        a_bits = layer.a_dtype.num_bits
-        b_bits = layer.b_dtype.num_bits
-        c_bytes = layer.c_dtype.num_bits / 8.0
-        k_scale = 16 // a_bits
-        is_moe = gemm_type != GemmType.DENSE and bool(layer.num_experts)
-        scale_bits = (
-            layer.bs_dtype.num_bits / layer.weight_scale_group_size
-            if layer.is_group_weight_scale and layer.weight_scale_group_size > 0
-            else 0.0
+    ) -> dict[tuple, dict[str, Any] | None]:
+        del (
+            strategy_cls,
+            layer,
+            device,
+            gemm_type,
+            use_f16_accum,
+            use_batch_invariant,
+            use_m_major_input_scale,
         )
-        zp_bits = (
-            b_bits / layer.weight_scale_group_size
-            if layer.has_zero_point and layer.is_group_weight_scale and layer.weight_scale_group_size > 0
-            else 0.0
-        )
-        weight_bits = b_bits + scale_bits + zp_bits
-        a_scale_bits = (
-            layer.as_dtype.num_bits / layer.input_scale_group_size
-            if layer.is_group_input_scale and layer.input_scale_group_size > 0
-            else 0.0
-        )
-        l2_bytes = device.l2_cache_size or 0
-        weight_bytes = shape_n * shape_k * (weight_bits / 8.0)
-        dense_b_l2_miss = (
-            min(1.0, max(0.05, (weight_bytes / l2_bytes - 0.45) / 0.50)) if l2_bytes > 0 else 1.0
-        )
-        return _LayerEvalCache(
-            shape_n=shape_n,
-            shape_k=shape_k,
-            effective_k=shape_k // k_scale,
-            k_scale=k_scale,
-            a_bits=a_bits,
-            b_bits=b_bits,
-            c_bytes=c_bytes,
-            is_moe=is_moe,
-            is_a4=layer.a_dtype.num_bits == 4,
-            num_experts=layer.num_experts,
-            num_sms=device.num_sms,
-            sm_version=device.sm_version,
-            l2_bytes=l2_bytes,
-            weight_bits=weight_bits,
-            a_scale_bits=a_scale_bits,
-            weight_bytes=weight_bytes,
-            dense_b_l2_miss=dense_b_l2_miss,
-        )
+        return {}
 
-    def _get_layer_eval_cache(self, problem: TuningProblem) -> _LayerEvalCache:
-        return self._layer_eval_cache_for_key(
+    def _get_layer_tile_cache(self, problem: TuningProblem) -> dict[tuple, dict[str, Any] | None]:
+        return self._layer_tile_cache_for_key(
             type(self),
             problem.layer_config,
             problem.device,
@@ -661,23 +388,6 @@ class BaseMmaStrategy(Strategy):
             problem.use_f16_accum,
             problem.use_batch_invariant,
             problem.use_m_major_input_scale,
-        )
-
-    def _get_layer_tile_cache(self, problem: TuningProblem) -> dict[tuple, dict[str, Any] | None]:
-        return self._get_layer_eval_cache(problem).tile_cache
-
-    def _make_eval_context(self, problem: TuningProblem) -> _ProblemEvalContext:
-        lctx = self._get_layer_eval_cache(problem)
-        a_bytes_total = problem.shape_m * lctx.shape_k * ((lctx.a_bits + lctx.a_scale_bits) / 8.0)
-        a_l2_miss = (
-            min(1.0, max(0.05, (a_bytes_total / lctx.l2_bytes - 0.35) / 0.50)) if lctx.l2_bytes > 0 else 1.0
-        )
-        return _ProblemEvalContext(
-            problem=problem,
-            layer=lctx,
-            shape_m=problem.shape_m,
-            a_bytes_total=a_bytes_total,
-            a_l2_miss=a_l2_miss,
         )
 
     @staticmethod
@@ -885,12 +595,21 @@ class BaseMmaStrategy(Strategy):
         return max(1, min(upper_bound, 4096))
 
     def _max_useful_dp_ctas(self, problem: TuningProblem, config: dict[str, Any]) -> int:
-        eval_ctx = self._make_eval_context(problem)
-        ts = eval_ctx.get_tile_static(config)
-        tiles = eval_ctx.get_tile_geometry(ts)[0]
+        layer, device = problem.layer_config, problem.device
+        assert device.num_sms is not None
+        bm, bn, _ = config["block_shape"]
+        mc_a, mc_b, cluster_size = self._get_cluster_dims(config)
+        shape_n = max(1, layer.shape_n - layer.pad_shape_n)
+        n_groups = math.ceil(shape_n / (bn * mc_a))
+        if self._is_moe(problem):
+            m_groups = max(1, math.ceil(self._moe_profile(problem, bm).expected_m_blocks))
+        else:
+            m_groups = math.ceil(problem.shape_m / (bm * mc_b))
+        tiles = m_groups * n_groups * cluster_size
+        single_cta_grid = (device.num_sms // cluster_size) * cluster_size
         # Keep at least 2 CTAs/SM reachable in refine: __launch_bounds__(threads, 2)
         # and SM80's 4-stage unroll can still beat 1 CTA/SM even when tiles <= num_sms.
-        return max(2, math.ceil(tiles / max(1, ts.single_cta_grid)))
+        return max(2, math.ceil(tiles / max(1, single_cta_grid)))
 
     def _should_lead_dense_stream_k(
         self,
@@ -1102,38 +821,50 @@ class BaseMmaStrategy(Strategy):
     def _can_flip_stream_k_in_refine(self, problem: TuningProblem, config: dict[str, Any]) -> bool:
         if self._disallows_stream_k(problem, config):
             return False
-        eval_ctx = self._make_eval_context(problem)
-        lctx = eval_ctx.layer
-        ts = eval_ctx.get_tile_static(config)
-        if ts.k_iters < max(4, 2 * ts.sk_block_alignment):
+        layer, device = problem.layer_config, problem.device
+        assert device.num_sms is not None
+        bm, bn, bk = config["block_shape"]
+        shape_n = max(1, layer.shape_n - layer.pad_shape_n)
+        shape_k = max(1, layer.shape_k - layer.pad_shape_k)
+        k_scale = self._k_scale(problem)
+        effective_k = shape_k // k_scale
+        is_a4 = layer.a_dtype.num_bits == 4
+        k_iters = math.ceil(shape_k / bk)
+        sk_align = self._stream_k_block_alignment(problem, bk)
+        if k_iters < max(4, 2 * sk_align):
             return False
 
-        if lctx.is_moe:
+        mc_a, mc_b, cluster_size = self._get_cluster_dims(config)
+        n_groups = math.ceil(shape_n / (bn * mc_a))
+        grid = ((device.num_sms * config["num_ctas_per_sm"]) // cluster_size) * cluster_size
+        cta_groups = grid // cluster_size
+        if cta_groups <= 0:
+            return False
+
+        if self._is_moe(problem):
             # Empirical 9-GPU law: SK win rate is 0-2% when eff_K <= 256 (or <= 128 for A4).
-            min_moe_sk_eff_k = 128 if lctx.is_a4 else 256
-            if lctx.shape_k <= 256 or lctx.effective_k <= min_moe_sk_eff_k:
+            min_moe_sk_eff_k = 128 if is_a4 else 256
+            if shape_k <= 256 or effective_k <= min_moe_sk_eff_k:
                 return False
             if config["use_stream_k"]:
                 return True
-            exp_dp_waves, _, sk_iters, _, _ = eval_ctx.get_moe_schedule(ts)
-            max_sk_waves = 10.0 if lctx.shape_k >= 2048 else 6.0
-            return ts.grid > 0 and sk_iters > 0 and exp_dp_waves < max_sk_waves
+            exp_m_blocks = max(1.0, self._moe_profile(problem, bm).expected_m_blocks)
+            exp_dp_waves = math.ceil((exp_m_blocks * n_groups * cluster_size) / grid)
+            max_sk_waves = 10.0 if shape_k >= 2048 else 6.0
+            return exp_dp_waves < max_sk_waves
 
-        tiles, grid, waves = eval_ctx.get_tile_geometry(ts)
-        tile_groups = tiles // ts.cluster_size
-        cta_groups = grid // ts.cluster_size
-        if cta_groups <= 0 or tile_groups % cta_groups == 0:
+        m_groups = math.ceil(problem.shape_m / (bm * mc_b))
+        tile_groups = m_groups * n_groups
+        rem_groups = tile_groups % cta_groups
+        if rem_groups == 0:
             return False
         if config["use_stream_k"]:
             return True
-        min_sk_k = 512 if lctx.is_a4 else 1024
-        max_sk_waves = 8 if ((lctx.is_a4 and ts.k_iters >= 16) or lctx.effective_k >= 2048) else 5
-        rem_groups = tile_groups % cta_groups
-        has_underhalf_tail = lctx.effective_k >= 2048 and waves <= 24 and rem_groups * 2 < cta_groups
-        if not (lctx.effective_k >= min_sk_k and (waves < max_sk_waves or has_underhalf_tail)):
-            return False
-        eff_sk_work, sk_iters, _ = eval_ctx.get_dense_stream_k(ts, tiles)
-        return sk_iters > 0 and eff_sk_work < waves * ts.k_iters
+        waves = math.ceil(tile_groups / cta_groups)
+        min_sk_k = 512 if is_a4 else 1024
+        max_sk_waves = 8 if ((is_a4 and k_iters >= 16) or effective_k >= 2048) else 5
+        has_underhalf_tail = effective_k >= 2048 and waves <= 24 and rem_groups * 2 < cta_groups
+        return effective_k >= min_sk_k and (waves < max_sk_waves or has_underhalf_tail)
 
     def _iter_refine_rasters(
         self,
@@ -1400,90 +1131,6 @@ class BaseMmaStrategy(Strategy):
         max_group = max(in_group, layer.weight_scale_group_size, 1)
         as_blocks = max(1, (4 * in_group) // block_k) if (in_group > 0 and layer.use_block_scaled_mma) else 1
         return max(1, max_group // block_k, as_blocks)
-
-    @staticmethod
-    def _simulate_stream_k(
-        *,
-        tiles: int,
-        grid: int,
-        k_iters: int,
-        cluster_size: int,
-        merge_mode: int,
-        block_alignment: int,
-    ) -> tuple[float, float, float]:
-        """Mirror scheduler.cuh Stream-K work: return (eff_k_work, sk_iters, actual_slices)."""
-        sk_k_blocks = (
-            ((k_iters + block_alignment - 1) // block_alignment) * block_alignment
-            if block_alignment > 1
-            else k_iters
-        )
-        tile_groups = tiles // cluster_size
-        cta_groups = max(1, grid // cluster_size)
-
-        stream_groups = tile_groups
-        if tile_groups > cta_groups:
-            stream_groups = tile_groups % cta_groups
-            if stream_groups:
-                if merge_mode == 1:
-                    should_merge = stream_groups * 2 <= cta_groups
-                elif merge_mode == 2:
-                    should_merge = True
-                else:
-                    should_merge = stream_groups * 10 <= cta_groups
-                if should_merge:
-                    stream_groups += cta_groups
-
-        dp_waves = (tile_groups - stream_groups) // cta_groups
-        if stream_groups == 0:
-            return float(dp_waves * k_iters), 0.0, 1.0
-
-        min_slice = max(min(sk_k_blocks, 2), math.ceil((sk_k_blocks - 1) / (_MAX_SK_SLICES_PER_TILE - 1)))
-        sk_iters = max(min_slice, (stream_groups * sk_k_blocks + cta_groups - 1) // cta_groups)
-        if block_alignment > 1:
-            sk_iters = ((sk_iters + block_alignment - 1) // block_alignment) * block_alignment
-        actual_slices = sk_k_blocks / sk_iters if sk_k_blocks > sk_iters else 1.0
-        return float(dp_waves * k_iters + sk_iters), float(sk_iters), actual_slices
-
-    @staticmethod
-    @lru_cache(maxsize=8192)
-    def _simulate_moe_schedule_work_cached(
-        shape_m: int,
-        num_experts: int,
-        block_m: int,
-        expert_probability_cv: float,
-        n_groups: int,
-        k_iters: int,
-        grid: int,
-        cluster_size: int,
-        merge_mode: int,
-        block_alignment: int,
-    ) -> tuple[float, float, float, float, float]:
-        distributions = get_moe_distributions(expert_probability_cv)
-        profile = analyze_moe_rows(shape_m, num_experts, block_m, distributions)
-        safe_grid = max(1, grid)
-
-        exp_dp_waves = 0.0
-        exp_sk_work = 0.0
-        exp_sk_iters = 0.0
-        exp_slices = 0.0
-        exp_tiles = 0.0
-        for m_blocks, prob in profile.weighted_m_blocks:
-            tiles = max(1, m_blocks) * n_groups * cluster_size
-            dp_waves = (tiles + safe_grid - 1) // safe_grid
-            sk_work, sk_iters, actual_slices = BaseMmaStrategy._simulate_stream_k(
-                tiles=tiles,
-                grid=safe_grid,
-                k_iters=k_iters,
-                cluster_size=cluster_size,
-                merge_mode=merge_mode,
-                block_alignment=block_alignment,
-            )
-            exp_dp_waves += prob * dp_waves
-            exp_sk_work += prob * sk_work
-            exp_sk_iters += prob * sk_iters
-            exp_slices += prob * actual_slices
-            exp_tiles += prob * tiles
-        return exp_dp_waves, exp_sk_work, exp_sk_iters, exp_slices, exp_tiles
 
     @classmethod
     def _config_key(cls, config: dict[str, Any]) -> tuple:
