@@ -190,7 +190,7 @@ class TmaMmaStrategy(BaseMmaStrategy):
     ) -> tuple[int, int]:
         if config.get("use_warp_spec", False):
             return (1, 1)
-        if not self._is_moe(problem) and use_stream_k and num_stages >= 5:
+        if num_stages >= 5:
             return (1, 1)
         return (num_stages, num_stages)
 

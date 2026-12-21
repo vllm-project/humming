@@ -453,7 +453,7 @@ class Sm10xUmmaStrategy(BaseMmaStrategy):
             n_tiles_128 = max(1, math.ceil(eff_n / bn_primary))
             exp_tiles_8 = self._moe_profile(problem, 8).expected_m_blocks * n_tiles_128
             k_iters_primary = math.ceil(eff_k / primary_bk)
-            is_short_k = k_iters_primary <= 5
+            is_short_k = eff_k <= 768 or k_iters_primary <= 5
 
             if tpe <= 32.0:
                 # Regime 1 (MoE Small-M): low tokens/expert; underfilled grid uses SK on deep K,
@@ -499,9 +499,11 @@ class Sm10xUmmaStrategy(BaseMmaStrategy):
                         emit(bm_c1, 128, primary_bk, cta_group=2, ctas=1, sk_override=False)
                     emit(bm_c1, bn_primary, primary_bk, ctas=1, sk_override=False)
                 else:
-                    if bn_wide is not None:
+                    if bn_wide is not None and not is_short_k:
                         emit(bm_c1, bn_wide, primary_bk, ctas=1, sk_override=False)
                     emit(bm_c2, bn_primary, primary_bk, ctas=2, sk_override=False)
+                    if bn_wide is not None and is_short_k:
+                        emit(bm_c1, bn_wide, primary_bk, ctas=1, sk_override=False)
                     emit(bm_c1, bn_primary, primary_bk, ctas=1, sk_override=False)
                     if 128 in valid_2cta_bns and tpe >= 64.0:
                         emit(bm_c1, 128, primary_bk, cta_group=2, ctas=1, sk_override=False)
@@ -535,12 +537,12 @@ class Sm10xUmmaStrategy(BaseMmaStrategy):
                         emit(min(192, bm_big), bn_wide, primary_bk, ctas=1, sk_override=False)
                     if is_short_k:
                         emit(bm_c2, bn_primary, primary_bk, ctas=2, sk_override=False)
+                        if bn_wide is not None:
+                            emit(min(128, bm_big), bn_wide, primary_bk, ctas=1, sk_override=False)
                         emit(bm_big, bn_primary, primary_bk, ctas=1, sk_override=False)
                     else:
                         emit(bm_big, bn_primary, primary_bk, ctas=1, sk_override=False)
                         emit(bm_c2, bn_primary, primary_bk, ctas=2, sk_override=False)
-                    if bn_wide is not None and is_short_k:
-                        emit(min(192, bm_big), bn_wide, primary_bk, ctas=1, sk_override=False)
                     if 128 in valid_2cta_bns and not is_short_k:
                         emit(bm_big, 128, primary_bk, cta_group=2, ctas=1, sk_override=False)
                 for abk in alt_bks:
@@ -593,6 +595,8 @@ class Sm10xUmmaStrategy(BaseMmaStrategy):
                 else:
                     emit(bm_w1, bn_primary, primary_bk, ctas=1, emit_alt_sk=False)
                     emit(bm_w2, bn_primary, primary_bk, ctas=2, emit_alt_sk=False)
+                if alt_bks:
+                    emit(bm_w1, bn_primary, alt_bks[0], ctas=1, emit_alt_sk=False)
                 if 128 in valid_2cta_bns and m >= 96 and not is_short_k:
                     bm_2cta = self._wave_matched_bm(
                         problem, bn=128, ctas=1, cta_group=2, max_bm=256, min_bm=64
@@ -825,9 +829,9 @@ class Sm10xUmmaStrategy(BaseMmaStrategy):
         if is_moe:
             chunk_choices: tuple[int, ...] = (0,) if current_chunk_rows != 0 else ()
         elif current_chunk_rows == 32:
-            chunk_choices = (0, 64)
+            chunk_choices = (0,)
         elif current_chunk_rows == 0:
-            chunk_choices = (32, 64)
+            chunk_choices = (32,)
         else:
             chunk_choices = (32, 0)
         for alt_chunk_rows in chunk_choices:
