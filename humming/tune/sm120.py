@@ -255,6 +255,9 @@ class Sm120Heuristics(Sm89Heuristics):
                         smem_reuse_mode=config.get("smem_reuse_mode", "all_stages"),
                     ),
                 )
+
+        cls._tune_scaled_mma_pipeline(layer_config, config, gemm_type, use_m_major_input_scale)
+        if gemm_type == GemmType.DENSE:
             cls._tune_blockscale_dense_largeM(
                 layer_config,
                 config,
@@ -263,8 +266,6 @@ class Sm120Heuristics(Sm89Heuristics):
                 use_f16_accum,
                 use_m_major_input_scale,
             )
-
-        cls._tune_scaled_mma_pipeline(layer_config, config, gemm_type, use_m_major_input_scale)
         cls._tune_small_tile_transfers(layer_config, config, gemm_type, shape_m)
         if is_wna16:
             cls._tune_moe_w4a16(layer_config, config, gemm_type, shape_m)
@@ -843,7 +844,8 @@ class Sm120Heuristics(Sm89Heuristics):
         #   with 128 accs out of 170 regs/thread) causes local-memory spills.
         # - Larger bm*bn/(bm+bn) reduces TMA/operand traffic per FLOP.
         if cand.num_stages <= 2:
-            stage_eff = 0.82
+            # L2-resident weights (~200-cycle latency) stall far less on 2 stages than DRAM loads.
+            stage_eff = 0.90 if layer_config.weight_nbytes <= 0.7 * l2_bytes else 0.82
         elif cand.num_stages == 3:
             stage_eff = 0.97
         elif cand.num_stages == 4:
@@ -857,7 +859,7 @@ class Sm120Heuristics(Sm89Heuristics):
         reg_eff = 0.78 if (regs_per_thread - acc_regs) < 52 else 1.00
 
         tile_ai = (bm * bn) / (bm + bn)
-        shape_eff = max(0.5, 1.0 - 12.0 / tile_ai)
+        shape_eff = max(0.5, 1.0 - 15.0 / tile_ai)
 
         peak_tops = current_device.tensorcore_tops.get(str(layer_config.a_dtype), 1000.0)
         compute_time = (effective_tiles * 2.0 * bm * bn * shape_k) / (

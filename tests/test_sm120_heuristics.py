@@ -190,15 +190,26 @@ def test_sm120_blockscale_dense_boundaries(monkeypatch):
     assert cfg_bi["use_stream_k"] is False
 
     # SM121 skips M < 512 (memory-bound on unified memory) and activates for M >= 512.
+    gb10_tops = {
+        "float16": 75.0,
+        "bfloat16": 75.0,
+        "int8": 150.0,
+        "int4": 300.0,
+        "float8e4m3": 150.0,
+        "float8e5m2": 150.0,
+        "float4e2m1": 300.0,
+    }
     monkeypatch.setattr(DeviceInfo, "sm_version", property(lambda self: 121))
     monkeypatch.setattr(DeviceInfo, "sm_count", property(lambda self: 48))
     monkeypatch.setattr(DeviceInfo, "memory_bandwidth_gbps", property(lambda self: 273.0))
     monkeypatch.setattr(DeviceInfo, "l2_cache_size", property(lambda self: 24 * 1024 * 1024))
+    monkeypatch.setattr(DeviceInfo, "tensorcore_tops", property(lambda self: gb10_tops))
     lc_sm121 = _make_blockscale_layer_config(4096, 4096, sm_version=121)
     cfg_sm121_m256 = Sm121Heuristics.get_config(lc_sm121, shape_m=256, gemm_type=GemmType.DENSE)
     cfg_sm121_m4096 = Sm121Heuristics.get_config(lc_sm121, shape_m=4096, gemm_type=GemmType.DENSE)
-    assert cfg_sm121_m256["block_shape"] != cfg_sm121_m4096["block_shape"]
+    assert cfg_sm121_m256["num_stages"] == 2
     assert cfg_sm121_m4096["num_stages"] >= 3
+    assert cfg_sm121_m4096["use_warp_spec"] is False
 
     # Narrow odd-N at odd M on high-SM GPU must keep M-fitted base tile (not 256x128 with idle SMs).
     monkeypatch.setattr(DeviceInfo, "sm_version", property(lambda self: 120))
