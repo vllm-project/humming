@@ -846,13 +846,10 @@ class Sm120Heuristics(Sm89Heuristics):
 
             # If 128x256 would fall back to Stream-K, prefer 128x128 when it fills
             # a single wave cleanly (>= 75% SMs) or fills L2-heavy waves cleanly.
-            weight_bytes = shape_n * shape_k * layer_config.b_dtype.num_bits // 8
+            weight_bytes = layer_config.weight_nbytes
             n128_wave_util = num_tiles_n128 / (math.ceil(num_tiles_n128 / num_sms) * num_sms)
             prefer_one_wave_n128 = (
-                can_use_n256
-                and num_tiles_n256 < num_sms
-                and num_tiles_n128 <= num_sms
-                and num_tiles_n128 >= num_sms * 0.75
+                can_use_n256 and num_tiles_n128 <= num_sms and num_tiles_n128 >= num_sms * 0.75
             )
             prefer_n128_for_l2 = (
                 can_use_n256
@@ -887,9 +884,14 @@ class Sm120Heuristics(Sm89Heuristics):
                     max_stages = 3
         else:
             # A8 MXMMA (MXFP8 / W4A8 / W6A8): prefer 5-stage 128x128 unless 112x256
-            # fills many waves cleanly without Stream-K (high M with wide N).
+            # fills multiple waves cleanly without Stream-K (high M with wide N).
             num_tiles_112x256 = math.ceil(shape_m / 112) * (shape_n // 256) if can_use_n256 else 0
-            if can_use_n256 and shape_m >= 2048 and _should_disable_stream_k(num_tiles_112x256):
+            if (
+                can_use_n256
+                and shape_m >= 2048
+                and num_tiles_112x256 >= num_sms
+                and _should_disable_stream_k(num_tiles_112x256)
+            ):
                 block_shape = (112, 256, block_k)
                 warp_shape = (112, 32, block_k)
                 use_warp_spec = True
@@ -923,7 +925,7 @@ class Sm120Heuristics(Sm89Heuristics):
             return
 
         fitted_stages = None
-        for num_stages in range(min(max_stages, max(2, num_k_iters)), 1, -1):
+        for num_stages in range(max_stages, 1, -1):
             smem = estimate_smem_size_layer(
                 layer_config,
                 block_shape,
@@ -935,7 +937,6 @@ class Sm120Heuristics(Sm89Heuristics):
                 use_tma=True,
                 use_warp_spec=use_warp_spec,
                 use_tma_c=True,
-                raster_group_m=candidate.get("raster_group_m", 1),
                 use_m_major_input_scale=use_m_major_input_scale,
                 output_chunk_rows=0,
             )
