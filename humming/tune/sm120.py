@@ -247,7 +247,7 @@ class Sm120Heuristics(Sm89Heuristics):
                         smem_reuse_mode=config.get("smem_reuse_mode", "all_stages"),
                     ),
                 )
-            cls._tune_blockscale_dense_prefill(
+            cls._tune_blockscale_dense_largeM(
                 layer_config,
                 config,
                 shape_m,
@@ -780,7 +780,7 @@ class Sm120Heuristics(Sm89Heuristics):
         config["num_stages"] = 4 if num_blocks_nk >= current_device.sm_count * 3 else 2
 
     @classmethod
-    def _tune_blockscale_dense_prefill(
+    def _tune_blockscale_dense_largeM(
         cls,
         layer_config,
         config,
@@ -791,8 +791,8 @@ class Sm120Heuristics(Sm89Heuristics):
     ) -> None:
         is_w4a4 = layer_config.a_dtype == dtypes.float4e2m1 and layer_config.b_dtype == dtypes.float4e2m1
         is_w4_w6_a8 = layer_config.a_dtype.num_bits == 8 and layer_config.b_dtype.num_bits < 8
-        # SM120 FP32-accum MXMMA prefill only: SM121's unified memory regresses under
-        # Stream-K at M=256, and M < 128 stays on the decode heuristics.
+        # SM120 FP32-accum MXMMA large-M only: SM121's unified memory regresses under
+        # Stream-K at M=256, and M < 128 stays on the small-M/decode heuristics.
         if cls.sm_version != 120 or not is_mxmma or use_f16_accum or shape_m < 128:
             return
         if not (is_w4a4 or is_w4_w6_a8):

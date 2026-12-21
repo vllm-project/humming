@@ -124,7 +124,7 @@ def _make_blockscale_layer_config(
     )
 
 
-def test_sm120_blockscale_dense_prefill_scales_with_sms(monkeypatch):
+def test_sm120_blockscale_dense_largeM_scales_with_sms(monkeypatch):
     lc_square = _make_blockscale_layer_config(4096, 4096)
 
     # On a 188-SM GPU, M=256 has only 32 128x256 tiles (< half a wave) so it
