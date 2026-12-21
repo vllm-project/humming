@@ -807,8 +807,11 @@ class BaseMmaStrategy(Strategy):
                 non_accum = (36 if is_native else (52 if is_ws else 68)) + (16 if has_partial else 0)
         elif layer.use_block_scaled_mma:
             # Block-scaled MXMMA streams operands at (warp_m + warp_n) // 4 (matching mma.py)
-            # plus ~48 regs for block scales and loop state.
-            non_accum = (warp_m + warp_n) // 4 + 48
+            # plus block scales, loop state, consumer unroll, and non-TMA-C MoE epilogue regs.
+            cons_unroll = int(config.get("consumer_stage_unroll", 1))
+            unroll_extra = 16 * max(0, cons_unroll - 1) if accum_regs > 64 else 0
+            moe_epilogue_extra = 24 if (cls._is_moe(problem) and not config.get("use_tma_c", True)) else 0
+            non_accum = (warp_m + warp_n) // 4 + 64 + unroll_extra + moe_epilogue_extra
         else:
             non_accum = (
                 operand_regs
@@ -835,14 +838,20 @@ class BaseMmaStrategy(Strategy):
         shape_n = layer.shape_n - layer.pad_shape_n
         shape_k = layer.shape_k - layer.pad_shape_k
         n_groups = math.ceil(shape_n / (cols * multi_cast_a))
+        a_bits: float = float(layer.a_dtype.num_bits)
+        b_bits: float = float(layer.b_dtype.num_bits)
+        if layer.is_group_input_scale and layer.as_dtype is not None and layer.input_scale_group_size > 0:
+            a_bits += layer.as_dtype.num_bits / layer.input_scale_group_size
+        if layer.is_group_weight_scale and layer.bs_dtype is not None and layer.weight_scale_group_size > 0:
+            b_bits += layer.bs_dtype.num_bits / layer.weight_scale_group_size
+        bytes_a = a_bits / 8.0
+        bytes_b = b_bits / 8.0
         if self._is_moe(problem):
             profile = self._moe_profile(problem, rows)
             m_groups = max(1, math.ceil(profile.expected_m_blocks))
             tiles_per_expert = profile.expected_m_blocks / profile.expected_active_experts
             if not l2_bytes or m_groups <= 1 or n_groups <= 1 or tiles_per_expert < 1.25:
                 return 1
-            bytes_a = layer.a_dtype.num_bits / 8.0
-            bytes_b = layer.b_dtype.num_bits / 8.0
             expert_weight_bytes = shape_n * shape_k * bytes_b
             if expert_weight_bytes * profile.expected_active_experts <= 0.20 * l2_bytes:
                 return 1
@@ -864,8 +873,6 @@ class BaseMmaStrategy(Strategy):
         if use_stream_k and m_groups == 2 and m_groups * n_groups * cluster_size <= device.num_sms:
             return 1
 
-        bytes_a = layer.a_dtype.num_bits / 8.0
-        bytes_b = layer.b_dtype.num_bits / 8.0
         if shape_n * shape_k * bytes_b <= 0.20 * l2_bytes:
             return 1
 
@@ -959,17 +966,16 @@ class BaseMmaStrategy(Strategy):
         if self._is_moe(problem):
             expected_tiles = self._moe_profile(problem, bm).expected_m_blocks * n_groups
             if moe_dp_preferred:
-                # On Blackwell UMMA MoE, DP wins on >96% of shapes (warp-spec TMEM fixup
-                # and atomic turnstiles outweigh tail-wave savings). Only prefer Stream-K
-                # for severely underfilled 1-CTA deep-K grids (e.g. M <= 16).
-                if ctas >= 2 or k_iters < 12:
+                # On Blackwell UMMA MoE, DP dominates even on small-M shapes (warp-spec TMEM
+                # fixup and atomic turnstiles outweigh tail-wave savings); only offer Stream-K
+                # as a secondary fallback on severely underfilled 1-CTA deep-K grids.
+                if ctas >= 2 or k_iters < 16:
                     return (False,)
-                if expected_tiles < 0.70 * resident_ctas and k_iters >= 16:
-                    return (True, False)
-                if expected_tiles < 0.90 * resident_ctas:
+                if expected_tiles < 0.70 * resident_ctas:
                     return (False, True)
                 return (False,)
-            if expected_tiles < 0.70 * resident_ctas and k_iters >= 12:
+            min_lead_k_iters = 32 if ctas >= 3 else 20
+            if expected_tiles < 0.70 * resident_ctas and k_iters >= min_lead_k_iters:
                 return (True, False)
             waves = math.ceil(expected_tiles / resident_ctas)
             wave_eff = (
@@ -977,7 +983,12 @@ class BaseMmaStrategy(Strategy):
                 if expected_tiles >= resident_ctas
                 else (expected_tiles / resident_ctas)
             )
-            if waves <= 2 and wave_eff < 0.65 and k_iters >= 16:
+            if (
+                waves <= 2
+                and wave_eff < 0.65
+                and k_iters >= min_lead_k_iters
+                and expected_tiles < 1.5 * device.num_sms
+            ):
                 return (True, False)
             if waves <= 4 and wave_eff < 0.80 and k_iters >= 12:
                 return (False, True)

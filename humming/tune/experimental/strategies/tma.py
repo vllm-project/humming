@@ -525,7 +525,8 @@ class TmaMmaStrategy(BaseMmaStrategy):
         if bn == 256:
             wn = 64 if (wm >= 32 or wk < bk or self._is_moe(problem)) else 32
         elif bn == 128:
-            wn = 32 if (a_bits == 16 or bm > 32) else 64
+            is_split_k_small_m = bm <= 8 and wk < bk
+            wn = 64 if is_split_k_small_m else (32 if (a_bits == 16 or bm > 32) else 64)
         else:  # bn == 64
             wn = 32 if a_bits == 16 else 16
         return (wm, wn, wk)
@@ -751,18 +752,28 @@ class TmaMmaStrategy(BaseMmaStrategy):
                 # Wide-N short-K A16 MoE (e.g. 4096x512, 5120x640) saturates SMs at bn=256 and
                 # halves A-traffic; deep-K N=512 (512x4096) prefers bn=128 + Stream-K over bn=64.
                 bm_lead = min_bm
-                is_wide_short_k_a16 = bn_256 is not None and a_bits == 16 and eff_n >= 3072 and eff_k <= 1024
+                exp_m_blocks = self._moe_profile(problem, bm_lead).expected_m_blocks
+                exp_tiles_256 = exp_m_blocks * math.ceil(eff_n / 256)
+                exp_tiles_128 = exp_m_blocks * math.ceil(eff_n / 128)
+                is_wide_short_k_a16 = (
+                    bn_256 is not None
+                    and a_bits == 16
+                    and eff_n >= 3072
+                    and eff_k <= 1024
+                    and exp_tiles_256 >= device.num_sms
+                )
+                is_underfilled_short_k = (
+                    bn_64 is not None and eff_k <= 1024 and exp_tiles_128 < 0.70 * device.num_sms
+                )
                 if is_wide_short_k_a16:
                     bn_lead = 256
+                elif is_underfilled_short_k:
+                    bn_lead = bn_64
                 elif bn_128 is not None and (eff_n > 512 or (eff_n == 512 and eff_k >= 2048)):
                     bn_lead = bn_128
                 else:
                     bn_lead = bn_64 or valid_bns[0]
-                ctas_order = (
-                    (2, 3, 4, 1)
-                    if (a_bits == 8 or (device.sm_version >= 100 and primary_bk >= 128))
-                    else (4, 3, 2, 1)
-                )
+                ctas_order = (2, 3, 4, 1) if a_bits == 8 else (4, 3, 2, 1)
                 use_split_k = bn_lead < 128 or primary_bk >= 128
                 for c in ctas_order:
                     if emit_plain(bm_lead, bn_lead, primary_bk, ctas=c, split_k=use_split_k):

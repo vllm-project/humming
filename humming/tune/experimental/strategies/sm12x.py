@@ -148,6 +148,15 @@ class Sm12xMmaStrategy(BaseMmaStrategy):
         accum_regs = ((warp[0] * warp[1]) // accum_div) * (2 if self._has_partial_accum(problem) else 1)
         if accum_regs > 128 or (accum_regs >= 128 and config["num_ctas_per_sm"] >= 2):
             return False
+        if (
+            config.get("use_warp_spec", False)
+            and layer.use_block_scaled_mma
+            and layer.a_dtype.num_bits == 8
+            and block[0] >= 128
+            and block[1] >= 256
+            and accum_regs >= 128
+        ):
+            return False
         return self._fits_tuning_resources(problem, config)
 
     def _stage_unroll_for_config(
@@ -163,6 +172,10 @@ class Sm12xMmaStrategy(BaseMmaStrategy):
             raw_mma = config["mma_type"]
             mma_type = raw_mma.value if hasattr(raw_mma, "value") else str(raw_mma)
             if mma_type == "mxmma":
+                wm, wn, _ = config["warp_shape"]
+                accum_div = 64 if problem.use_f16_accum else 32
+                if (wm * wn) // accum_div > 64:
+                    return (1, 1)
                 consumer_unroll = min(num_stages, 2) if self._is_moe(problem) else num_stages
                 return (1, consumer_unroll)
             return (1, 1)
@@ -239,7 +252,7 @@ class Sm12xMmaStrategy(BaseMmaStrategy):
 
         extra_fields: dict[str, Any] = {}
         if use_warp_spec:
-            extra_fields["producer_registers"] = 24 if (is_a16 or ctas >= 2) else 40
+            extra_fields["producer_registers"] = 24 if (ctas >= 2 and math_warps >= 8) else 40
         if use_tma and is_indexed:
             extra_fields["use_tma_a"] = False
         if use_tma and layer.is_group_input_scale:
@@ -290,6 +303,8 @@ class Sm12xMmaStrategy(BaseMmaStrategy):
                 warps.append((bm, 32, bk))
                 warps.append((bm, 64, bk))
         elif bn == 128:
+            if bm == 256 and bm % (4 * min_bm) == 0:
+                warps.append((64, 64, bk))
             wm = (bm // 2) if (bm >= 128 and bm % (2 * min_bm) == 0) else bm
             warps.append((wm, 32, bk))
             if bm <= 96:
@@ -554,14 +569,13 @@ class Sm12xMmaStrategy(BaseMmaStrategy):
         if not valid_bns or not valid_bks:
             return
 
-        allow_large_m_mxmma = is_mxmma and eff_m >= 96
-        max_bm_global = 256 if allow_large_m_mxmma else (160 if (is_mxmma and eff_m > 128) else 128)
+        allow_large_m_mxmma = is_mxmma and not is_moe and eff_m >= 96
         clean_steps = _SM12X_MOE_LARGE_M_STEPS if allow_large_m_mxmma else _SM12X_CLEAN_M_STEPS
 
         def max_bm_for_bn(bn: int) -> int:
             if allow_large_m_mxmma:
                 return 256 if bn <= 128 else 128
-            return 160 if (max_bm_global == 160 and bn == 128) else 128
+            return 128
 
         def tighten_bm(bm_base: int, bn: int = 128) -> int:
             cap_bm = max_bm_for_bn(bn)
@@ -827,8 +841,8 @@ class Sm12xMmaStrategy(BaseMmaStrategy):
             bk_cur = pick_bk(mode, bm, bn, use_sk=use_sk)
             return emit(mode, bm, bn, pick_alt_bk(mode, bk_cur, bm), use_sk)
 
-        non_ws_primary = "tma" if is_moe else "plain"
-        non_ws_secondary = "plain" if is_moe else "tma"
+        non_ws_primary = "tma" if (is_moe or is_mxmma) else "plain"
+        non_ws_secondary = "plain" if (is_moe or is_mxmma) else "tma"
 
         n_tiles_64 = layer.shape_n // 64
         is_narrow_n = n_tiles_64 <= max(4, num_sms // 24)
@@ -1241,8 +1255,12 @@ class Sm12xMmaStrategy(BaseMmaStrategy):
         # ------------------------------------------------------------------
         else:
             is_ultra_short_k = not is_bw_starved and eff_k <= 4 * base_k
-            prefer_plain_r3 = is_ultra_short_k or (
-                not is_moe and is_mxmma and not is_bw_starved and is_moderate_narrow_n
+            is_w4a4_mxmma = not is_moe and is_mxmma and layer.a_dtype.num_bits == 4 and b_bits == 4
+            is_a8_mxmma = not is_moe and is_mxmma and layer.a_dtype.num_bits == 8
+            prefer_plain_r3 = (
+                is_ultra_short_k
+                or is_w4a4_mxmma
+                or (not is_moe and is_mxmma and not is_bw_starved and is_moderate_narrow_n)
             )
             m_prim = non_ws_primary if prefer_plain_r3 else "warp_spec"
             m_sec = "warp_spec" if prefer_plain_r3 else non_ws_primary
@@ -1291,6 +1309,8 @@ class Sm12xMmaStrategy(BaseMmaStrategy):
             bm_half = 64
             if is_moe:
                 bm_lead = min(bm_anchor, max_bm_for_bn(bn_wide))
+                if is_mxmma and layer.a_dtype.num_bits == 8 and bm_lead == 128 and bn_wide == 256:
+                    bm_lead = 112
                 bm_half = max(min_bm, min(64, bm_lead // 2))
                 if bm_half == bm_lead and bm_lead > min_bm:
                     bm_half = max(min_bm, bm_lead - 16)
@@ -1313,12 +1333,25 @@ class Sm12xMmaStrategy(BaseMmaStrategy):
                     emit_auto(m_sec, lead_bm, lead_bn, False)
             elif allow_large_m_mxmma and 128 in valid_bns:
                 bm_mx = tighten_bm(256 if eff_m >= 224 else 192, 128)
-                if prefer_plain_r3 and 64 in valid_bns:
+                if prefer_plain_r3 and not is_w4a4_mxmma and 64 in valid_bns:
                     emit_auto(m_prim, 128, 64, False)
                     emit_auto(m_sec, 128, 128, False)
                     emit_auto(m_prim, bm_mx, 128, False)
                     emit_r3_lead(m_prim, 128)
                     lead_bm, lead_bn = 128, 64
+                elif is_a8_mxmma and bn_wide == 256:
+                    # A8 MXMMA warp-spec 128x256 has 12 warps / 128 acc_regs (42 regs headroom -> spill,
+                    # 3 stages); 112x256 (112 acc_regs, 58 headroom) & 128x128 avoid spill at 4-5 stages.
+                    lead_bm, lead_bn = emit_r3_lead(m_prim, 112) or (112, 256)
+                    emit_auto(m_prim, 128, 128, False)
+                    emit_auto(m_prim, lead_bm, lead_bn, True)
+                    emit_auto(m_sec, 128, 256, False)
+                    if is_short_k_r3:
+                        emit_auto(m_prim, 64, 256, False)
+                    emit_auto(m_prim, bm_mx, 128, False)
+                    pad_bm_r3 = pick_pad_bm(bn_mid)
+                    if pad_bm_r3 is not None and problem.shape_m <= 1024:
+                        emit_auto(m_prim, pad_bm_r3, bn_mid, False)
                 else:
                     lead_bm, lead_bn = emit_r3_lead(m_prim, 128) or (128, bn_wide)
                     if is_short_k_r3 and bn_wide == 256:

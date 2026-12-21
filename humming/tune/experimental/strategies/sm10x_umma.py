@@ -290,7 +290,7 @@ class Sm10xUmmaStrategy(BaseMmaStrategy):
         # SM103/SM107 FP4 UMMA enables kUseK96 (1.33x TC throughput) when bk >= 256.
         if a_bits == 4:
             raw_bks = [stage_k, double_k]
-            if not is_raw_weight and layer.b_dtype.num_bits == 3:
+            if not is_raw_weight and eff_k <= 768:
                 raw_bks.append(half_k)
         elif is_moe:
             raw_bks = [double_k, stage_k, min(512, 4 * stage_k)]
@@ -368,19 +368,24 @@ class Sm10xUmmaStrategy(BaseMmaStrategy):
         eff_m = self._moe_tpe(problem) if is_moe else float(problem.shape_m)
         is_sm103_fp4 = device.sm_version in (103, 107) and a_bits == 4
         is_sm103_blk_a8 = device.sm_version in (103, 107) and a_bits == 8 and layer.use_block_scaled_mma
-        allow_double_k_primary = (
-            a_bits >= 8
+        is_a16_double_k = (
+            a_bits == 16
+            and eff_k >= 4 * double_k
+            and (eff_m <= 128.0 or (not is_moe and eff_m <= 256.0 and eff_k >= 1024))
+        )
+        allow_double_k_primary = is_a16_double_k or (
+            a_bits == 8
             and eff_k >= 1024
             and (eff_m <= 64.0 or (is_sm103_blk_a8 and not is_moe and eff_m <= 512.0 and eff_k >= 2048))
         )
         if is_sm103_fp4:
             # For deep-K FP4 (A=0.5B/elem), bk=512 fits >=4 stages and halves K-iters;
-            # mixed-width int2/int3 benefits up to m<=256 (int3 across all M), raw FP4 up to m<=64.
+            # mixed-width sub-4-bit weights (int1/int2/int3) benefit across all M, raw FP4 up to m<=64.
             want_fp4_double_k = (
                 not is_moe
                 and eff_k >= 2048
                 and double_k in valid_bks
-                and (eff_m <= 64.0 or (not is_raw_weight and (layer.b_dtype.num_bits == 3 or eff_m <= 256.0)))
+                and (eff_m <= 64.0 or not is_raw_weight)
             )
             if want_fp4_double_k:
                 primary_bk = double_k
@@ -448,6 +453,21 @@ class Sm10xUmmaStrategy(BaseMmaStrategy):
         bn_primary = 128 if 128 in valid_bns else valid_bns[0]
         bn_wide = 256 if 256 in valid_bns else None
 
+        def emit_wide(
+            bm: int,
+            bk: int,
+            *,
+            sk_override: bool | None = None,
+            emit_alt_sk: bool = False,
+        ) -> bool:
+            if bn_wide is None:
+                return False
+            if emit(bm, bn_wide, bk, ctas=1, sk_override=sk_override, emit_alt_sk=emit_alt_sk):
+                return True
+            if bm > 128:
+                return emit(128, bn_wide, bk, ctas=1, sk_override=sk_override, emit_alt_sk=emit_alt_sk)
+            return False
+
         if is_moe:
             tpe = self._moe_tpe(problem)
             n_tiles_128 = max(1, math.ceil(eff_n / bn_primary))
@@ -456,18 +476,18 @@ class Sm10xUmmaStrategy(BaseMmaStrategy):
             is_short_k = eff_k <= 768 or k_iters_primary <= 5
 
             if tpe <= 32.0:
-                # Regime 1 (MoE Small-M): low tokens/expert; underfilled grid uses SK on deep K,
-                # multi-wave grid favors 2-CTA residency to hide epilogue & dequant latency.
+                # Regime 1 (MoE Small-M): low tokens/expert; DP dominates on Blackwell UMMA
+                # (ctas=2 for multi-wave residency, ctas=1 for underfilled grids; SK only as fallback).
                 bm_lead = min(32, max(8, self._align_m(problem, max(8, math.ceil(tpe * 1.25)), 1)))
                 is_underfilled_deep_k = exp_tiles_8 < 0.70 * num_sms and eff_k >= 2048
                 if is_underfilled_deep_k:
-                    emit(8, bn_primary, primary_bk, ctas=1, sk_override=True)
+                    emit(bm_lead, bn_primary, primary_bk, ctas=1, sk_override=False)
                     for abk in alt_bks:
-                        emit(8, bn_primary, abk, ctas=1, sk_override=True)
-                    emit(8, bn_primary, primary_bk, ctas=1, sk_override=False)
+                        emit(bm_lead, bn_primary, abk, ctas=1, sk_override=False)
+                    emit(8, bn_primary, primary_bk, ctas=1, sk_override=True)
                     if bn_wide is not None:
+                        emit(bm_lead, bn_wide, primary_bk, ctas=1, sk_override=False)
                         emit(8, bn_wide, primary_bk, ctas=1, sk_override=True)
-                        emit(8, bn_wide, primary_bk, ctas=1, sk_override=False)
                 else:
                     # Multi-wave small-M MoE: ctas=2 (bn=128) dominates on TS & SS UMMA.
                     if not emit(bm_lead, bn_primary, primary_bk, ctas=2, sk_override=False):
@@ -493,63 +513,53 @@ class Sm10xUmmaStrategy(BaseMmaStrategy):
                 bm_c1 = min(160, max(48, self._align_m(problem, math.ceil(tpe * 1.15), 1)))
                 if is_raw_weight:
                     emit(bm_c2, bn_primary, primary_bk, ctas=2, sk_override=False)
-                    if bn_wide is not None:
-                        emit(bm_c1, bn_wide, primary_bk, ctas=1, sk_override=False)
+                    emit_wide(bm_c1, primary_bk, sk_override=False)
                     if 128 in valid_2cta_bns and tpe >= 48.0:
                         emit(bm_c1, 128, primary_bk, cta_group=2, ctas=1, sk_override=False)
                     emit(bm_c1, bn_primary, primary_bk, ctas=1, sk_override=False)
                 else:
-                    if bn_wide is not None and not is_short_k:
-                        emit(bm_c1, bn_wide, primary_bk, ctas=1, sk_override=False)
+                    if not is_short_k:
+                        emit_wide(bm_c1, primary_bk, sk_override=False)
                     emit(bm_c2, bn_primary, primary_bk, ctas=2, sk_override=False)
-                    if bn_wide is not None and is_short_k:
-                        emit(bm_c1, bn_wide, primary_bk, ctas=1, sk_override=False)
+                    if is_short_k:
+                        emit_wide(bm_c1, primary_bk, sk_override=False)
                     emit(bm_c1, bn_primary, primary_bk, ctas=1, sk_override=False)
                     if 128 in valid_2cta_bns and tpe >= 64.0:
                         emit(bm_c1, 128, primary_bk, cta_group=2, ctas=1, sk_override=False)
                 for abk in alt_bks:
                     emit(bm_c2, bn_primary, abk, ctas=2, sk_override=False)
-                    if bn_wide is not None:
-                        emit(bm_c1, bn_wide, abk, ctas=1, sk_override=False)
+                    emit_wide(bm_c1, abk, sk_override=False)
                     emit(bm_c1, bn_primary, abk, ctas=1, sk_override=False)
                 for extra_bm in (64, 96, 128):
                     emit(extra_bm, bn_primary, primary_bk, ctas=2, sk_override=False)
-                    if bn_wide is not None:
-                        emit(extra_bm, bn_wide, primary_bk, ctas=1, sk_override=False)
+                    emit_wide(extra_bm, primary_bk, sk_override=False)
             else:
                 # Regime 3 (MoE Large-M): saturated compute-bound MoE.
-                bm_big = min(224, max(128, self._align_m(problem, math.ceil(tpe * 0.85), 1)))
-                bm_c2 = min(128, max(80, self._align_m(problem, math.ceil(tpe * 0.5), 1)))
+                bm_big = min(224, max(128, self._align_m(problem, math.ceil(tpe * 1.05), 1)))
+                bm_c2 = min(128, max(80, self._align_m(problem, math.ceil(tpe * 0.55), 1)))
                 if is_raw_weight:
                     if is_short_k:
                         emit(bm_c2, bn_primary, primary_bk, ctas=2, sk_override=False)
+                        emit_wide(min(192, bm_big), primary_bk, sk_override=False)
                         emit(bm_big, bn_primary, primary_bk, ctas=1, sk_override=False)
                     else:
                         if 128 in valid_2cta_bns:
                             emit(bm_big, 128, primary_bk, cta_group=2, ctas=1, sk_override=False)
                         emit(bm_big, bn_primary, primary_bk, ctas=1, sk_override=False)
                         emit(bm_c2, bn_primary, primary_bk, ctas=2, sk_override=False)
-                    if bn_wide is not None:
-                        emit(min(192, bm_big), bn_wide, primary_bk, ctas=1, sk_override=False)
+                        emit_wide(min(192, bm_big), primary_bk, sk_override=False)
                 else:
-                    # TS UMMA MoE: bn=256 (ctas=1) leads on large-M MoE; bn=128 ctas=1/2 follow.
-                    if bn_wide is not None and not is_short_k:
-                        emit(min(192, bm_big), bn_wide, primary_bk, ctas=1, sk_override=False)
-                    if is_short_k:
-                        emit(bm_c2, bn_primary, primary_bk, ctas=2, sk_override=False)
-                        if bn_wide is not None:
-                            emit(min(128, bm_big), bn_wide, primary_bk, ctas=1, sk_override=False)
-                        emit(bm_big, bn_primary, primary_bk, ctas=1, sk_override=False)
-                    else:
-                        emit(bm_big, bn_primary, primary_bk, ctas=1, sk_override=False)
-                        emit(bm_c2, bn_primary, primary_bk, ctas=2, sk_override=False)
-                    if 128 in valid_2cta_bns and not is_short_k:
+                    # TS UMMA MoE: bn=256 (ctas=1) leads when wide N allows it; when bn_wide is
+                    # unavailable (narrow N or FP4-mixed), bn=128 ctas=2 leads to double occupancy.
+                    emit_wide(min(192, bm_big), primary_bk, sk_override=False)
+                    emit(bm_c2, bn_primary, primary_bk, ctas=2, sk_override=False)
+                    emit(bm_big, bn_primary, primary_bk, ctas=1, sk_override=False)
+                    if 128 in valid_2cta_bns:
                         emit(bm_big, 128, primary_bk, cta_group=2, ctas=1, sk_override=False)
                 for abk in alt_bks:
                     emit(bm_big, bn_primary, abk, ctas=1, sk_override=False)
                     emit(bm_c2, bn_primary, abk, ctas=2, sk_override=False)
-                    if bn_wide is not None:
-                        emit(min(192, bm_big), bn_wide, abk, ctas=1, sk_override=False)
+                    emit_wide(min(192, bm_big), abk, sk_override=False)
                 for extra_bm in (128, 160, 192, 224):
                     emit(extra_bm, bn_primary, primary_bk, ctas=1, sk_override=False)
                     if bn_wide is not None:
@@ -641,21 +651,18 @@ class Sm10xUmmaStrategy(BaseMmaStrategy):
                     emit(bm_1cta, bn_primary, primary_bk, ctas=1, emit_alt_sk=False)
                     if 128 in valid_2cta_bns:
                         emit(bm_2cta, 128, primary_bk, cta_group=2, ctas=1, emit_alt_sk=False)
-                    if bn_wide is not None:
-                        emit(min(192, bm_1cta), bn_wide, primary_bk, ctas=1, emit_alt_sk=False)
+                    emit_wide(min(192, bm_1cta), primary_bk, emit_alt_sk=False)
                 elif use_2cta_lead:
                     emit(bm_2cta, 128, primary_bk, cta_group=2, ctas=1, emit_alt_sk=False)
                     emit(bm_1cta, bn_primary, primary_bk, ctas=1, emit_alt_sk=False)
                     emit(bm_c2, bn_primary, primary_bk, ctas=2, emit_alt_sk=False)
-                    if bn_wide is not None:
-                        emit(min(192, bm_1cta), bn_wide, primary_bk, ctas=1, emit_alt_sk=False)
+                    emit_wide(min(192, bm_1cta), primary_bk, emit_alt_sk=False)
                 else:
                     emit(bm_1cta, bn_primary, primary_bk, ctas=1, emit_alt_sk=False)
                     if 128 in valid_2cta_bns:
                         emit(bm_2cta, 128, primary_bk, cta_group=2, ctas=1, emit_alt_sk=False)
                     emit(bm_c2, bn_primary, primary_bk, ctas=2, emit_alt_sk=False)
-                    if bn_wide is not None:
-                        emit(min(192, bm_1cta), bn_wide, primary_bk, ctas=1, emit_alt_sk=False)
+                    emit_wide(min(192, bm_1cta), primary_bk, emit_alt_sk=False)
 
                 for abk in alt_bks:
                     if 128 in valid_2cta_bns and not is_short_k:

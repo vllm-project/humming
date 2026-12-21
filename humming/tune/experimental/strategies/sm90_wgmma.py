@@ -231,6 +231,7 @@ class Sm90WgmmaStrategy(BaseMmaStrategy):
         non_accum = (
             (28 if (is_same_width and is_warp_spec) else (40 if (is_same_width or is_warp_spec) else 52))
             + (16 if not is_warp_spec else 0)
+            + (8 if int(config.get("consumer_stage_unroll", 1)) > 1 else 0)
             + (24 if (has_partial_a8 and not is_same_width) else (12 if has_partial_a8 else 0))
         )
         return total_acc + non_accum <= self._math_register_budget(problem, config)
@@ -673,7 +674,7 @@ class Sm90WgmmaStrategy(BaseMmaStrategy):
                     emit("warp_spec", bm_ws, 128, primary_bk, wn=16, ctas=1)
             else:
                 # Regime 3 (MoE Large-M): saturated compute-bound warp_spec WGMMA.
-                bm_uncapped = min(max_bm, max(64, self._align_bm(problem, math.ceil(tpe * 0.85), max_bm)))
+                bm_uncapped = min(max_bm, max(64, self._align_bm(problem, math.ceil(tpe * 1.1), max_bm)))
                 has_partial_a8 = self._has_partial_accum_a8(problem)
                 bm_big = min(bm_uncapped, 64 if not is_same_width else 96) if has_partial_a8 else bm_uncapped
                 bm_c2 = min(

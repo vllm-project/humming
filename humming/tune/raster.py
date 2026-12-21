@@ -21,8 +21,8 @@ def raster_group_m(
     shape_k: int,
     block_m: int,
     block_n: int,
-    a_dtype_bits: int,
-    b_dtype_bits: int,
+    a_dtype_bits: int | float,
+    b_dtype_bits: int | float,
     l2_bytes: int,
     num_sms: int,
     *,
@@ -53,14 +53,20 @@ def raster_group_m(
 
 def raster_group_m_for_config(layer_config, block_shape, multicast_a: int = 1) -> int:
     block_m, block_n = block_shape[0], block_shape[1]
+    a_dtype_bits: int | float = layer_config.a_dtype.num_bits
+    b_dtype_bits: int | float = layer_config.b_dtype.num_bits
+    if layer_config.is_group_input_scale and layer_config.as_dtype is not None:
+        a_dtype_bits += layer_config.as_dtype.num_bits / layer_config.input_scale_group_size
+    if layer_config.is_group_weight_scale and layer_config.bs_dtype is not None:
+        b_dtype_bits += layer_config.bs_dtype.num_bits / layer_config.weight_scale_group_size
     return raster_group_m(
         shape_m=block_m * 4096,
         shape_n=layer_config.shape_n,
         shape_k=layer_config.shape_k,
         block_m=block_m,
         block_n=block_n,
-        a_dtype_bits=layer_config.a_dtype.num_bits,
-        b_dtype_bits=layer_config.b_dtype.num_bits,
+        a_dtype_bits=a_dtype_bits,
+        b_dtype_bits=b_dtype_bits,
         l2_bytes=current_device.l2_cache_size,
         num_sms=current_device.sm_count,
         multicast_a=multicast_a,
