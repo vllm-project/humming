@@ -155,7 +155,7 @@ def test_sm120_blockscale_dense_configs_fit_resource_budgets(
         lc, gemm_type=GemmType.DENSE, use_m_major_input_scale=use_m_major_input_scale
     )
     unique_configs = {json.dumps(cfg, sort_keys=True) for _, _, cfg in configs}
-    assert len(unique_configs) <= 24
+    assert len(unique_configs) <= 32
     for lo, hi, cfg in configs:
         err = get_register_budget_error(
             lc, create_tuning_config(cfg), use_f16_accum=cfg.get("use_f16_accum", False)

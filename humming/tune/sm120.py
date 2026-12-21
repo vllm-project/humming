@@ -831,7 +831,7 @@ class Sm120Heuristics(Sm89Heuristics):
                 sk_k_per_cta = max(math.ceil(sk_total_k / resident_ctas), min_slice_iters)
                 active_ctas = min(resident_ctas, math.ceil(sk_total_k / sk_k_per_cta))
                 idle_scale = resident_ctas / max(active_ctas, 1)
-                sk_overhead = 1.0 + 1.5 / max(sk_k_per_cta, 1)
+                sk_overhead = 1.05 + 1.5 / max(sk_k_per_cta, 1)
                 l2_sk_penalty = 1.02 if layer_config.weight_nbytes > 0.7 * l2_bytes else 1.0
                 effective_tiles = dp_tiles + sk_tiles * sk_overhead * l2_sk_penalty * idle_scale
         else:
@@ -844,8 +844,14 @@ class Sm120Heuristics(Sm89Heuristics):
         #   with 128 accs out of 170 regs/thread) causes local-memory spills.
         # - Larger bm*bn/(bm+bn) reduces TMA/operand traffic per FLOP.
         if cand.num_stages <= 2:
-            # L2-resident weights (~200-cycle latency) stall far less on 2 stages than DRAM loads.
-            stage_eff = 0.90 if layer_config.weight_nbytes <= 0.7 * l2_bytes else 0.82
+            # L2-resident weights (~200-cycle latency) and lower-TOPS A8 non-Stream-K tiles
+            # stall far less on 2 stages than DRAM-bound W4A4 or Stream-K tiles.
+            if layer_config.weight_nbytes <= 0.7 * l2_bytes or (
+                layer_config.a_dtype.num_bits == 8 and not cand.use_stream_k
+            ):
+                stage_eff = 0.92
+            else:
+                stage_eff = 0.82
         elif cand.num_stages == 3:
             stage_eff = 0.97
         elif cand.num_stages == 4:
@@ -856,10 +862,13 @@ class Sm120Heuristics(Sm89Heuristics):
         total_threads_per_sm = max(analysis.num_threads * effective_ctas_per_sm, 1)
         regs_per_thread = min(255, current_device.max_registers_per_sm // total_threads_per_sm)
         acc_regs = (cand.warp_shape[0] * cand.warp_shape[1]) // 32
-        reg_eff = 0.78 if (regs_per_thread - acc_regs) < 52 else 1.00
+        if (regs_per_thread - acc_regs) < 52 and (cand.use_stream_k or layer_config.a_dtype.num_bits == 4):
+            reg_eff = 0.78
+        else:
+            reg_eff = 1.00
 
         tile_ai = (bm * bn) / (bm + bn)
-        shape_eff = max(0.5, 1.0 - 15.0 / tile_ai)
+        shape_eff = max(0.5, 1.0 - 20.0 / tile_ai)
 
         peak_tops = current_device.tensorcore_tops.get(str(layer_config.a_dtype), 1000.0)
         compute_time = (effective_tiles * 2.0 * bm * bn * shape_k) / (
@@ -894,10 +903,13 @@ class Sm120Heuristics(Sm89Heuristics):
         use_f16_accum: bool,
         use_m_major_input_scale: bool,
     ) -> None:
-        # Covers all SM120/SM121 block-scaled MMA families: W4A4 (NVFP4/MXFP4) and A8 (MXFP8/W4A8/W6A8).
-        is_w4a4 = layer_config.a_dtype == dtypes.float4e2m1 and layer_config.b_dtype == dtypes.float4e2m1
+        # Covers same-width SM120/SM121 block-scaled MMA families: W4A4 (NVFP4/MXFP4) and
+        # W8A8 (MXFP8). Mixed-width MX (W4A8/W6A8) already uses (112, 256, 64) + _tune_mxmma_dense.
         if not is_mxmma or use_f16_accum or shape_m < cls.blockscale_dense_largeM_min_m:
             return
+        if layer_config.a_dtype.num_bits != layer_config.b_dtype.num_bits:
+            return
+        is_w4a4 = layer_config.a_dtype == dtypes.float4e2m1 and layer_config.b_dtype == dtypes.float4e2m1
         if not (is_w4a4 or layer_config.a_dtype.num_bits == 8):
             return
 
@@ -949,6 +961,10 @@ class Sm120Heuristics(Sm89Heuristics):
 
         for name, block_shape, warp_shape, use_warp_spec, max_stages in tile_specs:
             if shape_n % block_shape[1] != 0:
+                continue
+            # Never replace an M-fitted small-tile grid with a large tile that undersubscribes
+            # the GPU (forces heavy Stream-K K-splitting and severe contention on narrow N).
+            if math.ceil(shape_m / block_shape[0]) * (shape_n // block_shape[1]) < current_device.sm_count:
                 continue
             fitted_analysis = None
             for num_stages in range(max_stages, 1, -1):
