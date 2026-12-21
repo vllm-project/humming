@@ -882,6 +882,14 @@ class Sm120Heuristics(Sm89Heuristics):
                 warp_shape = (112, 32, block_k)
 
         block_m, block_n, _ = block_shape
+        # Keep the base heuristic's M-fitted tile when it already fits >= 3 pipeline
+        # stages and our fixed block_m would add > 10% extra M-padding waste.
+        base_block_m = config["block_shape"][0]
+        base_padded_m = math.ceil(shape_m / base_block_m) * base_block_m
+        cand_padded_m = math.ceil(shape_m / block_m) * block_m
+        if config.get("num_stages", 0) >= 3 and cand_padded_m > base_padded_m * 1.10:
+            return
+
         num_blocks_m = math.ceil(shape_m / block_m)
         num_blocks_n = shape_n // block_n
         num_output_tiles = num_blocks_m * num_blocks_n

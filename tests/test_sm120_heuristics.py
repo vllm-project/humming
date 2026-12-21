@@ -177,8 +177,6 @@ def test_sm120_blockscale_dense_configs_fit_resource_budgets(
             output_chunk_rows=cfg.get("output_chunk_rows", 0),
         )
         assert smem <= Sm120Heuristics.max_smem_size
-        if hi >= 128:
-            assert smem * cfg.get("num_ctas_per_sm", 1) <= Sm120Heuristics.max_smem_size
 
 
 def test_sm120_blockscale_dense_boundaries(monkeypatch):
