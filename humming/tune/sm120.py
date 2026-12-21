@@ -247,7 +247,7 @@ class Sm120Heuristics(Sm89Heuristics):
                         smem_reuse_mode=config.get("smem_reuse_mode", "all_stages"),
                     ),
                 )
-            cls._tune_mxmma_dense_prefill(
+            cls._tune_blockscale_dense_prefill(
                 layer_config,
                 config,
                 shape_m,
@@ -780,7 +780,7 @@ class Sm120Heuristics(Sm89Heuristics):
         config["num_stages"] = 4 if num_blocks_nk >= current_device.sm_count * 3 else 2
 
     @classmethod
-    def _tune_mxmma_dense_prefill(
+    def _tune_blockscale_dense_prefill(
         cls,
         layer_config,
         config,
