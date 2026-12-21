@@ -247,6 +247,14 @@ class Sm120Heuristics(Sm89Heuristics):
                         smem_reuse_mode=config.get("smem_reuse_mode", "all_stages"),
                     ),
                 )
+            cls._tune_native_fp4_dense(
+                layer_config,
+                config,
+                shape_m,
+                is_mxmma,
+                use_f16_accum,
+                use_m_major_input_scale,
+            )
 
         cls._tune_scaled_mma_pipeline(layer_config, config, gemm_type, use_m_major_input_scale)
         cls._tune_small_tile_transfers(layer_config, config, gemm_type, shape_m)
@@ -770,6 +778,148 @@ class Sm120Heuristics(Sm89Heuristics):
         config["block_shape"] = candidate_block_shape
         config["warp_shape"] = candidate_warp_shape
         config["num_stages"] = 4 if num_blocks_nk >= current_device.sm_count * 3 else 2
+
+    @classmethod
+    def _tune_native_fp4_dense(
+        cls,
+        layer_config,
+        config,
+        shape_m: int,
+        is_mxmma: bool,
+        use_f16_accum: bool,
+        use_m_major_input_scale: bool,
+    ) -> None:
+        is_nvfp4 = (
+            cls.sm_version == 120
+            and is_mxmma
+            and layer_config.a_dtype == dtypes.float4e2m1
+            and layer_config.b_dtype == dtypes.float4e2m1
+            and layer_config.bs_dtype == dtypes.float8e4m3
+            and layer_config.input_scale_group_size == 16
+            and layer_config.weight_scale_group_size == 16
+            and not use_f16_accum
+        )
+        if not is_nvfp4 or shape_m < 112:
+            return
+
+        shape_n = layer_config.shape_n
+        shape_k = layer_config.shape_k
+        if shape_k <= 1024 or shape_k % 128 != 0 or shape_n % 128 != 0:
+            return
+
+        num_sms = current_device.sm_count
+        k_iters = shape_k // 128
+        m_tiles = math.ceil(shape_m / 128)
+        can_use_n256 = shape_n % 256 == 0
+        tiles_n256 = m_tiles * (shape_n // 256) if can_use_n256 else 0
+        is_n256_sparse = tiles_n256 * 2 < num_sms and tiles_n256 * k_iters < num_sms * 24
+
+        min_dp_util = 0.93 if k_iters > 64 else 0.88
+        min_many_wave_util = 0.90 if k_iters > 64 else 0.85
+        many_waves_threshold = 10 if k_iters > 64 else 6
+
+        def _is_dp_friendly(num_tiles: int) -> bool:
+            num_waves = math.ceil(num_tiles / num_sms)
+            wave_util = num_tiles / (num_waves * num_sms)
+            if wave_util >= min_dp_util:
+                return True
+            return num_waves >= many_waves_threshold and wave_util >= min_many_wave_util
+
+        # If 128x256 would fall back to Stream-K on L2-heavy weights, prefer 128x128
+        # when it fills data-parallel waves cleanly so L2 rasterization stays active.
+        weight_bytes = shape_n * shape_k * layer_config.b_dtype.num_bits // 8
+        tiles_n128 = m_tiles * (shape_n // 128)
+        n128_wave_util = tiles_n128 / (math.ceil(tiles_n128 / num_sms) * num_sms)
+        prefer_l2_n128 = (
+            can_use_n256
+            and not is_n256_sparse
+            and not _is_dp_friendly(tiles_n256)
+            and m_tiles >= 4
+            and weight_bytes * 2 > current_device.l2_cache_size
+            and n128_wave_util >= 0.93
+        )
+
+        block_shape = (128, 128, 128)
+        warp_shape = (64, 32, 128)
+        use_warp_spec = True
+        max_stages = 5
+
+        if can_use_n256 and not is_n256_sparse and not prefer_l2_n128:
+            # Square 64x64 warps without warp-spec keep 255 regs/thread and fit 3 stages.
+            block_shape = (128, 256, 128)
+            warp_shape = (64, 64, 128)
+            use_warp_spec = False
+            max_stages = 3
+        elif not can_use_n256 and shape_m >= 256 and m_tiles >= 2:
+            tiles_m256 = math.ceil(shape_m / 256) * (shape_n // 128)
+            is_m256_sparse = tiles_m256 * 2 < num_sms and tiles_m256 * k_iters < num_sms * 24
+            if not is_m256_sparse:
+                block_shape = (256, 128, 128)
+                warp_shape = (64, 64, 128)
+                use_warp_spec = False
+                max_stages = 3
+
+        block_m, block_n, block_k = block_shape
+        num_blocks_m = math.ceil(shape_m / block_m)
+        num_blocks_n = shape_n // block_n
+        num_output_tiles = num_blocks_m * num_blocks_n
+
+        # Prefer data-parallel with L2 rasterization once tail-wave loss is smaller
+        # than Stream-K's reduction overhead; longer K amortizes Stream-K better.
+        use_stream_k = not _is_dp_friendly(num_output_tiles)
+
+        candidate = config | {
+            "block_shape": block_shape,
+            "warp_shape": warp_shape,
+            "num_ctas_per_sm": 1,
+            "use_tma": True,
+            "use_warp_spec": use_warp_spec,
+            "use_stream_k": use_stream_k,
+            "smem_reuse_mode": "all_stages",
+            "output_chunk_rows": 0,
+        }
+        for key in [key for key in candidate if key.startswith("use_tma_")]:
+            candidate.pop(key)
+        candidate.pop("num_sms", None)
+        if not use_stream_k and num_blocks_m >= 2 and num_blocks_n >= 4:
+            if num_blocks_m >= 16:
+                candidate["raster_group_m"] = 8
+            elif num_blocks_m >= 4:
+                candidate["raster_group_m"] = 4
+            else:
+                candidate["raster_group_m"] = 2
+        else:
+            candidate.pop("raster_group_m", None)
+
+        if cls._get_register_budget_error(layer_config, candidate):
+            return
+
+        fitted_stages = None
+        for num_stages in range(min(max_stages, max(2, k_iters)), 1, -1):
+            smem = estimate_smem_size_layer(
+                layer_config,
+                block_shape,
+                GemmType.DENSE,
+                num_stages,
+                mma_type=MmaType.MXMMA,
+                warp_shape=warp_shape,
+                smem_reuse_mode="all_stages",
+                use_tma=True,
+                use_warp_spec=use_warp_spec,
+                use_tma_c=True,
+                raster_group_m=candidate.get("raster_group_m", 1),
+                use_m_major_input_scale=use_m_major_input_scale,
+                output_chunk_rows=0,
+            )
+            if smem <= cls.max_smem_size:
+                fitted_stages = num_stages
+                break
+        if fitted_stages is None:
+            return
+
+        candidate["num_stages"] = fitted_stages
+        config.clear()
+        config.update(candidate)
 
     @classmethod
     def _should_use_stream_k(cls, layer_config, config, shape_m: int) -> bool:
