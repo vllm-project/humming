@@ -97,6 +97,8 @@ class Sm10xUmmaStrategy(BaseMmaStrategy):
             return False
         if bk * a_bits < 512:
             return False
+        if self._is_moe(problem) and a_bits == 16 and bm >= 128 and bk >= 256:
+            return False
         if not self._is_depth_aligned_to_scales(problem, bk):
             return False
         if config["num_stages"] < 2:
@@ -294,11 +296,11 @@ class Sm10xUmmaStrategy(BaseMmaStrategy):
                 raw_bks.append(half_k)
         elif is_moe:
             raw_bks = [double_k, stage_k, min(512, 4 * stage_k)]
-            if a_bits == 16 and eff_k <= 1024:
+            if a_bits == 16 and eff_k <= 512:
                 raw_bks.append(half_k)
         else:
             raw_bks = [double_k, stage_k]
-            if eff_k <= 2048 or layer.shape_k % stage_k != 0:
+            if (eff_k <= 512 if a_bits == 16 else eff_k <= 2048) or layer.shape_k % stage_k != 0:
                 raw_bks.append(half_k)
 
         valid = [bk for bk in dict.fromkeys(raw_bks) if is_valid_bk(bk)]

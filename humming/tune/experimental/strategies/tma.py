@@ -177,6 +177,14 @@ class TmaMmaStrategy(BaseMmaStrategy):
         accum_regs = ((warp[0] * warp[1]) // accum_div) * (2 if self._has_partial_accum(problem) else 1)
         if accum_regs > 128:
             return False
+        if not config.get("use_warp_spec", False) and block[0] >= 64 and block[2] >= 256:
+            return False
+        if (
+            not config.get("use_warp_spec", False)
+            and self._has_partial_accum(problem)
+            and (warp[2] >= 512 or (accum_regs >= 128 and warp[2] >= 256))
+        ):
+            return False
 
         return self._fits_tuning_resources(problem, config)
 
@@ -191,6 +199,8 @@ class TmaMmaStrategy(BaseMmaStrategy):
         if config.get("use_warp_spec", False):
             return (1, 1)
         if num_stages >= 5:
+            return (1, 1)
+        if self._has_partial_accum(problem) and config["block_shape"][2] >= 256:
             return (1, 1)
         return (num_stages, num_stages)
 

@@ -219,8 +219,8 @@ class Sm90WgmmaStrategy(BaseMmaStrategy):
             return False
         if not self._fits_tuning_resources(problem, config):
             return False
-        # Non-WS WGMMA unrolling >=4 fused-E8M0 scale groups per stage causes severe register spills.
-        if not is_warp_spec and layer.use_fused_e8m0_scale and bk >= 128:
+        # Non-WS WGMMA unrolling >=4 fused-E8M0 scale groups or deep bk>=256 at bm>=32 causes severe spills.
+        if not is_warp_spec and ((layer.use_fused_e8m0_scale and bk >= 128) or (bm >= 32 and bk >= 256)):
             return False
 
         # Guard against severe local-memory spills on dual-accumulator or register-sourced tiles.

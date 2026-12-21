@@ -172,9 +172,10 @@ class Sm12xMmaStrategy(BaseMmaStrategy):
             raw_mma = config["mma_type"]
             mma_type = raw_mma.value if hasattr(raw_mma, "value") else str(raw_mma)
             if mma_type == "mxmma":
+                bm = config["block_shape"][0]
                 wm, wn, _ = config["warp_shape"]
                 accum_div = 64 if problem.use_f16_accum else 32
-                if (wm * wn) // accum_div > 64:
+                if (wm * wn) // accum_div > 64 or (bm >= 96 and num_stages >= 7):
                     return (1, 1)
                 consumer_unroll = min(num_stages, 2) if self._is_moe(problem) else num_stages
                 return (1, consumer_unroll)
@@ -186,7 +187,10 @@ class Sm12xMmaStrategy(BaseMmaStrategy):
         ctas = config.get("num_ctas_per_sm", 1)
         is_plain_mxfp8 = layer.mxmma_supported and layer.is_group_input_scale and layer.a_dtype.num_bits == 8
         should_cap_unroll = is_plain_mxfp8 and (warp_k == 64 or warp_n == 64)
-        use_full_unroll = not self._is_moe(problem) and bm <= 32 and ctas == 1 and not should_cap_unroll
+        max_unroll_bm = 16 if self._has_partial_accum(problem) else 32
+        use_full_unroll = (
+            not self._is_moe(problem) and bm <= max_unroll_bm and ctas == 1 and not should_cap_unroll
+        )
         unroll = num_stages if use_full_unroll else 1
         return (unroll, unroll)
 
