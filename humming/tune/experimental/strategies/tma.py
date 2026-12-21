@@ -606,9 +606,12 @@ class TmaMmaStrategy(BaseMmaStrategy):
 
         # Primary bk: wider bk (128) for Dense small-M memory-bound and SM10x deep-K MoE;
         # compact bk (64) for SM90 MoE (higher stage residency at ctas=3/4) and compute-bound large-M.
+        is_tiny_l2_dense = not is_moe and eff_n <= 1024 and eff_k <= 1024
         if a_bits == 16:
+            is_small_m_dense = eff_m <= 64.0 or (is_tiny_l2_dense and eff_m <= 256.0)
+            want_bk128_dense = not is_moe and eff_k >= 512 and is_small_m_dense
             want_bk128_moe = is_moe and device.sm_version >= 100 and eff_m <= 64.0 and eff_k >= 1536
-            want_bk = 128 if ((not is_moe and eff_m <= 64.0 and eff_k >= 512) or want_bk128_moe) else 64
+            want_bk = 128 if (want_bk128_dense or want_bk128_moe) else 64
         elif a_bits == 8 and is_moe and eff_m <= 8.0 and eff_k >= 1536 and 256 in bks:
             want_bk = 256
         elif a_bits == 8 and not is_moe and eff_m > 128.0 and 64 in bks:
@@ -745,9 +748,16 @@ class TmaMmaStrategy(BaseMmaStrategy):
             tpe = eff_m
             if tpe <= 4.0:
                 # Regime 1 (MoE Small-M): plain cp.async with high multi-CTA dominates.
-                # For 8-bit A (FP8/INT8), ctas=2 avoids register/stage squeeze vs ctas=4.
+                # Wide-N short-K A16 MoE (e.g. 4096x512, 5120x640) saturates SMs at bn=256 and
+                # halves A-traffic; deep-K N=512 (512x4096) prefers bn=128 + Stream-K over bn=64.
                 bm_lead = min_bm
-                bn_lead = bn_128 if (bn_128 is not None and eff_n > 512) else (bn_64 or valid_bns[0])
+                is_wide_short_k_a16 = bn_256 is not None and a_bits == 16 and eff_n >= 3072 and eff_k <= 1024
+                if is_wide_short_k_a16:
+                    bn_lead = 256
+                elif bn_128 is not None and (eff_n > 512 or (eff_n == 512 and eff_k >= 2048)):
+                    bn_lead = bn_128
+                else:
+                    bn_lead = bn_64 or valid_bns[0]
                 ctas_order = (
                     (2, 3, 4, 1)
                     if (a_bits == 8 or (device.sm_version >= 100 and primary_bk >= 128))
@@ -757,12 +767,19 @@ class TmaMmaStrategy(BaseMmaStrategy):
                 for c in ctas_order:
                     if emit_plain(bm_lead, bn_lead, primary_bk, ctas=c, split_k=use_split_k):
                         break
+                is_sm10x_same_a8 = device.sm_version >= 100 and a_bits == 8 and layer.b_dtype.num_bits == 8
+                if is_sm10x_same_a8:
+                    emit_ws(bm_lead, bn_lead, primary_bk, ctas=2)
                 for c in ctas_order:
                     if emit_plain(bm_lead, bn_lead, primary_bk, ctas=c, use_tma=True):
                         break
-                if bn_256 is not None:
+                if bn_256 is not None and bn_lead != 256:
                     for c in ctas_order:
                         if emit_plain(bm_lead, bn_256, primary_bk, ctas=c):
+                            break
+                elif bn_128 is not None and bn_lead != 128:
+                    for c in ctas_order:
+                        if emit_plain(bm_lead, bn_128, primary_bk, ctas=c, split_k=primary_bk >= 128):
                             break
                 if bn_64 is not None and bn_lead != 64:
                     for c in ctas_order:
@@ -841,11 +858,11 @@ class TmaMmaStrategy(BaseMmaStrategy):
                     if (bn_128 is not None and eff_n >= 128 * num_sms)
                     else (bn_64 if bn_64 is not None else valid_bns[0])
                 )
-                bk_small = (
-                    256
-                    if (256 in bks and a_bits == 16 and eff_k >= 1024 and n_tiles_64 < num_sms)
-                    else primary_bk
+                want_bk256_small = 256 in bks and (
+                    (a_bits == 16 and eff_k >= 1024 and n_tiles_64 < num_sms)
+                    or (a_bits == 8 and eff_n <= 1024 and eff_k >= 512)
                 )
+                bk_small = 256 if want_bk256_small else primary_bk
                 small_alt_bks = [bk for bk in bks if bk != bk_small]
                 prefer_c2 = (n_tiles_64 * math.ceil(m / bm_tight) > num_sms) or (
                     eff_k >= 4096 and n_tiles_64 >= num_sms // 2

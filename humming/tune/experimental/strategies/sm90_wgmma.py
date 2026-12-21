@@ -497,11 +497,14 @@ class Sm90WgmmaStrategy(BaseMmaStrategy):
         is_tiny_l2_dense = not is_moe and eff_n <= 1024 and eff_k <= 1024
         if a_bits == 16:
             want_bk128_tiny = is_tiny_l2_dense and eff_m <= 256.0 and 128 in bks
+            want_bk64_h20_moe = is_moe and is_h20 and eff_m <= 8.0 and 64 in bks
             primary_bk = (
                 128
                 if want_bk128_tiny
                 else (
-                    64 if (64 in bks and (eff_m > 48.0 or eff_k <= 1024)) else (128 if 128 in bks else bks[0])
+                    64
+                    if (64 in bks and (eff_m > 48.0 or eff_k <= 1024 or want_bk64_h20_moe))
+                    else (128 if 128 in bks else bks[0])
                 )
             )
         else:
@@ -601,7 +604,10 @@ class Sm90WgmmaStrategy(BaseMmaStrategy):
                 bm_lead = min(24, max(8, self._align_bm(problem, max(8, math.ceil(tpe * 1.5)), max_bm)))
                 lead_mode = "plain" if (tpe <= 4.0 or is_indexed) else "warp_spec"
                 alt_mode = "warp_spec" if lead_mode == "plain" else "plain"
-                bn_lead = bn_256 if (bn_256 is not None and eff_n >= 1024 and tpe >= 2.0) else bn_128
+                use_bn256_moe_r1 = bn_256 is not None and (
+                    (is_h20 and eff_n >= 512) or (eff_n >= 1024 and tpe >= 2.0)
+                )
+                bn_lead = bn_256 if use_bn256_moe_r1 else bn_128
                 wn_lead = 64 if (bn_lead == 256 and bm_lead <= 24) else (32 if bn_lead >= 128 else 16)
                 for c in (4, 3, 2, 1):
                     if emit(lead_mode, bm_lead, bn_lead, primary_bk, wn=wn_lead, ctas=c):
@@ -718,10 +724,15 @@ class Sm90WgmmaStrategy(BaseMmaStrategy):
                     bn_lead = 256
                     lead_mode = "warp_spec"
                 else:
-                    bn_lead = bn_64 if (bn_64 is not None and eff_n <= 256) else bn_128
+                    use_narrow_a8_bn64 = bn_64 is not None and a_bits == 8 and eff_n <= 512 and m <= 16
+                    use_bn64 = bn_64 is not None and (eff_n <= 256 or use_narrow_a8_bn64)
+                    bn_lead = bn_64 if use_bn64 else bn_128
                     lead_mode = (
                         "warp_spec"
-                        if ((bn_lead == 64 and eff_k >= 2048) or (a_bits == 8 and primary_bk == 256))
+                        if (
+                            (bn_lead == 64 and eff_k >= 2048 and not use_narrow_a8_bn64)
+                            or (a_bits == 8 and primary_bk == 256)
+                        )
                         else ("plain" if (m <= 16 or eff_k <= 1024) else "warp_spec")
                     )
                 alt_mode = "warp_spec" if lead_mode == "plain" else "plain"
@@ -732,7 +743,11 @@ class Sm90WgmmaStrategy(BaseMmaStrategy):
                 emit(lead_mode, bm_r1, bn_lead, primary_bk, ctas=c_lead, emit_alt_sk=True)
                 emit(alt_mode, bm_r1, bn_lead, primary_bk, ctas=c_lead, emit_alt_sk=False)
                 if alt_bks:
-                    emit(lead_mode, bm_r1, bn_lead, alt_bks[0], ctas=c_lead, emit_alt_sk=False)
+                    use_c2_alt_bk = not is_h20 and a_bits == 16 and alt_bks[0] == 64 and m > 16
+                    alt_bk_ctas = 2 if use_c2_alt_bk else c_lead
+                    emit(lead_mode, bm_r1, bn_lead, alt_bks[0], ctas=alt_bk_ctas, emit_alt_sk=False)
+                if bn_lead == 64 and bn_128 == 128:
+                    emit(lead_mode, bm_r1, 128, primary_bk, ctas=c_lead, emit_alt_sk=False)
                 emit(lead_mode, bm_r1, bn_lead, primary_bk, ctas=c_alt, emit_alt_sk=False)
                 if bm_r1 != bm_tight:
                     emit(lead_mode, bm_tight, bn_lead, primary_bk, ctas=c_lead, emit_alt_sk=False)
@@ -812,7 +827,7 @@ class Sm90WgmmaStrategy(BaseMmaStrategy):
                 )
                 if prefer_bn256 and bm_256 is not None:
                     emit("warp_spec", bm_256_lead, 256, primary_bk, wn=32, ctas=1, emit_alt_sk=False)
-                is_tiny_l2_plain = is_tiny_l2_dense and m <= 256 and bm_w1 <= 32
+                is_tiny_l2_plain = is_tiny_l2_dense and m <= 512 and bm_w1 <= 32
                 if is_tiny_l2_plain:
                     emit("plain", bm_w1, bn_lead, primary_bk, ctas=1, emit_alt_sk=False)
                     emit("plain", bm_w2, bn_lead, primary_bk, ctas=2, emit_alt_sk=False)
@@ -886,6 +901,25 @@ class Sm90WgmmaStrategy(BaseMmaStrategy):
                     if bn_256
                     else max_bm
                 )
+                # Prefer 4-stage pipeline over 3-stage on Hopper bn=256: stepping bm down slightly
+                # (192->176 or 256->192) recovers a 4th TMA stage and avoids HBM latency stalls.
+                if bn_256 is not None and not is_h20 and bm_256 >= 192:
+                    d_wn, d_wk = self._default_wn_wk(problem, 256, primary_bk)
+                    t_cur = self._make_tile(
+                        problem, mode="warp_spec", bm=bm_256, bn=256, bk=primary_bk,
+                        wn=d_wn, wk=d_wk, ctas=1, tile_cache=tile_cache,
+                    )
+                    if t_cur is not None and t_cur["num_stages"] <= 3:
+                        for stepped_bm in (192, 176, 160):
+                            if stepped_bm >= bm_256:
+                                continue
+                            t_step = self._make_tile(
+                                problem, mode="warp_spec", bm=stepped_bm, bn=256, bk=primary_bk,
+                                wn=d_wn, wk=d_wk, ctas=1, tile_cache=tile_cache,
+                            )
+                            if t_step is not None and t_step["num_stages"] >= 4:
+                                bm_256 = stepped_bm
+                                break
                 bm_128_c2 = self._wave_matched_bm(
                     problem, bn=bn_128, ctas=2, mc_a=1, max_bm=min(128, max_bm_128_w32), min_bm=48
                 )
