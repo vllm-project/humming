@@ -148,6 +148,18 @@ class HummingKernel(KernelRuntime, LayerConfig, ComputeConfig, TuningConfig):
         if self.use_umma_pipeline:
             self.use_warp_spec = True
         TuningConfig.__post_init__(self)
+        # Resolve the policy only after the output path is known. A caller
+        # can explicitly select either reduction order in a tuning config.
+        if self.use_ordered_stream_k is None:
+            self.use_ordered_stream_k = (
+                self.use_stream_k
+                and self.gemm_type in (None, GemmType.DENSE)
+                and self.num_experts == 0
+                and self.supports_ordered_tma_stream_k
+                and self.is_group_weight_scale
+                and not self.has_zero_point
+                and (not self.use_warp_spec or self.use_tma_c)
+            )
         if self.use_umma_pipeline:
             self.num_threads = 256 if self.use_umma_ss else 256 + 128 * self.umma_num_dequant_warpgroups
             self.num_math_threads = 128

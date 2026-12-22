@@ -543,6 +543,13 @@ def test_ordered_stream_k_repeatability():
     kcfg = HummingKernel.prepare_kernels(
         runner.layer_config.to_str(), compute_cfg.to_str(), [(0, 1 << 30, tuning)], device=runner.device
     ).reshape(-1, 4)[0]
+    # FP16/UINT4 must still opt in on every architecture.
+    ordinary = tuning.copy()
+    ordinary.pop("use_ordered_stream_k")
+    default = HummingKernel.prepare_kernels(
+        runner.layer_config.to_str(), compute_cfg.to_str(), ordinary, device=runner.device
+    )
+    assert HummingKernel._id2kernel[int(default[2])].use_ordered_stream_k is False
     inputs_ref, inputs, _, _ = runner.prepare_inputs(
         torch.randn((16, 8192), dtype=torch.float32, device=runner.device) * 0.5
     )
@@ -614,19 +621,33 @@ def test_ordered_stream_k_nvfp4_bf16_graph(use_tma):
         use_tma=use_tma,
         use_warp_spec=use_tma,
         use_stream_k=True,
-        use_ordered_stream_k=True,
         num_stages=3,
         num_sms=current_device.sm_count,
     )
-    configs = HummingKernel.prepare_kernels(
-        runner.layer_config.to_str(), compute.to_str(), [(0, 1 << 30, tuning)], device=runner.device
-    ).reshape(-1, 4)[0]
+    variants = [
+        tuning,
+        dict(tuning, use_ordered_stream_k=True),
+        dict(tuning, use_ordered_stream_k=False),
+        dict(tuning, use_stream_k=False),
+    ]
+    default, enabled, disabled, unsplit = HummingKernel.prepare_kernels(
+        runner.layer_config.to_str(),
+        compute.to_str(),
+        [(0, 1 << 30, variant) for variant in variants],
+        device=runner.device,
+    ).reshape(-1, 4)
+    automatic = current_device.sm_version == 120
+    assert HummingKernel._id2kernel[int(default[2])].use_ordered_stream_k is automatic
+    assert HummingKernel._id2kernel[int(enabled[2])].use_ordered_stream_k is True
+    assert HummingKernel._id2kernel[int(disabled[2])].use_ordered_stream_k is False
+    assert HummingKernel._id2kernel[int(unsplit[2])].use_ordered_stream_k is False
+    configs = default if automatic else enabled
     generator = torch.Generator(device=runner.device).manual_seed(2026)
     rows = 64 if use_tma else 16
     data = torch.randn((rows, 8192), device=runner.device, generator=generator) * 0.125
     inputs_ref, inputs, _, _ = runner.prepare_inputs(data)
     reference = runner.make_reference(inputs_ref, None, torch.arange(rows, device=runner.device))
-    locks = torch.zeros(4096, dtype=torch.int32, device=runner.device)
+    locks = torch.zeros(ops.get_stream_k_locks_numel(runner.device), dtype=torch.int32, device=runner.device)
     output = torch.empty((rows, 1024), dtype=torch.bfloat16, device=runner.device)
 
     def launch():

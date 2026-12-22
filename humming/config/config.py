@@ -568,7 +568,8 @@ class TuningConfig(BaseHummingConfig):
     warp_shape: tuple[int, int, int]
 
     use_stream_k: bool = True
-    use_ordered_stream_k: bool = False
+    # None selects ordered reduction for dense SM120 BF16/NVFP4 where supported.
+    use_ordered_stream_k: bool | None = None
 
     wgmma_use_late_as: bool = False
     wgmma_split_issue_wait: bool = False
