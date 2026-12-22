@@ -554,7 +554,7 @@ def prepare_fp16_e8m0_scale(
     use_e5m0 = config.bs_dtype == dtypes.float8e8m0 and config.c_dtype == dtypes.float16
     has_native_weight_scale = _has_native_weight_scale(config)
     use_e5m0 &= not config.use_fused_e8m0_scale and not has_native_weight_scale
-    if not use_e5m0 or config.is_tensor_weight_scale:
+    if not use_e5m0 or config.is_tensor_weight_scale or config.is_block_weight_scale:
         return config, tensors
 
     scales = tensors["weight_scale"]
@@ -563,10 +563,13 @@ def prepare_fp16_e8m0_scale(
     if config.pad_shape_n or config.pad_shape_k:
         shape_n = config.shape_n - config.pad_shape_n
         shape_k = config.shape_k - config.pad_shape_k
-        group_size = config.weight_scale_group_size or shape_k
-        num_groups = (shape_k + group_size - 1) // group_size
-        shaped_exponents = exponents.reshape(config.num_experts or 1, *scales.shape[-2:])
-        valid_exponents = shaped_exponents[:, :shape_n, :num_groups].flatten(1)
+        if config.is_channel_weight_scale:
+            valid_exponents = exponents[:, :shape_n]
+        else:
+            group_size = config.weight_scale_group_size or shape_k
+            num_groups = (shape_k + group_size - 1) // group_size
+            shaped_exponents = exponents.reshape(config.num_experts or 1, *scales.shape[-2:])
+            valid_exponents = shaped_exponents[:, :shape_n, :num_groups].flatten(1)
     minimum = valid_exponents.amin(-1)
     maximum = valid_exponents.amax(-1)
     if bool(((minimum >= -14) & (maximum <= 15)).all()):

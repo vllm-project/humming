@@ -198,15 +198,12 @@ class LayerConfig(BaseHummingConfig):
 
     @property
     def use_block_scaled_mma(self):
+        if not self.a_dtype.is_floating_point_type or self.a_dtype.num_bits > 8:
+            return False
         if self.mxmma_supported:
             return True
         has_group_scales = self.input_scale_group_size > 0 or self.weight_scale_group_size > 0
-        return (
-            self.is_umma_supported
-            and self.a_dtype.is_floating_point_type
-            and self.a_dtype.num_bits <= 8
-            and (self.a_dtype.num_bits == 4 or has_group_scales)
-        )
+        return self.is_umma_supported and (self.a_dtype.num_bits == 4 or has_group_scales)
 
     @property
     def mma_scale_group_size(self):
@@ -247,9 +244,9 @@ class LayerConfig(BaseHummingConfig):
     @property
     def mxmma_supported(self):
         assert self.sm_version is not None
-        if self.use_fused_e8m0_scale:
+        if self.use_fused_e8m0_scale or self.sm_version // 10 != 12:
             return False
-        if self.sm_version // 10 != 12:
+        if not self.a_dtype.is_floating_point_type or self.a_dtype.num_bits > 8:
             return False
         if self.input_quant_mode == InputQuantizationMode.DynamicGroupToken:
             if self.a_dtype not in (dtypes.float4e2m1, dtypes.float4e0m3):
@@ -593,6 +590,18 @@ class TuningConfig(BaseHummingConfig):
     raster_group_m: int = 1
     evict_weights_first: bool = False
 
+    _tma_operand_fields: ClassVar[tuple[str, ...]] = (
+        "use_tma_a",
+        "use_tma_as",
+        "use_tma_as2",
+        "use_tma_b",
+        "use_tma_c",
+        "use_tma_bs",
+        "use_tma_bs2",
+        "use_tma_bzp",
+        "use_tma_bias",
+    )
+
     _cpp_extra_names: ClassVar[tuple[str, ...]] = (
         "mma_type_id",
         "use_umma_ss",
@@ -679,12 +688,11 @@ class TuningConfig(BaseHummingConfig):
         if self.use_tma_as is None:
             self.use_tma_as = False
 
-        for name in dir(self):
-            if not name.startswith("use_tma_"):
-                continue
+        for name in self._tma_operand_fields:
+            value = getattr(self, name)
             if not self.use_tma:
-                assert getattr(self, name) is not True
-            if getattr(self, name) is None:
+                assert value is not True
+            if value is None:
                 setattr(self, name, self.use_tma)
 
 

@@ -813,3 +813,209 @@ def test_sampled_pool_bounds_work_without_losing_parameter_values(monkeypatch):
     for name, count in sizes.items():
         assert {signature[name] for _, signature in pool} == set(range(count))
     assert all(config["geometry"] % 4 != config["scheduling"] % 4 for config, _ in pool)
+
+
+@pytest.mark.parametrize(
+    ("sm", "device_name", "num_sms", "max_smem", "layer_kwargs", "problem_kwargs"),
+    [
+        (
+            100,
+            "NVIDIA B200",
+            148,
+            232448,
+            dict(
+                shape_n=4096,
+                shape_k=4096,
+                a_dtype=dtypes.float8e4m3,
+                b_dtype=dtypes.float8e4m3,
+                c_dtype=dtypes.float16,
+                weight_scale_group_size=0,
+                input_scale_group_size=0,
+            ),
+            dict(use_f16_accum=True),
+        ),
+        (
+            100,
+            "NVIDIA B200",
+            148,
+            232448,
+            dict(
+                shape_n=4096,
+                shape_k=4096,
+                a_dtype=dtypes.int8,
+                b_dtype=dtypes.int8,
+                c_dtype=dtypes.float16,
+                weight_scale_group_size=128,
+                input_scale_group_size=128,
+            ),
+            {},
+        ),
+        (
+            100,
+            "NVIDIA B200",
+            148,
+            232448,
+            dict(
+                shape_n=4096,
+                shape_k=4096,
+                a_dtype=dtypes.int8,
+                b_dtype=dtypes.uint4,
+                c_dtype=dtypes.float16,
+                weight_scale_group_size=32,
+                input_scale_group_size=0,
+            ),
+            {},
+        ),
+        (
+            80,
+            "NVIDIA A100",
+            108,
+            166912,
+            dict(
+                shape_n=4096,
+                shape_k=4096,
+                a_dtype=dtypes.bfloat16,
+                b_dtype=dtypes.float8e4m3,
+                c_dtype=dtypes.bfloat16,
+                bs_dtype=dtypes.float32,
+                weight_scale_group_size=128,
+                weight_scale_group_size_n=128,
+            ),
+            {},
+        ),
+        (
+            120,
+            "NVIDIA RTX PRO 6000",
+            188,
+            101376,
+            dict(
+                shape_n=4096,
+                shape_k=4096,
+                a_dtype=dtypes.bfloat16,
+                b_dtype=dtypes.float8e4m3,
+                c_dtype=dtypes.bfloat16,
+                bs_dtype=dtypes.float32,
+                weight_scale_group_size=128,
+                weight_scale_group_size_n=128,
+            ),
+            {},
+        ),
+        (
+            90,
+            "NVIDIA H200",
+            132,
+            232448,
+            dict(
+                shape_n=4096,
+                shape_k=4096,
+                a_dtype=dtypes.float8e4m3,
+                b_dtype=dtypes.float6e2m3,
+                c_dtype=dtypes.bfloat16,
+                weight_scale_group_size=32,
+                input_scale_group_size=0,
+            ),
+            dict(use_batch_invariant=True),
+        ),
+        (
+            90,
+            "NVIDIA H200",
+            132,
+            232448,
+            dict(
+                shape_n=4096,
+                shape_k=1088,
+                a_dtype=dtypes.float8e4m3,
+                b_dtype=dtypes.uint4,
+                c_dtype=dtypes.bfloat16,
+                weight_scale_group_size=0,
+                input_scale_group_size=0,
+            ),
+            {},
+        ),
+    ],
+)
+def test_experimental_strategies_propose_candidates_for_supported_layers(
+    sm, device_name, num_sms, max_smem, layer_kwargs, problem_kwargs
+):
+    from humming.config import GemmType
+    from humming.tune.candidate import DeviceProfile, TuningProblem
+    from humming.tune.experimental.strategies import get_default_strategies
+
+    device = DeviceProfile(
+        name=device_name,
+        sm_version=sm,
+        num_sms=num_sms,
+        max_smem_size=max_smem,
+        l2_cache_size=40 * 1024 * 1024,
+    )
+    layer = LayerConfig(**layer_kwargs, sm_version=sm)
+    problem = TuningProblem(
+        layer_config=layer,
+        device=device,
+        shape_m=256,
+        gemm_type=GemmType.DENSE,
+        **problem_kwargs,
+    )
+    applicable = [strategy for strategy in get_default_strategies() if strategy.is_applicable(problem)]
+    assert applicable, f"No applicable strategy for sm={sm} {layer_kwargs} {problem_kwargs}"
+    proposed = [cfg for strategy in applicable for cfg in strategy.propose(problem)]
+    assert proposed, f"Zero candidates proposed for sm={sm} {layer_kwargs} {problem_kwargs}"
+
+
+def test_experimental_grid_and_padding_probe_avoid_resonance():
+    from humming.config import GemmType
+    from humming.tune.candidate import DeviceProfile, TuningProblem
+    from humming.tune.experimental.search import (
+        SearchOptions,
+        _worst_padding_probe_m,
+        build_range_grid,
+    )
+
+    device = DeviceProfile(
+        name="NVIDIA H20",
+        sm_version=90,
+        num_sms=78,
+        max_smem_size=232448,
+        l2_cache_size=60 * 1024 * 1024,
+    )
+    layer_k5k = LayerConfig(
+        shape_n=34816,
+        shape_k=5120,
+        a_dtype=dtypes.float8e4m3,
+        b_dtype=dtypes.uint3,
+        c_dtype=dtypes.bfloat16,
+        weight_scale_group_size=128,
+        sm_version=90,
+    )
+    layer_k16k = LayerConfig(
+        shape_n=34816,
+        shape_k=16384,
+        a_dtype=dtypes.float8e4m3,
+        b_dtype=dtypes.uint3,
+        c_dtype=dtypes.bfloat16,
+        weight_scale_group_size=128,
+        sm_version=90,
+    )
+    options = SearchOptions()
+    grid_k5k = build_range_grid(
+        TuningProblem(layer_config=layer_k5k, device=device, shape_m=1, gemm_type=GemmType.DENSE),
+        1,
+        4096,
+        options,
+    )
+    grid_k16k = build_range_grid(
+        TuningProblem(layer_config=layer_k16k, device=device, shape_m=1, gemm_type=GemmType.DENSE),
+        1,
+        4096,
+        options,
+    )
+    assert 448 in grid_k5k
+    assert grid_k16k == grid_k5k
+
+    probe_m = _worst_padding_probe_m(
+        TuningProblem(layer_config=layer_k5k, device=device, shape_m=1, gemm_type=GemmType.DENSE),
+        {"block_shape": (128, 64, 128)},
+        256,
+        2048,
+    )
+    assert probe_m == 288

@@ -176,8 +176,14 @@ def humming_forward(
     should_transform = hadamard_block_size is not None and hadamard_block_size > 1
     should_process = not is_quantized_input and (should_quantize or should_transform)
     if should_process:
-        group_scales = input_scale if config.input_quant_mode.has_group_scale else None
-        token_scales = input_scale_2 if config.input_quant_mode.has_secondary_scale else input_scale
+        quant_mode = config.input_quant_mode
+        group_scales = input_scale if quant_mode.has_group_scale else None
+        if quant_mode.has_secondary_scale:
+            token_scales = input_scale_2
+        elif quant_mode.has_token_scale:
+            token_scales = input_scale
+        else:
+            token_scales = None
         inputs, group_scales, token_scales = may_process_input(
             config,
             inputs=inputs,

@@ -1,7 +1,9 @@
 #define USE_CUDA 1
 
+#include <algorithm>
 #include <array>
 #include <atomic>
+#include <cstdint>
 #include <cuda.h>
 #include <map>
 #include <memory>
@@ -152,6 +154,52 @@ inline int64_t get_num_sms(int64_t num_sms, int64_t dev) {
   return resolved_sms;
 }
 
+inline uint32_t get_dp_max_ctas(
+    const KernelData &kernel_data,
+    int64_t shape_m,
+    int64_t top_k,
+    const std::optional<Tensor> &sorted_ids) {
+  const uint32_t num_ctas_dim_n = kernel_data.multi_cast_size_a * kernel_data.umma_cta_group_size;
+  const uint32_t num_ctas_dim_m = kernel_data.multi_cast_size_b;
+  const uint32_t cluster_size = num_ctas_dim_n * num_ctas_dim_m;
+  const uint64_t eff_n = kernel_data.problem_shape_n - kernel_data.pad_shape_n;
+  const uint64_t n_group_width = static_cast<uint64_t>(kernel_data.block_shape_n) * num_ctas_dim_n;
+  const uint64_t n_blocks = std::max<uint64_t>(1, (eff_n + n_group_width - 1) / n_group_width);
+  const uint64_t block_m = kernel_data.block_shape_m;
+
+  uint64_t m_blocks = 1;
+  if (kernel_data.gemm_type_id == 0) {
+    // Dense: exact M-group count matching Scheduler::calc_m_blocks().
+    const uint64_t m_group_height = block_m * num_ctas_dim_m;
+    m_blocks = shape_m > 0 ? (static_cast<uint64_t>(shape_m) + m_group_height - 1) / m_group_height : 1;
+  } else if (kernel_data.gemm_type_id == 1) {
+    // Indexed MoE: sorted_ids length bounds num_tokens_padded[0] even when alignment > block_m.
+    const uint64_t m_group_height = block_m * num_ctas_dim_m;
+    const uint64_t fallback_padded_m =
+        static_cast<uint64_t>(std::max<int64_t>(1, shape_m * std::max<int64_t>(1, top_k))) +
+        static_cast<uint64_t>(kernel_data.num_experts) * (block_m - 1);
+    const uint64_t max_padded_m = sorted_ids.has_value() ? static_cast<uint64_t>(std::max<int64_t>(1, sorted_ids->numel())) : fallback_padded_m;
+    m_blocks = (max_padded_m + m_group_height - 1) / m_group_height;
+  } else if (kernel_data.gemm_type_id == 2) {
+    // Grouped contiguous MoE: tight worst-case M-blocks across active experts.
+    const uint64_t tokens = static_cast<uint64_t>(std::max<int64_t>(1, shape_m));
+    const uint64_t max_active = std::min<uint64_t>(tokens, std::max<uint32_t>(1, kernel_data.num_experts));
+    const uint64_t raw_m_blocks = (tokens - max_active) / block_m + max_active;
+    m_blocks = (raw_m_blocks + num_ctas_dim_m - 1) / num_ctas_dim_m;
+  } else if (kernel_data.gemm_type_id == 3 && kernel_data.num_experts > 0) {
+    // Grouped masked MoE: each expert holds at most shape_m / num_experts tokens.
+    const uint64_t max_per_expert = static_cast<uint64_t>(std::max<int64_t>(0, shape_m)) / kernel_data.num_experts;
+    const uint64_t raw_m_blocks =
+        std::max<uint64_t>(1, static_cast<uint64_t>(kernel_data.num_experts) * ((max_per_expert + block_m - 1) / block_m));
+    m_blocks = (raw_m_blocks + num_ctas_dim_m - 1) / num_ctas_dim_m;
+  } else {
+    return UINT32_MAX;
+  }
+
+  const uint64_t dp_ctas = std::max<uint64_t>(1, m_blocks * n_blocks) * cluster_size;
+  return dp_ctas >= UINT32_MAX ? UINT32_MAX : static_cast<uint32_t>(dp_ctas);
+}
+
 Tensor launch_kernel_impl(
     IntArrayRef configs,
     Tensor a,
@@ -181,7 +229,15 @@ Tensor launch_kernel_impl(
   KernelData &kernel_data = kernel_launch_data.metadata;
   int64_t &num_sms = kernel_launch_data.num_sms;
   Tensor c = may_make_tensor_c(c_, a, kernel_data, top_k);
+  const uint32_t cluster_size =
+      kernel_data.multi_cast_size_a * kernel_data.multi_cast_size_b * kernel_data.umma_cta_group_size;
   uint32_t num_ctas = kernel_data.num_ctas_per_sm * get_num_sms(num_sms, dev);
+  num_ctas = (num_ctas / cluster_size) * cluster_size;
+  if (num_sms == 0 && !kernel_data.use_stream_k) {
+    const uint32_t dp_max_ctas = get_dp_max_ctas(kernel_data, shape_m, top_k, sorted_ids_);
+    if (dp_max_ctas < num_ctas) num_ctas = dp_max_ctas;
+  }
+  ASSERT_CHECK(num_ctas > 0, "not enough SMs for the requested CTA cluster");
   std::optional<Tensor> tensor_map_buffer = make_tensor_map_buffer(a, kernel_data, num_ctas);
   if (!a.is_contiguous()) a = torch_contiguous(a);
 
@@ -265,9 +321,6 @@ Tensor launch_kernel_impl(
 
   CUlaunchAttribute attrs[2];
   uint32_t num_attrs = 0;
-  uint32_t cluster_size = kernel_data.multi_cast_size_a * kernel_data.multi_cast_size_b * kernel_data.umma_cta_group_size;
-  config.gridDimX = (num_ctas / cluster_size) * cluster_size;
-  ASSERT_CHECK(config.gridDimX > 0, "not enough SMs for the requested CTA cluster");
   if (cluster_size > 1) {
     attrs[num_attrs].id = CU_LAUNCH_ATTRIBUTE_CLUSTER_DIMENSION;
     attrs[num_attrs].value.clusterDim.x = cluster_size;
