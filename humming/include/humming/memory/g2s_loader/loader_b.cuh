@@ -64,6 +64,13 @@ public:
   int32_t remaining_n_chunks;
   uint32_t cluster_rank = blockIdx.x % kMultiCastSizeB;
 
+  // Gathered K: position in the current expert's row list.
+  uint32_t gathered_expert = 0;
+  uint32_t gathered_n_block = 0;
+  uint32_t gathered_k_block = 0;
+  // Row indices of the next stage this thread loads (see stage_gathered_rows).
+  uint32_t staged_rows[CEIL_DIV(BlockShape::K * BlockShape::N * ElementQB::kBits / 128, kNumLoadThreads)];
+
   CUDA_INLINE
   G2SMemoryLoaderB(Ctx &ctx) : ctx(ctx) {
     const void *ptr = ctx.params.b;
@@ -243,6 +250,74 @@ public:
     }
   }
 
+  // Copies the slice's part of the 16-bit row list (num_blocks whole K blocks from
+  // the seek position, padded) into SMEM with cp.async, at its list positions. The
+  // caller commits and waits before calling set_gathered_range.
+  CUDA_INLINE
+  void load_gathered_rows(uint32_t num_blocks) {
+    static_assert(BlockShape::K % 8 == 0);
+    const uint32_t first_int4 = gathered_k_block * BlockShape::K / 8;
+    const uint32_t num_int4s = num_blocks * BlockShape::K / 8;
+    const uint16_t *expert_rows = reinterpret_cast<const uint16_t *>(ctx.params.sorted_ids_ptr) + gathered_expert * ProblemShape::K;
+    const int4 *source = reinterpret_cast<const int4 *>(expert_rows) + first_int4;
+    int4 *destination = reinterpret_cast<int4 *>(ctx.smem.gk_rows) + first_int4;
+    for (uint32_t i = ctx.load_thread_id(); i < num_int4s; i += kNumLoadThreads)
+      legacy_load<kUseCpAsync>(source + i, destination + i);
+  }
+
+  // Returns the first and last scale groups of the slice's rows. Lists are padded
+  // with their last listed row, so padded rows stay in this range and their zero
+  // inputs never meet unconverted scales.
+  CUDA_INLINE
+  uint2 set_gathered_range(uint32_t num_blocks) {
+    const uint32_t first = gathered_k_block * BlockShape::K;
+    const uint32_t last = first + num_blocks * BlockShape::K - 1;
+    return {ctx.smem.gk_rows[first] / Ctx::kWeightScaleGroupSize, ctx.smem.gk_rows[last] / Ctx::kWeightScaleGroupSize};
+  }
+
+  static constexpr uint32_t kGatheredRowInt4s = BlockShape::N * ElementQB::kBits / 128;
+  static constexpr uint32_t kGatheredLoads = CEIL_DIV(BlockShape::K * kGatheredRowInt4s, kNumLoadThreads);
+
+  // Reads this thread's row indices of the stage at gathered_k_block from the row list.
+  // Issued one stage ahead, so the shared-memory latency overlaps the stage before.
+  CUDA_INLINE
+  void stage_gathered_rows() {
+    PRAGMA_UNROLL
+    for (uint32_t i = 0; i < kGatheredLoads; ++i) {
+      const uint32_t index = i * kNumLoadThreads + ctx.load_thread_id();
+      // The row buffer has one spare K block for the read past the last block.
+      staged_rows[i] = ctx.smem.gk_rows[gathered_k_block * BlockShape::K + index / kGatheredRowInt4s];
+    }
+  }
+
+  // Copies this stage's listed K rows into SMEM, row-major: each row holds this
+  // tile's BlockN 4-bit values (the row-addressable gathered layout). Also records
+  // the byte offset of each row's scale group row in the tile's 16-bit scale block.
+  CUDA_INLINE
+  void load_gathered(uint32_t stage_id) {
+    static_assert(ElementQB::kBits == 4 && kUseCpAsync && !kUseTma);
+    constexpr uint32_t kNumRowInt4s = BlockShape::K * kGatheredRowInt4s;
+    constexpr uint32_t kGmemRowBytes = ProblemShape::N * ElementQB::kBits / 8;
+    using RowOffset = std::conditional_t<(uint64_t(ProblemShape::K) * kGmemRowBytes < (1ull << 32)), uint32_t, uint64_t>;
+    const uint32_t smem_addr = ctx.smem_stage_b_addr(stage_id);
+    uint32_t *scale_offsets = ctx.smem.stages[stage_id].gk_scale_offsets;
+    const uint8_t *expert_base = reinterpret_cast<const uint8_t *>(gmem_ptr_raw) +
+                                 uint64_t(gathered_expert) * ProblemShape::K * kGmemRowBytes +
+                                 gathered_n_block * (BlockShape::N * ElementQB::kBits / 8);
+    PRAGMA_UNROLL
+    for (uint32_t i = 0; i < kGatheredLoads; ++i) {
+      const uint32_t index = i * kNumLoadThreads + ctx.load_thread_id();
+      const bool is_valid = kNumRowInt4s % kNumLoadThreads == 0 || index < kNumRowInt4s;
+      const uint32_t row = is_valid ? index / kGatheredRowInt4s : 0;
+      const uint32_t col = index % kGatheredRowInt4s;
+      const int4 *source = reinterpret_cast<const int4 *>(expert_base + RowOffset(staged_rows[i]) * kGmemRowBytes) + col;
+      const uint32_t smem_col = col ^ gathered_chunk_swizzle<kGatheredRowInt4s * 16>(row);
+      legacy_load_pred<kUseCpAsync, int4, 0, kEvictWeightsFirst>(
+          source, smem_addr + (row * kGatheredRowInt4s + smem_col) * sizeof(int4), is_valid);
+      if (is_valid && col == 0) scale_offsets[row] = staged_rows[i] / Ctx::kWeightScaleGroupSize * (BlockShape::N * 2);
+    }
+  }
+
   CUDA_INLINE
   void load_legacy(uint32_t smem_addr) {
     if constexpr (kUsePackedBounds) {
@@ -278,6 +353,11 @@ public:
 
   CUDA_INLINE
   void advance() {
+    if constexpr (Ctx::kUseGatheredK) {
+      gathered_k_block++;
+      stage_gathered_rows();
+      return;
+    }
     if constexpr (kUsePackedBounds) remaining_k_rows -= int32_t(BlockShape::K / kPackSizeK);
     if constexpr (kUsePrecomputedFlatBounds) remaining_k_chunks -= int32_t(BlockShape::K * ElementQB::kBits / 128);
     if constexpr (Ctx::kUseRawWeight || Ctx::kUseFlatWeight) {
@@ -291,6 +371,12 @@ public:
 
   CUDA_INLINE
   void seek(uint32_t expert_id, uint32_t n_block_id, uint32_t k_block_id) {
+    if constexpr (Ctx::kUseGatheredK) {
+      gathered_expert = expert_id;
+      gathered_n_block = n_block_id;
+      gathered_k_block = k_block_id;
+      return;
+    }
     expert_index = expert_id;
     if constexpr (Ctx::kUseRawWeight || Ctx::kUseFlatWeight) {
       row_offset = k_block_id * BlockShape::K;

@@ -75,6 +75,11 @@ public:
   uint32_t dq_bs[CEIL_DIV(kNumBSPerGroup, 8) * 8 * kDequantBSBits / 32];
   uint32_t zp[2][(kIsFpZeroPoint ? 4 : CEIL_DIV(ElementQB::kBits, 4)) * kNumZPGroupsPerMma];
 
+  // Gathered K: dequantized scales of the lane's four K rows (2t, 2t+1, 2t+8, 2t+9),
+  // eight 16-bit N scales each (n = g + 8m, m = 0..7, natural order).
+  static constexpr uint32_t kNumGatheredRows = Ctx::kUseGatheredK ? 4 : 1;
+  alignas(16) uint32_t gathered_bs[2][kNumGatheredRows * 4];
+
   uint32_t _dummy;
 
   CUDA_INLINE
@@ -152,8 +157,40 @@ public:
     };
   };
 
+  // Gathered K: the four K rows of a lane may belong to different scale groups, so
+  // each weight pair (k = 2t + 8kh, 2t + 8kh + 1) takes the pair of its rows' scales.
+  CUDA_INLINE
+  void apply_gathered_bs_on_b(uint32_t *regs_b, uint32_t j, uint32_t buffer_id) {
+    // The BF16 scale table carries the weights' 2^kExpOffset.x (humming.gathered
+    // GATHERED_SCALE_EXP_OFFSET), so each weight takes one multiply.
+    static_assert(WarpShape::N == 64 && std::is_same<ElementBS, ElementA>::value);
+    static_assert(kExpOffset.x == 124 && kExpOffset.y == 0);
+    scalar_t2 *b_f16_ptr = reinterpret_cast<scalar_t2 *>(regs_b);
+
+    // b_f16_ptr[i * 2 + kh] holds k = (2t, 2t + 1) + 8kh at n = 16j + 8i + g, i.e. m = 2j + i.
+    const uint32_t *row_scales = gathered_bs[buffer_id];
+    PRAGMA_UNROLL
+    for (uint32_t i = 0; i < 2; i++) {
+      const uint32_t m = 2 * j + i;
+      PRAGMA_UNROLL
+      for (uint32_t kh = 0; kh < 2; kh++) {
+        const uint32_t even_k = row_scales[(2 * kh) * 4 + m / 2];
+        if constexpr (Ctx::kUseGatheredPairAligned) {
+          // Pair-aligned row lists: both rows of the pair share the even row's scale.
+          const scalar_t2 both = *reinterpret_cast<const scalar_t2 *>(&even_k);
+          b_f16_ptr[i * 2 + kh] = __hmul2(b_f16_ptr[i * 2 + kh], m % 2 ? __high2bfloat162(both) : __low2bfloat162(both));
+        } else {
+          const uint32_t odd_k = row_scales[(2 * kh + 1) * 4 + m / 2];
+          uint32_t pair = __byte_perm(even_k, odd_k, m % 2 ? 0x7632 : 0x5410);
+          b_f16_ptr[i * 2 + kh] = __hmul2(b_f16_ptr[i * 2 + kh], *reinterpret_cast<scalar_t2 *>(&pair));
+        }
+      }
+    }
+  }
+
   CUDA_INLINE
   void may_apply_bs_and_zp_on_b(uint32_t *regs_b, uint32_t j, uint32_t buffer_id) {
+    if constexpr (Ctx::kUseGatheredK) return apply_gathered_bs_on_b(regs_b, j, buffer_id);
     may_process_bs_before_apply_on_b(j, buffer_id);
 
     if constexpr (ElementA::kBits == 16 && kExpOffset.x) {

@@ -36,6 +36,7 @@ def _stage_storage_bytes(
     logical_block_m: int,
     mma_type: MmaType,
     use_wide_row_input_scale: bool = False,
+    use_gathered_k: bool = False,
 ) -> int:
     block_m, block_n, block_k = block_shape
     a_bits = layer_config.a_dtype.num_bits
@@ -83,6 +84,8 @@ def _stage_storage_bytes(
         fields.append((storage_groups_b * scale_n * bs_bits // 8, 128))
         if has_stage_zp:
             fields.append((num_groups_b * block_n * zp_bits // 8, 128))
+    if use_gathered_k:
+        fields.append((block_k * 4, 16))  # gk_scale_offsets: scale row offset of each gathered K row
 
     if use_umma_ss and is_mxmma:
         scale_group_size = layer_config.mma_scale_group_size
@@ -132,6 +135,7 @@ def estimate_smem_size_layer(
     umma_cta_group_size: int = 1,
     output_chunk_rows: int = 0,
     use_m_major_input_scale: bool = False,
+    use_gathered_k: bool = False,
 ) -> int:
     mma_type = MmaType(mma_type)
     if smem_reuse_mode is None:
@@ -162,6 +166,7 @@ def estimate_smem_size_layer(
         block_m,
         mma_type,
         use_wide_row_input_scale,
+        use_gathered_k,
     )
 
     channel_zp = layer_config.has_zero_point and layer_config.is_channel_weight_scale
@@ -233,6 +238,11 @@ def estimate_smem_size_layer(
         add(4, 4)  # total_m_blocks
         if gemm_type == GemmType.GROUPED_CONTIGUOUS:
             add((layer_config.num_experts + 1) * 4, 4)  # expert_offset
+    if use_gathered_k:
+        add(layer_config.num_experts * 4, 16)  # gk_counts
+        add((layer_config.num_experts + 1) * 4, 4)  # gk_m_block_offset
+        add((layer_config.shape_k + block_k) * 2, 128)  # gk_rows (16-bit, one spare K block)
+        add(layer_config.shape_k // 32 * block_n * 2, 128)  # gk_tile_dq_bs (16-bit)
 
     if mma_type == MmaType.UMMA or use_warp_spec or use_tma:
         add((num_stages + 2) * 8, 128)  # load_mbar
@@ -280,6 +290,7 @@ def estimate_smem_size_config(
         umma_cta_group_size=tuning_config.umma_cta_group_size,
         output_chunk_rows=tuning_config.output_chunk_rows,
         use_m_major_input_scale=compute_config.use_m_major_input_scale,
+        use_gathered_k=compute_config.use_gathered_k,
     )
 
 

@@ -46,10 +46,36 @@ public:
     };
   };
 
+  // Gathered K: two BF16 weights (value * 2^-126; scale table and epilogue hold the 2^126) from
+  // E2M1 slot r of both 16-bit halves. Code bits (m, e0, e1, s) sit at (6, 7, 8, 15) - 3r
+  // for r < 3 and at (10, 11, 13, 14) for r = 3 (humming.gathered._SLOT_BITS).
+  CUDA_INLINE
+  static uint32_t decode_gathered_slot(uint32_t word, uint32_t r) {
+    constexpr uint32_t kMask = 0x81c081c0;
+    if (r == 0) return word & kMask;
+    if (r == 1) return (word << 3) & kMask;
+    if (r == 2) return (word << 6) & kMask;
+    return ((word >> 4) & 0x00c000c0) | ((word >> 5) & 0x01000100) | ((word << 1) & 0x80008000);
+  }
+
   CUDA_INLINE
   void transform_b(uint32_t buffer_id, uint32_t iter_id) {
     if constexpr (Ctx::kUseLdmatrixDequant || (!kNativeMixed && std::is_same<ElementB, ElementQB>::value)) {
       return;
+    } else if constexpr (Ctx::kUseGatheredK) {
+      // Word kh + 2h holds N8 tile 4h + r in slot r; tile 2w + nh is regs_b[w * 16 / N][nh].
+      PRAGMA_UNROLL
+      for (uint32_t w = 0; w < WarpShape::N / 16; w++) {
+        uint32_t *regs_b_ptr = reinterpret_cast<uint32_t *>(regs_b[buffer_id][w * 16 / MmaShape::N]);
+        PRAGMA_UNROLL
+        for (uint32_t nh = 0; nh < 2; nh++) {
+          PRAGMA_UNROLL
+          for (uint32_t kh = 0; kh < 2; kh++) {
+            regs_b_ptr[nh * 2 + kh] = decode_gathered_slot(regs_qb[buffer_id][w / 2 * 2 + kh], w % 2 * 2 + nh);
+          }
+        }
+        arith.may_apply_bs_and_zp_on_b(regs_b_ptr, w, buffer_id);
+      }
     } else if constexpr (kNativeMixed) {
       PRAGMA_UNROLL
       for (uint32_t i = 0; i < WarpShape::N / 16; i++) {
