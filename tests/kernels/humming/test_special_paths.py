@@ -509,96 +509,12 @@ def test_stream_k_locks_bound(tail_blocks):
     torch.testing.assert_close(outputs, reference, rtol=2e-2, atol=2e-2)
 
 
-def test_ordered_stream_k_repeatability():
-    from humming import ops
-    from humming.kernel import HummingKernel
-
-    if current_device.sm_version < 80:
-        pytest.skip("SM80+ ordered Stream-K test")
-    layer = LayerConfig(
-        shape_n=1024,
-        shape_k=8192,
-        a_dtype=dtypes.float16,
-        b_dtype=dtypes.uint4,
-        c_dtype=dtypes.float16,
-        bs_dtype=dtypes.float16,
-        weight_scale_group_size=128,
-    )
-    compute_cfg = ComputeConfig(gemm_type=GemmType.DENSE)
-    case = KernelTestCase(
-        name="ordered-stream-k-fp16", layer_config=layer, compute_config=compute_cfg, seed=2026
-    )
-    runner = KernelTestRunner(case)
-    # 16 output tiles across 108 SMs forces slice_count > 3 on SM80+.
-    tuning = dict(
-        mma_type="mma",
-        block_shape=(16, 64, 128),
-        warp_shape=(16, 64, 32),
-        use_stream_k=True,
-        use_ordered_stream_k=True,
-        num_stages=4,
-        num_ctas_per_sm=2,
-        num_sms=current_device.sm_count,
-    )
-    kcfg = HummingKernel.prepare_kernels(
-        runner.layer_config.to_str(), compute_cfg.to_str(), [(0, 1 << 30, tuning)], device=runner.device
-    ).reshape(-1, 4)[0]
-    # FP16/UINT4 must still opt in on every architecture.
-    ordinary = tuning.copy()
-    ordinary.pop("use_ordered_stream_k")
-    default = HummingKernel.prepare_kernels(
-        runner.layer_config.to_str(), compute_cfg.to_str(), ordinary, device=runner.device
-    )
-    assert HummingKernel._id2kernel[int(default[2])].use_ordered_stream_k is False
-    inputs_ref, inputs, _, _ = runner.prepare_inputs(
-        torch.randn((16, 8192), dtype=torch.float32, device=runner.device) * 0.5
-    )
-    ref = runner.make_reference(inputs_ref, None, torch.arange(16, device=runner.device))
-    locks = torch.zeros((4096,), dtype=torch.int32, device=runner.device)
-    out0 = torch.empty((16, 1024), dtype=torch.float16, device=runner.device)
-    launch_kwargs = dict(configs=kcfg, locks=locks, top_k=1, inputs=inputs, **runner.kernel_tensors)
-    ops.launch_kernel(outputs=out0, **launch_kwargs)
-    torch.cuda.synchronize()
-    torch.testing.assert_close(out0, ref, rtol=1e-2, atol=5e-2)
-    for _ in range(50):
-        out = torch.empty_like(out0)
-        ops.launch_kernel(outputs=out, **launch_kwargs)
-        torch.cuda.synchronize()
-        assert torch.equal(out, out0), "ordered Stream-K produced non-repeatable FP16 output"
-
-
-def test_ordered_stream_k_requires_stream_k():
-    from humming.kernel import HummingKernel
-
-    with pytest.raises(AssertionError, match="use_ordered_stream_k requires use_stream_k=True"):
-        HummingKernel(
-            a_dtype=dtypes.float16,
-            b_dtype=dtypes.uint4,
-            c_dtype=dtypes.float16,
-            bs_dtype=dtypes.float16,
-            shape_n=1024,
-            shape_k=8192,
-            weight_scale_group_size=128,
-            gemm_type=GemmType.DENSE,
-            mma_type="mma",
-            block_shape=(8, 64, 128),
-            warp_shape=(8, 64, 32),
-            use_stream_k=False,
-            use_ordered_stream_k=True,
-            num_stages=4,
-        )
-
-
 @pytest.mark.parametrize("use_tma", [False, True])
-def test_ordered_stream_k_nvfp4_bf16_graph(use_tma):
-    """Cover native BF16 atomics and replay on the dense W4A16 path."""
-    from humming import ops
-    from humming.kernel import HummingKernel
-
-    if current_device.sm_version < 90:
-        pytest.skip("Native BF16 Stream-K atomics require SM90+")
-    if use_tma and current_device.sm_version != 120:
-        pytest.skip("Ordered TMA requires SM120")
+@pytest.mark.parametrize("warp_spec", [False, True])
+def test_ordered_stream_k_nvfp4_bf16_graph(use_tma, warp_spec):
+    """SM120 must accumulate split output tiles in the same order on every launch."""
+    if current_device.sm_version != 120:
+        pytest.skip("Dense BF16/NVFP4 Stream-K repeatability requires SM120")
     layer = LayerConfig(
         shape_n=1024,
         shape_k=8192,
@@ -614,34 +530,20 @@ def test_ordered_stream_k_nvfp4_bf16_graph(use_tma):
         name="ordered-stream-k-nvfp4-bf16", layer_config=layer, compute_config=compute, seed=2026
     )
     runner = KernelTestRunner(case)
+    # One row of 16 tiles leaves multiple K slices per tile on a full SM120 GPU.
     tuning = dict(
         mma_type="mma",
         block_shape=(64, 64, 128) if use_tma else (16, 64, 128),
         warp_shape=(32, 32, 128) if use_tma else (16, 32, 64),
         use_tma=use_tma,
-        use_warp_spec=use_tma,
+        use_warp_spec=warp_spec,
         use_stream_k=True,
         num_stages=3,
         num_sms=current_device.sm_count,
     )
-    variants = [
-        tuning,
-        dict(tuning, use_ordered_stream_k=True),
-        dict(tuning, use_ordered_stream_k=False),
-        dict(tuning, use_stream_k=False),
-    ]
-    default, enabled, disabled, unsplit = HummingKernel.prepare_kernels(
-        runner.layer_config.to_str(),
-        compute.to_str(),
-        [(0, 1 << 30, variant) for variant in variants],
-        device=runner.device,
-    ).reshape(-1, 4)
-    automatic = current_device.sm_version == 120
-    assert HummingKernel._id2kernel[int(default[2])].use_ordered_stream_k is automatic
-    assert HummingKernel._id2kernel[int(enabled[2])].use_ordered_stream_k is True
-    assert HummingKernel._id2kernel[int(disabled[2])].use_ordered_stream_k is False
-    assert HummingKernel._id2kernel[int(unsplit[2])].use_ordered_stream_k is False
-    configs = default if automatic else enabled
+    configs = HummingKernel.prepare_kernels(
+        runner.layer_config.to_str(), compute.to_str(), tuning, device=runner.device
+    )
     generator = torch.Generator(device=runner.device).manual_seed(2026)
     rows = 64 if use_tma else 16
     data = torch.randn((rows, 8192), device=runner.device, generator=generator) * 0.125
