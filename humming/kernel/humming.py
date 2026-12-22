@@ -650,6 +650,10 @@ class HummingKernel(KernelRuntime, LayerConfig, ComputeConfig, TuningConfig):
             assert not self.use_tma_c, "indexed GEMM does not support TMA output stores"
             assert not self.use_tma_as, "indexed GEMM does not support TMA input scale loads"
             assert not self.use_tma_as2, "indexed GEMM does not support TMA secondary input scale loads"
+        if self.use_ordered_stream_k:
+            assert self.use_stream_k, "use_ordered_stream_k requires use_stream_k=True"
+            assert not self.use_tma_c, "use_ordered_stream_k does not support TMA output stores"
+            assert not self.use_warp_spec, "use_ordered_stream_k does not support warp-specialized kernels"
 
         if self.umma_split_async_loads:
             assert self.mma_type == MmaType.UMMA, "umma_split_async_loads requires mma_type=umma"

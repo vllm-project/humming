@@ -60,6 +60,7 @@ public:
   static constexpr uint32_t kWarpgroupColumns = WarpShape::N * 4;
   static constexpr bool kUseWarpgroupEpilogue = SharedStorage::kUseWarpgroupOutput;
   static constexpr bool kHasNativeAtomicAdd = Ctx::kSmVersion >= 90 || !std::is_same<ElementC, BFloat16>::value;
+  static constexpr bool kUseAtomicStreamK = kHasNativeAtomicAdd && !Ctx::kUseOrderedStreamK;
 
   static constexpr bool kCacheIndexedRows = Ctx::kUseUmmaSs && kIsIndexedGemm && Ctx::kOutputChunkRows == 32 && Ctx::kSmemReuseMode == SmemReuseMode::NONE;
   uint32_t cached_row_indices[kCacheIndexedRows ? CEIL_DIV(BlockShape::M, 32) : 1];
@@ -197,7 +198,7 @@ public:
         uint32_t gmem_offset = gmem_row * ((ProblemShape::N - PadShape::N) / 8) + gmem_col;
         if (!kUseStreamK || slice_count == 1 || slice_id == 0) {
           gmem_ptr[gmem_offset] = val;
-        } else if (kHasNativeAtomicAdd && slice_count > 3) {
+        } else if (kUseAtomicStreamK && slice_count > 3) {
           atomic_reduce_add_f162<scalar_t2>(val, gmem_ptr[gmem_offset]);
         } else {
           gmem_ptr[gmem_offset] = reduce_add_f162<scalar_t2>(val, gmem_ptr[gmem_offset]);
