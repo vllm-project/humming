@@ -652,8 +652,12 @@ class HummingKernel(KernelRuntime, LayerConfig, ComputeConfig, TuningConfig):
             assert not self.use_tma_as2, "indexed GEMM does not support TMA secondary input scale loads"
         if self.use_ordered_stream_k:
             assert self.use_stream_k, "use_ordered_stream_k requires use_stream_k=True"
-            assert not self.use_tma_c, "use_ordered_stream_k does not support TMA output stores"
-            assert not self.use_warp_spec, "use_ordered_stream_k does not support warp-specialized kernels"
+            if self.use_tma_c:
+                assert self.gemm_type == GemmType.DENSE and self.supports_ordered_tma_stream_k, (
+                    "ordered TMA Stream-K requires dense BF16/NVFP4 on SM120"
+                )
+            else:
+                assert not self.use_warp_spec, "ordered Stream-K requires TMA output for warp specialization"
 
         if self.umma_split_async_loads:
             assert self.mma_type == MmaType.UMMA, "umma_split_async_loads requires mma_type=umma"

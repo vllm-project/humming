@@ -19,6 +19,9 @@ private:
   using GmemWriter = EpilogueGmemWriter<Ctx, ArithClass>;
 
   static constexpr bool kIsGroupedGemm = Ctx::kIsGroupedGemm;
+  // TMA stores and reductions keep their existing completion waits before
+  // releasing the next slice. Both barrier operations must use the same order.
+  static constexpr bool kUseUnorderedTma = Ctx::kUseTmaC && !Ctx::kUseOrderedStreamK;
   static constexpr bool kHasTensorInputScale = Ctx::kIsTensorInputScale || Ctx::kIsTensorInputScale2;
   static constexpr uint32_t kOutputRows = SharedStorage::kOutputRows;
   static constexpr uint32_t kNumStreamKSyncThreads = GmemWriter::kUseWarpgroupEpilogue ? 128 : Ctx::kNumMathThreads;
@@ -111,7 +114,7 @@ public:
       if (ctx.k_warp_id() != 0) return;
     }
     const uint32_t thread_id = GmemWriter::kUseWarpgroupEpilogue ? ctx.math_thread_id() % 128 : ctx.math_thread_id();
-    if (Ctx::kUseTmaC || (GmemWriter::kUseAtomicStreamK && slice_count > 3)) {
+    if (kUseUnorderedTma || (GmemWriter::kUseAtomicStreamK && slice_count > 3)) {
       int32_t val = slice_id == 0 ? 0 : -1;
       barrier_acquire2<kNumStreamKSyncThreads, Ctx::kNumThreads>(&locks[locks_offset], val, thread_id, get_output_barrier_id());
     } else {
@@ -125,7 +128,7 @@ public:
       if (ctx.k_warp_id() != 0) return;
     }
     const uint32_t thread_id = GmemWriter::kUseWarpgroupEpilogue ? ctx.math_thread_id() % 128 : ctx.math_thread_id();
-    if (Ctx::kUseTmaC || (GmemWriter::kUseAtomicStreamK && slice_count > 3)) {
+    if (kUseUnorderedTma || (GmemWriter::kUseAtomicStreamK && slice_count > 3)) {
       int32_t val = slice_id == 0 ? 1 - static_cast<int32_t>(slice_count) : 0;
       barrier_release2<kNumStreamKSyncThreads, Ctx::kNumThreads>(&locks[locks_offset], val, thread_id, get_output_barrier_id());
     } else {

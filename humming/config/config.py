@@ -185,6 +185,17 @@ class LayerConfig(BaseHummingConfig):
         return has_native_mixed_activation and has_native_mixed_weight and self.is_umma_supported
 
     @property
+    def supports_ordered_tma_stream_k(self) -> bool:
+        """Whether the dense BF16/NVFP4 path can sequence TMA output updates."""
+        return (
+            self.sm_version == 120
+            and self.a_dtype == self.c_dtype == dtypes.bfloat16
+            and self.b_dtype == dtypes.float4e2m1
+            and self.bs_dtype == dtypes.float8e4m3
+            and self.weight_scale_group_size == 16
+        )
+
+    @property
     def supports_umma_split_async_loads(self) -> bool:
         has_supported_zero_point = not self.has_zero_point or self.is_group_weight_scale
         return self.is_umma_supported and has_supported_zero_point
