@@ -307,6 +307,18 @@ class CompressedTensorsWeightSchema(BaseWeightSchema):
         return schema, output_tensors
 
 
+# Keyed by (strategy, has static tensor scale).
+_INPUT_QUANT_MODES = {
+    ("tensor", True): InputQuantizationMode.StaticTensor,
+    # A batch-wide scale would couple unrelated requests; per-token scales are never coarser.
+    ("tensor", False): InputQuantizationMode.DynamicToken,
+    ("token", False): InputQuantizationMode.DynamicToken,
+    ("group", False): InputQuantizationMode.DynamicGroup,
+    ("tensor_group", True): InputQuantizationMode.StaticTensorDynamicGroup,
+    ("tensor_group", False): InputQuantizationMode.DynamicGroupToken,
+}
+
+
 @dataclasses.dataclass(kw_only=True)
 class CompressedTensorsInputSchema(BaseInputSchema):
     quant_method: str = "compressed-tensors"
@@ -315,6 +327,7 @@ class CompressedTensorsInputSchema(BaseInputSchema):
     type: str
     num_bits: int
     dynamic: bool | str
+    strategy: str | None = None
     group_size: int = 0
     symmetric: bool = True
 
@@ -333,6 +346,21 @@ class CompressedTensorsInputSchema(BaseInputSchema):
         self.group_size = self.group_size or 0
         self.input_scale_key = "input_global_scale" if "nvfp4" in self.format else "input_scale"
 
+        has_static_scale = self.dynamic is False or self.dynamic == "local"
+        if self.strategy is None:
+            if self.group_size > 0:
+                has_secondary_scale = has_static_scale or self.format == "nvfp4-pack-quantized"
+                self.strategy = "tensor_group" if has_secondary_scale else "group"
+            else:
+                self.strategy = "tensor" if has_static_scale else "token"
+        quant_mode = _INPUT_QUANT_MODES.get((self.strategy, has_static_scale))
+        if quant_mode is None:
+            raise ValueError(
+                f"input quantization with strategy={self.strategy!r} and dynamic={self.dynamic!r} "
+                "is not supported by humming"
+            )
+        self.input_quant_mode = quant_mode
+
     def get_activation_bits(self):
         return self.num_bits
 
@@ -344,7 +372,7 @@ class CompressedTensorsInputSchema(BaseInputSchema):
         stack_size: int = 1,
     ) -> dict[str, dict[str, Any]]:
         tensors_attrs: dict[str, Any] = {}
-        if self.dynamic is False or self.dynamic == "local":
+        if self.input_quant_mode.has_tensor_scale:
             tensors_attrs |= self._get_input_scale_attrs(
                 num_experts=num_experts,
                 stack_size=stack_size,
@@ -366,23 +394,10 @@ class CompressedTensorsInputSchema(BaseInputSchema):
         else:
             raise ValueError(f"unsupported {self.type}{self.num_bits}")
 
-        static_tensor = self.dynamic is False or self.dynamic == "local"
-        if self.group_size > 0:
-            if static_tensor:
-                quant_mode = InputQuantizationMode.StaticTensorDynamicGroup
-            elif self.format == "nvfp4-pack-quantized":
-                quant_mode = InputQuantizationMode.DynamicGroupToken
-            else:
-                quant_mode = InputQuantizationMode.DynamicGroup
-        elif static_tensor:
-            quant_mode = InputQuantizationMode.StaticTensor
-        else:
-            quant_mode = InputQuantizationMode.DynamicToken
-
         return HummingInputSchema(
             a_dtype=a_dtype,
             input_scale_group_size=self.group_size,
-            input_quant_mode=quant_mode,
+            input_quant_mode=self.input_quant_mode,
         )
 
     def _convert_humming(
