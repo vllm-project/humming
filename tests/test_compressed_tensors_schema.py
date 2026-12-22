@@ -6,13 +6,15 @@ from humming.config.enum import InputQuantizationMode
 from humming.schema import BaseInputSchema
 
 
-def _input_activations(quant_type: str, dynamic: bool, strategy: str, group_size: int | None) -> dict:
+def _input_activations(
+    quant_type: str, dynamic: bool | str, strategy: str, group_size: int | None, num_bits: int = 8
+) -> dict:
     # Same shape as `input_activations` written by llm-compressor; per-token and per-tensor
     # schemes store `"group_size": null`.
     return {
         "dynamic": dynamic,
         "group_size": group_size,
-        "num_bits": 8,
+        "num_bits": num_bits,
         "strategy": strategy,
         "symmetric": True,
         "type": quant_type,
@@ -41,6 +43,12 @@ def _input_activations(quant_type: str, dynamic: bool, strategy: str, group_size
             id="w4a8",
         ),
         pytest.param(
+            "int-quantized",
+            _input_activations("int", True, "tensor", None),
+            (dtypes.int8, InputQuantizationMode.DynamicToken, 0),
+            id="dynamic_tensor",
+        ),
+        pytest.param(
             "float-quantized",
             _input_activations("float", False, "tensor", None),
             (dtypes.float8e4m3, InputQuantizationMode.StaticTensor, 0),
@@ -52,9 +60,45 @@ def _input_activations(quant_type: str, dynamic: bool, strategy: str, group_size
             (dtypes.float8e4m3, InputQuantizationMode.DynamicGroup, 128),
             id="fp8_block",
         ),
+        pytest.param(
+            "mxfp4-pack-quantized",
+            _input_activations("float", True, "group", 32, num_bits=4),
+            (dtypes.float4e2m1, InputQuantizationMode.DynamicGroup, 32),
+            id="mxfp4",
+        ),
+        pytest.param(
+            "nvfp4-pack-quantized",
+            _input_activations("float", "local", "tensor_group", 16, num_bits=4),
+            (dtypes.float4e2m1, InputQuantizationMode.StaticTensorDynamicGroup, 16),
+            id="nvfp4",
+        ),
+        pytest.param(
+            "nvfp4-pack-quantized",
+            _input_activations("float", True, "tensor_group", 16, num_bits=4),
+            (dtypes.float4e2m1, InputQuantizationMode.DynamicGroupToken, 16),
+            id="nvfp4_dynamic",
+        ),
     ],
 )
 def test_input_schema_from_llm_compressor_config(quant_format, input_activations, expected):
     config = {"quant_method": "compressed-tensors", "format": quant_format, **input_activations}
     schema = BaseInputSchema.from_config(config).to_humming_schema(torch.bfloat16)
     assert (schema.a_dtype, schema.input_quant_mode, schema.input_scale_group_size) == expected
+
+    # Configs may omit an inferred strategy.
+    del config["strategy"]
+    assert BaseInputSchema.from_config(config).to_humming_schema(torch.bfloat16) == schema
+
+
+@pytest.mark.parametrize(
+    "dynamic, strategy, group_size",
+    [(True, "channel", None), (False, "channel", None), (False, "token", None), (False, "group", 128)],
+)
+def test_input_schema_rejects_unsupported_strategy(dynamic, strategy, group_size):
+    config = {
+        "quant_method": "compressed-tensors",
+        "format": "int-quantized",
+        **_input_activations("int", dynamic, strategy, group_size),
+    }
+    with pytest.raises(ValueError, match=f"strategy='{strategy}' and dynamic={dynamic}"):
+        BaseInputSchema.from_config(config)
