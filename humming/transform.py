@@ -6,6 +6,7 @@ import torch
 from humming import dtypes, ops
 from humming.config import LayerConfig, WeightScale2Type, WeightScaleType
 from humming.device import DeviceInfo, current_device
+from humming.ops import compressed_scale
 from humming.schema import HummingInputSchema, HummingWeightSchema
 from humming.utils.math import round_up
 from humming.utils.weight import decode_e5m3_scale
@@ -180,7 +181,14 @@ def prepare_and_transform_humming_tensors(
     torch_dtype: torch.dtype | None = None,
     device: int | torch.device | None = None,
     allow_inplace: bool = False,
+    compress_weight_scale: bool = False,
 ) -> tuple[LayerConfig, dict[str, torch.Tensor]]:
+    """Prepare the layer config and transform the tensors for it.
+
+    With `compress_weight_scale`, a byte group weight scale is returned losslessly compressed
+    when its layout allows, and the config's `weight_scale_code_bits` says so; `humming_forward`
+    expands it right before each GEMM.
+    """
     tensors = tensors.copy()
     config = prepare_layer_config(
         shape_n=shape_n,
@@ -196,7 +204,16 @@ def prepare_and_transform_humming_tensors(
         tensors=tensors,
         allow_inplace=allow_inplace,
     )
-    return config, transform_humming_tensors(config, tensors, allow_inplace=allow_inplace)
+    tensors = transform_humming_tensors(config, tensors, allow_inplace=allow_inplace)
+    weight_scale = tensors.get("weight_scale")
+    if (
+        compress_weight_scale
+        and weight_scale is not None
+        and compressed_scale.can_compress_weight_scale(config, weight_scale)
+    ):
+        code_bits, tensors["weight_scale"] = compressed_scale.compress_weight_scale(config, weight_scale)
+        config = dataclasses.replace(config, weight_scale_code_bits=code_bits)
+    return config, tensors
 
 
 def check_and_pad_tensors(config: LayerConfig, tensors: dict[str, torch.Tensor]) -> dict[str, torch.Tensor]:
