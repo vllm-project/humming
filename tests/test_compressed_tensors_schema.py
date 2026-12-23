@@ -3,7 +3,7 @@ import torch
 
 from humming import dtypes
 from humming.config.enum import InputQuantizationMode
-from humming.schema import BaseInputSchema
+from humming.schema import BaseInputSchema, BaseWeightSchema
 
 
 def _input_activations(
@@ -102,3 +102,25 @@ def test_input_schema_rejects_unsupported_strategy(dynamic, strategy, group_size
     }
     with pytest.raises(ValueError, match=f"strategy='{strategy}' and dynamic={dynamic}"):
         BaseInputSchema.from_config(config)
+
+
+@pytest.mark.skipif(not torch.cuda.is_available(), reason="CUDA is required")
+@pytest.mark.parametrize("quant_format", ["int-quantized", "naive-quantized"])
+def test_int8_weight_keeps_signed_values(quant_format):
+    # Both formats store signed int8 weights.
+    config = {
+        "quant_method": "compressed-tensors",
+        "format": quant_format,
+        "type": "int",
+        "num_bits": 8,
+        "strategy": "channel",
+    }
+    schema = BaseWeightSchema.from_config(config)
+    weight = torch.tensor([-128, -3, -1, 0, 1, 5, 64, 127], dtype=torch.int8, device="cuda").repeat(64, 16)
+    weight_scale = torch.ones(64, 1, dtype=torch.bfloat16, device="cuda")
+
+    humming_schema, tensors = schema.convert_humming(
+        {"weight": weight, "weight_scale": weight_scale}, [64], [128], torch.bfloat16
+    )
+    dequantized = humming_schema.dequant_tensors(tensors)
+    torch.testing.assert_close(dequantized.float(), weight.float(), rtol=0, atol=0)

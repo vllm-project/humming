@@ -213,7 +213,8 @@ class CompressedTensorsWeightSchema(BaseWeightSchema):
         allow_inplace: bool = False,
     ) -> tuple[HummingWeightSchema, dict[str, torch.Tensor]]:
         weight = tensors[self.weight_key]
-        if self.format == "int-quantized":
+        # Both formats store signed int8 weights; humming reads 8-bit int weights as uint8.
+        if self.format in ["int-quantized", "naive-quantized"] and self.type == "int":
             assert weight.dtype == torch.int8
             weight = ops.convert_weight(weight.view(torch.int32), "int8", "uint8", inplace=allow_inplace)
         weight = weight.view(torch.int32)
