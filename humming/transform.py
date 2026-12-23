@@ -196,6 +196,7 @@ def prepare_and_transform_humming_tensors(
         tensors=tensors,
         allow_inplace=allow_inplace,
     )
+    config, tensors = prepare_fp16_e8m0_scale(config, tensors)
     return config, transform_humming_tensors(config, tensors, allow_inplace=allow_inplace)
 
 
