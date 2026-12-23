@@ -5,8 +5,9 @@ import torch
 
 from humming import dtypes, ops
 from humming.config.enum import InputQuantizationMode, WeightScale2Type, WeightScaleType
-from humming.schema.base import BaseInputSchema, BaseWeightSchema
+from humming.schema.base import BaseInputSchema, BaseWeightSchema, expand_block_scale_rows
 from humming.schema.humming import HummingInputSchema, HummingWeightSchema
+from humming.utils.math import ceil_div
 
 
 @dataclasses.dataclass(kw_only=True)
@@ -76,7 +77,7 @@ class CompressedTensorsWeightSchema(BaseWeightSchema):
             scale_type = "group"
             assert self.block_structure is not None
             block_shape = self.block_structure
-            scale_shape = (shape_n // block_shape[0], shape_k // block_shape[1])
+            scale_shape = (ceil_div(shape_n, block_shape[0]), ceil_div(shape_k, block_shape[1]))
             pass
         elif self.strategy == "channel":
             scale_shape = (shape_n, 1)
@@ -230,7 +231,7 @@ class CompressedTensorsWeightSchema(BaseWeightSchema):
             group_size = self.group_size
         elif self.strategy == "block":
             assert self.block_structure is not None
-            weight_scale = weight_scale.repeat_interleave(self.block_structure[0], -2)
+            weight_scale = expand_block_scale_rows(weight_scale, self.block_structure[0], shape_n_stacks)
             group_size = self.block_structure[1]
         elif self.strategy == "tensor":
             group_size = 0
