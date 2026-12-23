@@ -7,6 +7,7 @@ from humming.device import DeviceInfo
 from humming.testing.tuning import create_tuning_config
 from humming.tune.sm100 import Sm100MmaHeuristics
 from humming.tune.sm120 import Sm120Heuristics
+from humming.tune.sm121 import Sm121Heuristics
 
 
 @pytest.fixture(autouse=True)
@@ -29,6 +30,17 @@ def _mock_sm120_device(monkeypatch):
     monkeypatch.setattr(DeviceInfo, "tensorcore_tops", property(lambda self: tensorcore_tops))
 
 
+def _mock_sm121_device(monkeypatch):
+    monkeypatch.setattr(DeviceInfo, "sm_version", property(lambda self: 121))
+    monkeypatch.setattr(DeviceInfo, "sm_count", property(lambda self: 48))
+    monkeypatch.setattr(DeviceInfo, "memory_bandwidth_gbps", property(lambda self: 273.0))
+
+
+BLOCK_SCALE_TOKEN_INPUT = dict(
+    input_scale_group_size=0, weight_scale_type="block", weight_scale_group_size_n=128
+)
+
+
 @pytest.mark.parametrize(
     ("shape_n", "shape_k", "a_dtype", "scale_dtype", "group_size", "use_batch_invariant", "extra"),
     [
@@ -49,13 +61,35 @@ def _mock_sm120_device(monkeypatch):
         (4096, 256, dtypes.float4e2m1, dtypes.float8e8m0, 32, False, {}),
         # Software group-scaled FP8 (1.5x accumulator multiplier; block_m=144 exceeded budget).
         (1280, 4352, dtypes.float8e4m3, dtypes.float32, 128, True, {}),
+        # Block weight scales with token-wise inputs need the 1.5x accumulator too (previously warp_m=128).
+        (4096, 4096, dtypes.float8e4m3, dtypes.float32, 128, False, BLOCK_SCALE_TOKEN_INPUT),
+        (24576, 4096, dtypes.float8e4m3, dtypes.float32, 128, False, BLOCK_SCALE_TOKEN_INPUT),
+        (
+            4096,
+            4096,
+            dtypes.float8e4m3,
+            dtypes.float32,
+            128,
+            False,
+            BLOCK_SCALE_TOKEN_INPUT | {"sm_version": 121},
+        ),
     ],
-    ids=["mxfp8_m_fit", "mxfp4_m_fit", "nvfp4_m_fit", "mxfp8_short_k", "mxfp4_short_k", "fp8_group_bi"],
+    ids=[
+        "mxfp8_m_fit",
+        "mxfp4_m_fit",
+        "nvfp4_m_fit",
+        "mxfp8_short_k",
+        "mxfp4_short_k",
+        "fp8_group_bi",
+        "fp8_block_token",
+        "fp8_block_token_wide_n",
+        "fp8_block_token_sm121",
+    ],
 )
 def test_sm120_dense_configs_respect_register_budget(
-    shape_n, shape_k, a_dtype, scale_dtype, group_size, use_batch_invariant, extra
+    monkeypatch, shape_n, shape_k, a_dtype, scale_dtype, group_size, use_batch_invariant, extra
 ):
-    layer_config = LayerConfig(
+    layer_kwargs = dict(
         sm_version=120,
         shape_n=shape_n,
         shape_k=shape_k,
@@ -66,9 +100,13 @@ def test_sm120_dense_configs_respect_register_budget(
         as_dtype=scale_dtype,
         input_scale_group_size=group_size,
         weight_scale_group_size=group_size,
-        **extra,
     )
-    configs = Sm120Heuristics.get_configs(
+    layer_config = LayerConfig(**(layer_kwargs | extra))
+    heuristics = Sm120Heuristics
+    if layer_config.sm_version == 121:
+        _mock_sm121_device(monkeypatch)
+        heuristics = Sm121Heuristics
+    configs = heuristics.get_configs(
         layer_config, gemm_type=GemmType.DENSE, use_batch_invariant=use_batch_invariant
     )
     for lo, hi, cfg in configs:
