@@ -292,6 +292,49 @@ def test_layer_preserves_explicit_padding_with_compact_weights():
         torch.testing.assert_close(outputs.float(), expected, rtol=0.02, atol=0.05)
 
 
+@pytest.mark.parametrize("shape_n", [4, 500, 1025])
+@pytest.mark.parametrize("weight_mode", ["channel", "group", "mxfp4", "nvfp4", "fp8-a8"])
+def test_output_width_not_multiple_of_8(shape_n, weight_mode):
+    torch.manual_seed(2026)
+    weight_config = {
+        "channel": dict(dtype="uint4"),
+        "group": dict(dtype="uint4", group_size=128),
+        "mxfp4": dict(dtype="float4e2m1", group_size=32, scale_dtype="float8e8m0"),
+        "nvfp4": dict(dtype="float4e2m1", group_size=16, scale_dtype="float8e4m3", scale_2_type="tensor"),
+        "fp8-a8": dict(dtype="float8e4m3"),
+    }[weight_mode]
+    layer = HummingLayer(
+        shape_n=shape_n,
+        shape_k=256,
+        weight_config={"quant_method": "humming", **weight_config},
+        input_config={"dtype": "float8e4m3"} if weight_mode == "fp8-a8" else {},
+        pad_n_to_multiple=256,
+        pad_k_to_multiple=128,
+        has_bias=True,
+        torch_dtype=torch.bfloat16,
+    ).cuda()
+    weight = torch.randn(shape_n, 256, device="cuda", dtype=torch.bfloat16) / 16
+    bias = torch.randn(shape_n, device="cuda", dtype=torch.bfloat16)
+    layer.load_from_unquantized(weight)
+    layer.bias.data.copy_(bias)
+    reference_weight = layer.weight_schema.dequant_tensors(dict(layer.state_dict())).float()
+    layer.transform()
+
+    # FP8 activations round inputs by up to 1/16.
+    atol = 0.25 if weight_mode == "fp8-a8" else 0.1
+    for shape_m in (0, 1, 129):
+        inputs = torch.randn(shape_m, 256, device="cuda", dtype=torch.bfloat16)
+        expected = inputs.float() @ reference_weight.T + bias.float()
+        outputs = layer(inputs)
+        assert outputs.shape == (shape_m, shape_n)
+        assert outputs.is_contiguous()
+        torch.testing.assert_close(outputs.float(), expected, rtol=0.02, atol=atol)
+
+        provided_outputs = torch.empty_like(outputs)
+        assert layer(inputs, outputs=provided_outputs) is provided_outputs
+        torch.testing.assert_close(provided_outputs.float(), expected, rtol=0.02, atol=atol)
+
+
 @pytest.mark.parametrize("a_dtype", [None, "float8e4m3"])
 def test_empty_batch(a_dtype):
     layer = HummingLayer(
