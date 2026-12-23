@@ -10,6 +10,11 @@ if TYPE_CHECKING:
     from humming.schema.humming import HummingInputSchema, HummingWeightSchema
 
 
+def normalize_group_size(group_size: int | None) -> int:
+    """Map the checkpoint spellings of channel-wise scales (-1 and null) to 0."""
+    return 0 if group_size is None or group_size == -1 else group_size
+
+
 @dataclasses.dataclass(kw_only=True)
 class BaseWeightSchema:
     quant_method: str
