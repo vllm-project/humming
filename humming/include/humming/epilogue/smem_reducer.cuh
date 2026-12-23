@@ -47,7 +47,7 @@ public:
     uint32_t laneid = ctx.lane_id();
 
     using ReductionSmemType = ReductionValue[num_smem_buffers][num_groups][num_values_per_time][32];
-    auto &smem_arr = *reinterpret_cast<ReductionSmemType *>(ctx.smem.reduce);
+    auto &smem_arr = *reinterpret_cast<ReductionSmemType *>(ctx.smem.reduce.data);
 
     auto write_to_smem = [&](uint32_t buffer_id, uint32_t m) {
       ReductionValue *regs_value_ptr =
