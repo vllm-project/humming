@@ -52,6 +52,8 @@ def launch_kernel(
     valid_shape_m: int = 0,
 ) -> torch.Tensor:
     assert weight_scale is not None, "weight_scale is required (a lone scale also rides this slot)"
+    if outputs is not None and outputs.nelement() == 0:
+        return outputs
     if isinstance(configs, list):
         configs = torch.tensor(configs, dtype=torch.int64, device="cpu")
 

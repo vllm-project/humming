@@ -292,6 +292,24 @@ def test_layer_preserves_explicit_padding_with_compact_weights():
         torch.testing.assert_close(outputs.float(), expected, rtol=0.02, atol=0.05)
 
 
+@pytest.mark.parametrize("a_dtype", [None, "float8e4m3"])
+def test_empty_batch(a_dtype):
+    layer = HummingLayer(
+        shape_n=128,
+        shape_k=128,
+        weight_config={"quant_method": "humming", "dtype": "uint4"},
+        input_config={"dtype": a_dtype} if a_dtype else {},
+        torch_dtype=torch.bfloat16,
+    ).cuda()
+    layer.load_from_unquantized(torch.randn(128, 128, device="cuda", dtype=torch.bfloat16))
+    layer.transform()
+    inputs = torch.empty(0, 128, device="cuda", dtype=torch.bfloat16)
+    outputs = layer(inputs)
+    assert outputs.shape == (0, 128)
+    assert outputs.dtype == torch.bfloat16
+    assert layer(inputs, outputs=outputs) is outputs
+
+
 @pytest.mark.parametrize("shape_n,shape_k", [(72, 96), (96, 96), (192, 192), (320, 1088)])
 @pytest.mark.parametrize("use_tma", [False, True])
 @pytest.mark.parametrize("use_stream_k", [False, True])
