@@ -55,6 +55,7 @@ __global__ __launch_bounds__(TuningConfig::kThreadsPerTask * TuningConfig::kToke
     const void *scatter_idx,
     const void *num_valid_tokens,
     uint64_t num_input_rows,
+    uint64_t input_row_stride,
     uint64_t num_output_rows,
     uint32_t max_tokens_per_expert,
     uint64_t group_scale_stride,
@@ -114,7 +115,7 @@ __global__ __launch_bounds__(TuningConfig::kThreadsPerTask * TuningConfig::kToke
     alignas(16) SourceType values[V];
     if (!thread.skip_read) {
       const SourceType *input2 = reinterpret_cast<const SourceType *>(input);
-      load_raw_values<SourceType, V>(values, thread.input(input2));
+      load_raw_values<SourceType, V>(values, thread.input(input2, input_row_stride));
     }
 
     PRAGMA_UNROLL
@@ -130,9 +131,9 @@ __global__ __launch_bounds__(TuningConfig::kThreadsPerTask * TuningConfig::kToke
     if (!thread.skip_read) {
       const SourceType *input2 = reinterpret_cast<const SourceType *>(input);
       if constexpr (Config::kActivation == ActivationType::None) {
-        load_values<SourceType, V>(values, thread.input(input2));
+        load_values<SourceType, V>(values, thread.input(input2, input_row_stride));
       } else {
-        Activation::template load<SourceType>(values, input2, thread.input_row, thread.input_col);
+        Activation::template load<SourceType>(values, input2, thread.input_row, input_row_stride, thread.input_col);
       }
     } else {
       PRAGMA_UNROLL

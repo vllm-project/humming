@@ -30,8 +30,8 @@ struct ProcessInputThreadTask {
   CUDA_INLINE bool zero_output() const { return zero && !skip_output; }
 
   template <class SourceType>
-  CUDA_INLINE const SourceType *input(const SourceType *base) const {
-    return base + input_row * Context::kInputRowSize + input_col;
+  CUDA_INLINE const SourceType *input(const SourceType *base, uint64_t input_row_stride) const {
+    return base + input_row * input_row_stride + input_col;
   }
 
   template <uint32_t kBits>
