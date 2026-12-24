@@ -146,7 +146,7 @@ class HummingWeightSchema(BaseWeightSchema):
 
         if self.has_zero_point and not self.is_fp_zero_point:
             tensor_meta["zero_point"] = {
-                "shape": (shape_n * num_bits // 32, ceil_div(shape_k, group_size)),
+                "shape": (ceil_div(shape_n * num_bits, 32), ceil_div(shape_k, group_size)),
                 "dtype": torch.int32,
                 "extra_attrs": {
                     "input_dim": 1,
