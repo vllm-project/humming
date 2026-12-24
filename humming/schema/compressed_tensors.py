@@ -119,7 +119,7 @@ class CompressedTensorsWeightSchema(BaseWeightSchema):
             assert len(scale_shape) > 1
             num_groups = scale_shape[1]
             tensor_meta["weight_zero_point"] = {
-                "shape": (shape_n * self.num_bits // 32, num_groups),
+                "shape": (ceil_div(shape_n * self.num_bits, 32), num_groups),
                 "dtype": torch.int32,
                 "extra_attrs": {
                     "input_dim": 1,

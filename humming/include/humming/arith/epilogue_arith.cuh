@@ -36,12 +36,13 @@ private:
   static constexpr bool kIsGroupOrBlockWeightScale = kIsGroupWeightScale || kIsBlockWeightScale;
   static constexpr bool kHasChannelWeightScale = Ctx::kHasChannelWeightScale;
   static constexpr bool kHasTensorWeightScale = Ctx::kHasTensorWeightScale;
-  static constexpr bool kUseNativeChannelScale = Ctx::kUseUmma && ElementA::kBits <= 8 && kHasChannelWeightScale;
   static constexpr bool kHasZeroPoint = Ctx::kHasZeroPoint;
   // An unscaled f32 dot product can exceed FP16's range even when the scaled
   // output is representable, so apply channel scales before narrowing.
   static constexpr bool kApplyChannelScaleOnF32 =
-      kHasChannelWeightScale && !Ctx::kUseUmma && !kIsF16Accum && std::is_same<ElementC, Float16>::value;
+      kHasChannelWeightScale && !kIsF16Accum && std::is_same<ElementC, Float16>::value;
+  static constexpr bool kUseNativeChannelScale =
+      Ctx::kUseUmma && kHasChannelWeightScale && (ElementA::kBits <= 8 || kApplyChannelScaleOnF32);
   static constexpr bool kUseNativeDequantB =
       Ctx::kUseNativeDequant && kUseNativeWeightDequant<ElementQB, ElementB>;
   static constexpr bool kUseNativeDequantBS =
@@ -61,7 +62,7 @@ private:
 
 public:
   static constexpr bool kNeedsPackedOutputTransform =
-      (kExpOffset.x != 0 && !kHasTensorWeightScale) ||
+      (kExpOffset.x != 0 && !kHasTensorWeightScale && !kApplyChannelScaleOnF32) ||
       (kHasChannelWeightScale && !kUseNativeChannelScale) || kHasBias;
 
   CUDA_INLINE void apply_native_f32_output_scale(float &first, float &second, uint32_t row_group, uint32_t column_group) {
@@ -94,6 +95,8 @@ public:
       uint32_t packed_scale = __shfl_sync(0xffffffff, scales[column_group], channel / 2);
       float2 pair = this->num22float2(*reinterpret_cast<scalar_t2 *>(&packed_scale));
       float scale = channel % 2 == 0 ? pair.x : pair.y;
+      if constexpr (kApplyChannelScaleOnF32 && kExpOffset.x && !kHasTensorWeightScale)
+        scale *= prepare_exp_scale_factor<float, kExpOffset.x>();
       first *= scale;
       second *= scale;
     }
