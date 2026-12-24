@@ -40,6 +40,13 @@ enum class WeightScale2Type : uint32_t {
 };
 
 
+enum class WeightEncoding : uint32_t {
+  NONE,
+  PRQ2,
+  PRQ3,
+};
+
+
 enum class MmaType : uint32_t {
   MMA,
   WGMMA,

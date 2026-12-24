@@ -129,6 +129,7 @@ def prepare_layer_config(
         weight_scale_2_type=weight_scale_2_type,
         has_zero_point=weight_schema.has_zero_point,
         is_fp_zero_point=weight_schema.is_fp_zero_point,
+        weight_encoding=weight_schema.weight_encoding,
     )
     config = LayerConfig(**config_kwargs)
     if config.use_fused_e8m0_scale and tensors is not None:
@@ -212,6 +213,7 @@ def check_and_pad_tensors(config: LayerConfig, tensors: dict[str, torch.Tensor])
         weight_scale_2_type=config.weight_scale_2_type,
         has_zero_point=config.has_zero_point,
         is_fp_zero_point=config.is_fp_zero_point,
+        weight_encoding=config.weight_encoding,
     )
 
     if config.use_int_weight_scale:
@@ -275,7 +277,7 @@ def check_and_pad_tensors(config: LayerConfig, tensors: dict[str, torch.Tensor])
             shape = (
                 *shape[:-2],
                 config.weight_shape_n,
-                config.weight_shape_k * config.b_dtype.num_bits // 32,
+                config.weight_shape_k * config.weight_storage_bits // 32,
             )
         if (
             key == "weight_scale"
@@ -709,7 +711,7 @@ def transform_humming_tensors(
         tensors = tensors.copy()
 
     weight = tensors["weight"]
-    weight_words = config.weight_shape_k * config.b_dtype.num_bits // 32
+    weight_words = config.weight_shape_k * config.weight_storage_bits // 32
     weight = weight[..., : config.weight_shape_n, :weight_words].contiguous()
     zero_point = tensors["zero_point"] if config.has_zero_point else None
     bias = tensors["bias"] if config.has_bias else None
@@ -749,21 +751,24 @@ def transform_humming_tensors(
         if missing_groups:
             repack_zero_point = torch.nn.functional.pad(repack_zero_point, (0, missing_groups))
 
-    weight = transform_humming_weight(
-        weight=weight,
-        b_dtype=config.b_dtype,
-        a_dtype=config.a_dtype,
-        zero_point=repack_zero_point,
-        use_fused_e8m0_scale=config.use_fused_e8m0_scale,
-        packed=True,
-        interleave_mode=interleave_mode,
-        use_packed_k_layout=config.use_packed_k_layout,
-        use_native_dequant=config.use_native_dequant,
-        use_raw_weight=config.use_raw_weight,
-        use_flat_weight=config.use_flat_weight,
-        use_ldmatrix_dequant=config.use_ldmatrix_dequant,
-        allow_inplace=allow_inplace,
-    )
+    if config.weight_encoding_spec:
+        weight = config.weight_encoding_spec.repack(weight, config.weight_shape_n)
+    else:
+        weight = transform_humming_weight(
+            weight=weight,
+            b_dtype=config.b_dtype,
+            a_dtype=config.a_dtype,
+            zero_point=repack_zero_point,
+            use_fused_e8m0_scale=config.use_fused_e8m0_scale,
+            packed=True,
+            interleave_mode=interleave_mode,
+            use_packed_k_layout=config.use_packed_k_layout,
+            use_native_dequant=config.use_native_dequant,
+            use_raw_weight=config.use_raw_weight,
+            use_flat_weight=config.use_flat_weight,
+            use_ldmatrix_dequant=config.use_ldmatrix_dequant,
+            allow_inplace=allow_inplace,
+        )
 
     has_native_weight_scale = _has_native_weight_scale(config)
     if weight_scale is not None and config.bs_dtype == dtypes.float8e8m0:

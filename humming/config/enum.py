@@ -66,6 +66,12 @@ class WeightScale2Type(enum.Enum):
     TENSOR = "tensor"
 
 
+class WeightEncoding(enum.Enum):
+    NONE = "none"
+    PRQ2 = "prq2"
+    PRQ3 = "prq3"
+
+
 class GemmType(enum.Enum):
     DENSE = "dense"
     INDEXED = "indexed"
