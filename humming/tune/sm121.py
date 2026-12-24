@@ -4,6 +4,8 @@ from humming.tune.sm120 import Sm120Heuristics
 
 class Sm121Heuristics(Sm120Heuristics):
     sm_version: int = 121
+    # Unified memory stays memory-bound through M=256 where Stream-K regresses.
+    blockscale_dense_largeM_min_m: int = 512
 
     @classmethod
     def should_use_pdl_for_input(cls, layer_config, shape_m: int) -> bool:

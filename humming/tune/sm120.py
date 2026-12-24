@@ -1,10 +1,17 @@
 import math
 
 from humming import dtypes
-from humming.config import GemmType, MmaType
+from humming.config import GemmType, MmaType, SmemReuseMode
 from humming.config.mma import get_default_mma_type
 from humming.device import current_device
-from humming.tune.raster import get_moe_raster_group_m
+from humming.tune.candidate import (
+    CandidateAnalysis,
+    DeviceProfile,
+    ScheduleCandidate,
+    TuningProblem,
+    analyze_candidate,
+)
+from humming.tune.raster import get_moe_raster_group_m, raster_group_m_for_config
 from humming.tune.sm8x import Sm89Heuristics
 from humming.utils.math import round_up
 from humming.utils.smem import estimate_smem_size_layer
@@ -20,6 +27,7 @@ class Sm120Heuristics(Sm89Heuristics):
         dtypes.float8e3m4,
     ]
     b4_allowed_dtypes: list[dtypes.DataType] = [dtypes.float4e2m1, dtypes.float4e0m3]
+    blockscale_dense_largeM_min_m: int = 128
 
     @staticmethod
     def _has_complete_warpgroups(config) -> bool:
@@ -249,6 +257,15 @@ class Sm120Heuristics(Sm89Heuristics):
                 )
 
         cls._tune_scaled_mma_pipeline(layer_config, config, gemm_type, use_m_major_input_scale)
+        if gemm_type == GemmType.DENSE:
+            cls._tune_blockscale_dense_largeM(
+                layer_config,
+                config,
+                shape_m,
+                is_mxmma,
+                use_f16_accum,
+                use_m_major_input_scale,
+            )
         cls._tune_small_tile_transfers(layer_config, config, gemm_type, shape_m)
         if is_wna16:
             cls._tune_moe_w4a16(layer_config, config, gemm_type, shape_m)
@@ -770,6 +787,245 @@ class Sm120Heuristics(Sm89Heuristics):
         config["block_shape"] = candidate_block_shape
         config["warp_shape"] = candidate_warp_shape
         config["num_stages"] = 4 if num_blocks_nk >= current_device.sm_count * 3 else 2
+
+    @classmethod
+    def _estimate_blockscale_dense_cost(
+        cls,
+        layer_config,
+        shape_m: int,
+        analysis: CandidateAnalysis,
+    ) -> float:
+        cand = analysis.candidate
+        bm, bn, bk = cand.block_shape
+        num_sms = current_device.sm_count
+        l2_bytes = current_device.l2_cache_size
+        shape_n = layer_config.shape_n
+        shape_k = layer_config.shape_k
+
+        num_m_tiles = math.ceil(shape_m / bm)
+        num_n_tiles = math.ceil(shape_n / bn)
+        num_tiles = num_m_tiles * num_n_tiles
+        num_k_iters = math.ceil(shape_k / bk)
+        effective_ctas_per_sm = min(cand.num_ctas_per_sm, max(analysis.thread_smem_cta_limit, 1))
+        resident_ctas = num_sms * effective_ctas_per_sm
+
+        # Effective CTA slots unify M-padding (num_m_tiles * bm / shape_m) and wave quantization.
+        if cand.use_stream_k:
+            # Mirror scheduler.cuh:110-132: run complete waves data-parallel, merge one
+            # preceding wave only when rem * 10 <= resident_ctas, and bound slices by
+            # kMaxSlices = 10 and kMinSliceIters = max(min(K, 2), ceil((K - 1) / 9)).
+            full_waves, rem = divmod(num_tiles, resident_ctas)
+            if rem == 0:
+                dp_tiles, sk_tiles = num_tiles, 0
+            elif full_waves >= 1:
+                sk_tiles = rem + resident_ctas if rem * 10 <= resident_ctas else rem
+                dp_tiles = num_tiles - sk_tiles
+            else:
+                dp_tiles, sk_tiles = 0, num_tiles
+
+            if sk_tiles == 0:
+                effective_tiles = float(dp_tiles)
+            else:
+                sk_total_k = sk_tiles * num_k_iters
+                min_slice_iters = max(min(num_k_iters, 2), math.ceil(max(num_k_iters - 1, 0) / 9))
+                sk_k_per_cta = max(math.ceil(sk_total_k / resident_ctas), min_slice_iters)
+                active_ctas = min(resident_ctas, math.ceil(sk_total_k / sk_k_per_cta))
+                idle_scale = resident_ctas / max(active_ctas, 1)
+                sk_overhead = 1.05 + 1.5 / max(sk_k_per_cta, 1)
+                l2_sk_penalty = 1.02 if layer_config.weight_nbytes > 0.7 * l2_bytes else 1.0
+                effective_tiles = dp_tiles + sk_tiles * sk_overhead * l2_sk_penalty * idle_scale
+        else:
+            num_waves = math.ceil(num_tiles / resident_ctas)
+            effective_tiles = float(num_waves * resident_ctas)
+
+        # Pipeline depth, register headroom, and tile surface-to-volume efficiency:
+        # - 2-stage pipelines stall vs >=3 stages that hide TMA latency.
+        # - Low register headroom (<52 non-accumulator regs/thread, e.g. 256x128 warp-spec
+        #   with 128 accs out of 170 regs/thread) causes local-memory spills.
+        # - Larger bm*bn/(bm+bn) reduces TMA/operand traffic per FLOP.
+        if cand.num_stages <= 2:
+            # L2-resident weights (~200-cycle latency) and lower-TOPS A8 non-Stream-K tiles
+            # stall far less on 2 stages than DRAM-bound W4A4 or Stream-K tiles.
+            if layer_config.weight_nbytes <= 0.7 * l2_bytes or (
+                layer_config.a_dtype.num_bits == 8 and not cand.use_stream_k
+            ):
+                stage_eff = 0.92
+            else:
+                stage_eff = 0.82
+        elif cand.num_stages == 3:
+            stage_eff = 0.97
+        elif cand.num_stages == 4:
+            stage_eff = 0.99
+        else:
+            stage_eff = 1.00
+
+        total_threads_per_sm = max(analysis.num_threads * effective_ctas_per_sm, 1)
+        regs_per_thread = min(255, current_device.max_registers_per_sm // total_threads_per_sm)
+        acc_regs = (cand.warp_shape[0] * cand.warp_shape[1]) // 32
+        if (regs_per_thread - acc_regs) < 52 and (cand.use_stream_k or layer_config.a_dtype.num_bits == 4):
+            reg_eff = 0.78
+        else:
+            reg_eff = 1.00
+
+        tile_ai = (bm * bn) / (bm + bn)
+        shape_eff = max(0.5, 1.0 - 20.0 / tile_ai)
+
+        peak_tops = current_device.tensorcore_tops.get(str(layer_config.a_dtype), 1000.0)
+        compute_time = (effective_tiles * 2.0 * bm * bn * shape_k) / (
+            peak_tops * 1e12 * stage_eff * reg_eff * shape_eff
+        )
+
+        # Roofline DRAM term: accounts for A/B/C operand traffic and L2 weight reloads on
+        # lower-bandwidth GPUs (e.g. unified memory). Both DP and Stream-K use raster_group_m.
+        a_bits = layer_config.a_dtype.num_bits
+        if layer_config.is_group_input_scale and layer_config.as_dtype is not None:
+            a_bits += layer_config.as_dtype.num_bits / layer_config.input_scale_group_size
+        a_bytes = shape_m * shape_k * a_bits / 8.0
+        b_bytes = float(layer_config.weight_nbytes)
+        c_bytes = shape_m * shape_n * (layer_config.c_dtype.num_bits / 8.0)
+        if b_bytes <= 0.7 * l2_bytes:
+            b_reloads = 1.0
+        else:
+            rg = raster_group_m_for_config(layer_config, cand.block_shape)
+            b_reloads = float(max(1, math.ceil(num_m_tiles / max(rg, 1))))
+        mem_bytes = a_bytes + c_bytes + b_bytes * (1.0 + 0.05 * (b_reloads - 1.0))
+        mem_time = mem_bytes / (current_device.memory_bandwidth_gbps * 1e9)
+
+        return max(compute_time, mem_time) + 0.1 * min(compute_time, mem_time)
+
+    @classmethod
+    def _tune_blockscale_dense_largeM(
+        cls,
+        layer_config,
+        config,
+        shape_m: int,
+        is_mxmma: bool,
+        use_f16_accum: bool,
+        use_m_major_input_scale: bool,
+    ) -> None:
+        # Covers same-width SM120/SM121 block-scaled MMA families: W4A4 (NVFP4/MXFP4) and
+        # W8A8 (MXFP8). Mixed-width MX (W4A8/W6A8) already uses (112, 256, 64) + _tune_mxmma_dense.
+        if not is_mxmma or use_f16_accum or shape_m < cls.blockscale_dense_largeM_min_m:
+            return
+        if layer_config.a_dtype.num_bits != layer_config.b_dtype.num_bits:
+            return
+        is_w4a4 = layer_config.a_dtype == dtypes.float4e2m1 and layer_config.b_dtype == dtypes.float4e2m1
+        if not (is_w4a4 or layer_config.a_dtype.num_bits == 8):
+            return
+
+        shape_n = layer_config.shape_n
+        shape_k = layer_config.shape_k
+        block_k = 512 // layer_config.a_dtype.num_bits
+        if shape_k <= 1024 or shape_k % block_k != 0 or shape_n % 128 != 0:
+            return
+
+        problem = TuningProblem(
+            layer_config=layer_config,
+            shape_m=shape_m,
+            gemm_type=GemmType.DENSE,
+            device=DeviceProfile(
+                name=f"sm{cls.sm_version}",
+                sm_version=cls.sm_version,
+                num_sms=current_device.sm_count,
+                max_smem_size=cls.max_smem_size,
+                max_registers_per_sm=current_device.max_registers_per_sm,
+            ),
+            use_f16_accum=use_f16_accum,
+            use_m_major_input_scale=use_m_major_input_scale,
+        )
+
+        # Always keep the base M-fitted config in the candidate pool so we only override
+        # when another legal candidate actually scores faster.
+        cand_fields = set(ScheduleCandidate.__dataclass_fields__) - {"candidate_id"}
+        base_cfg = {k: v for k, v in config.items() if k in cand_fields}
+        base_cfg.setdefault("mma_type", MmaType.MXMMA.value)
+        base_cand = ScheduleCandidate.from_config("base", base_cfg)
+        base_analysis = analyze_candidate(problem, base_cand)
+        if not base_analysis.launchable:
+            return
+
+        best_analysis = base_analysis
+        best_cost = cls._estimate_blockscale_dense_cost(layer_config, shape_m, base_analysis) * 0.98
+        best_is_base = True
+
+        if is_w4a4:
+            tile_specs = [
+                ("w4a4_128x256", (128, 256, block_k), (64, 64, block_k), False, 3),
+                ("w4a4_256x128", (256, 128, block_k), (64, 64, block_k), False, 3),
+            ]
+        else:
+            tile_specs = [
+                ("a8_112x256", (112, 256, block_k), (112, 32, block_k), True, 5),
+                ("a8_128x128", (128, 128, block_k), (64, 32, block_k), True, 5),
+            ]
+
+        for name, block_shape, warp_shape, use_warp_spec, max_stages in tile_specs:
+            if shape_n % block_shape[1] != 0:
+                continue
+            # Never replace an M-fitted small-tile grid with a large tile that undersubscribes
+            # the GPU (forces heavy Stream-K K-splitting and severe contention on narrow N).
+            if math.ceil(shape_m / block_shape[0]) * (shape_n // block_shape[1]) < current_device.sm_count:
+                continue
+            fitted_analysis = None
+            for num_stages in range(max_stages, 1, -1):
+                cand = ScheduleCandidate(
+                    candidate_id=name,
+                    block_shape=block_shape,
+                    warp_shape=warp_shape,
+                    num_stages=num_stages,
+                    num_ctas_per_sm=1,
+                    mma_type=MmaType.MXMMA,
+                    use_tma=True,
+                    use_warp_spec=use_warp_spec,
+                    use_stream_k=False,
+                    smem_reuse_mode=SmemReuseMode.ALL_STAGES,
+                )
+                analysis = analyze_candidate(problem, cand)
+                if analysis.legal:
+                    fitted_analysis = analysis
+                    break
+            if fitted_analysis is None:
+                continue
+
+            for use_stream_k in (False, True):
+                if use_stream_k:
+                    sk_cand = fitted_analysis.candidate.with_updates(
+                        candidate_id=f"{name}_sk", use_stream_k=True
+                    )
+                    analysis = analyze_candidate(problem, sk_cand)
+                    if not analysis.legal:
+                        continue
+                else:
+                    analysis = fitted_analysis
+                cost = cls._estimate_blockscale_dense_cost(layer_config, shape_m, analysis)
+                if cost < best_cost:
+                    best_cost = cost
+                    best_analysis = analysis
+                    best_is_base = False
+
+        if best_is_base:
+            return
+
+        selected = best_analysis.candidate
+        candidate = config | {
+            "block_shape": selected.block_shape,
+            "warp_shape": selected.warp_shape,
+            "num_stages": selected.num_stages,
+            "num_ctas_per_sm": 1,
+            "use_tma": True,
+            "use_warp_spec": selected.use_warp_spec,
+            "use_stream_k": selected.use_stream_k,
+            "smem_reuse_mode": "all_stages",
+            "output_chunk_rows": 0,
+        }
+        # Drop per-operand TMA overrides, stale Stream-K SM caps, and any preset
+        # raster_group_m so _apply_raster_group_m computes it from L2 cache size.
+        for key in [key for key in candidate if key.startswith("use_tma_")]:
+            candidate.pop(key)
+        candidate.pop("num_sms", None)
+        candidate.pop("raster_group_m", None)
+        config.clear()
+        config.update(candidate)
 
     @classmethod
     def _should_use_stream_k(cls, layer_config, config, shape_m: int) -> bool:
