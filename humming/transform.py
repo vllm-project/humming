@@ -7,7 +7,7 @@ from humming import dtypes, ops
 from humming.config import LayerConfig, WeightScale2Type, WeightScaleType
 from humming.device import DeviceInfo, current_device
 from humming.schema import HummingInputSchema, HummingWeightSchema
-from humming.utils.math import round_up
+from humming.utils.math import ceil_div, round_up
 from humming.utils.weight import decode_e5m3_scale
 
 
@@ -42,7 +42,7 @@ def get_kernel_weight_scale_group_size(
 def regroup_weight_scale_tensors(config: LayerConfig, tensors: dict[str, torch.Tensor]) -> None:
     if config.weight_scale_type != WeightScaleType.GROUP or config.use_fused_e8m0_scale:
         return
-    num_groups = (config.shape_k - config.pad_shape_k) // config.weight_scale_group_size
+    num_groups = ceil_div(config.shape_k - config.pad_shape_k, config.weight_scale_group_size)
     for key in ("weight_scale", "zero_point"):
         tensor = tensors.get(key)
         if tensor is None or tensor.size(-1) in (0, num_groups) or num_groups % tensor.size(-1) != 0:

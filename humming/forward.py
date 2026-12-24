@@ -1,3 +1,4 @@
+import dataclasses
 import functools
 import json
 
@@ -37,6 +38,20 @@ def _prepare_forward_configs(
     if isinstance(tuning_config, (list, dict)):
         tuning_config = json.dumps(tuning_config)
     return compute_config, tuning_config, m_major_scale
+
+
+@functools.lru_cache(maxsize=1024)
+def _get_vector_aligned_config_str(config: LayerConfig) -> str:
+    pad_shape_n = config.pad_shape_n // 8 * 8
+    return dataclasses.replace(config, pad_shape_n=pad_shape_n).to_str()
+
+
+@torch.compiler.assume_constant_result
+def _get_kernel_config_str(config: LayerConfig) -> str:
+    """Kernels write outputs in vectors of 8, so also compute the padded channels of the last one."""
+    if config.pad_shape_n % 8 == 0:
+        return config.to_str()
+    return _get_vector_aligned_config_str(config)
 
 
 def _resolve_use_pdl(
@@ -190,13 +205,14 @@ def humming_forward(
         input_scale = group_scales if config.input_quant_mode.has_group_scale else token_scales
         input_scale_2 = token_scales if config.input_quant_mode.has_secondary_scale else None
 
-    return ops.humming_gemm(
-        layer_config=config.to_str(),
+    has_unaligned_outputs = config.pad_shape_n % 8 != 0
+    kernel_outputs = ops.humming_gemm(
+        layer_config=_get_kernel_config_str(config),
         compute_config=compute_config,
         tuning_config=tuning_config,
         inputs=inputs,
         weight=weight,
-        outputs=outputs,
+        outputs=None if has_unaligned_outputs else outputs,
         input_scale=input_scale,
         input_scale_2=input_scale_2,
         weight_scale=weight_scale,
@@ -211,3 +227,10 @@ def humming_forward(
         top_k=top_k,
         valid_shape_m=valid_shape_m,
     )
+    if not has_unaligned_outputs:
+        return kernel_outputs
+
+    kernel_outputs = kernel_outputs[:, : config.shape_n - config.pad_shape_n]
+    if outputs is None:
+        return kernel_outputs.contiguous()
+    return outputs.copy_(kernel_outputs)
