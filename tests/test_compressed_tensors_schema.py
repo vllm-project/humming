@@ -1,8 +1,9 @@
 import pytest
 import torch
 
-from humming import dtypes
+from humming import dtypes, ops
 from humming.config.enum import InputQuantizationMode
+from humming.layer import HummingLayer
 from humming.schema import BaseInputSchema, BaseWeightSchema
 
 
@@ -102,6 +103,51 @@ def test_input_schema_rejects_unsupported_strategy(dynamic, strategy, group_size
     }
     with pytest.raises(ValueError, match=f"strategy='{strategy}' and dynamic={dynamic}"):
         BaseInputSchema.from_config(config)
+
+
+@pytest.mark.skipif(not torch.cuda.is_available(), reason="CUDA is required")
+@pytest.mark.parametrize("num_bits", [4, 8])
+def test_packed_zero_point_with_unaligned_output_width(num_bits):
+    # Checkpoints pad the zero points, packed along N, to whole int32 words.
+    shape_n, shape_k = 1001, 256
+    generator = torch.Generator("cuda").manual_seed(2026)
+    codes = torch.randint(
+        0, 2**num_bits, (shape_n, shape_k), generator=generator, device="cuda", dtype=torch.uint8
+    )
+    zero_point = torch.randint(
+        0, 2**num_bits, (1, shape_n), generator=generator, device="cuda", dtype=torch.uint8
+    )
+    scale = torch.full((shape_n, 1), 2.0**-num_bits, device="cuda", dtype=torch.bfloat16)
+    num_words = -(-shape_n * num_bits // 32)
+    packed_zero_point = ops.pack_weight(torch.nn.functional.pad(zero_point, (0, -shape_n % 32)), num_bits)
+
+    layer = HummingLayer(
+        shape_n=shape_n,
+        shape_k=shape_k,
+        weight_config={
+            "quant_method": "compressed-tensors",
+            "format": "pack-quantized",
+            "type": "int",
+            "num_bits": num_bits,
+            "strategy": "channel",
+            "symmetric": False,
+        },
+        pad_n_to_multiple=256,
+        pad_k_to_multiple=128,
+        torch_dtype=torch.bfloat16,
+    ).cuda()
+    layer.load_from_tensors(
+        {
+            "weight_packed": ops.pack_weight(codes, num_bits),
+            "weight_scale": scale,
+            "weight_zero_point": packed_zero_point[:, :num_words].T.contiguous(),
+            "weight_shape": torch.tensor([shape_n, shape_k], device="cuda"),
+        }
+    )
+    layer.transform()
+    inputs = torch.randn(17, shape_k, generator=generator, device="cuda", dtype=torch.bfloat16)
+    expected = inputs.float() @ ((codes.float() - zero_point.T.float()) * scale.float()).T
+    torch.testing.assert_close(layer(inputs).float(), expected, rtol=0.02, atol=0.1)
 
 
 @pytest.mark.skipif(not torch.cuda.is_available(), reason="CUDA is required")

@@ -4,10 +4,29 @@ from typing import TYPE_CHECKING, Any, ClassVar
 
 import torch
 
-from humming.utils.math import round_up
+from humming.utils.math import ceil_div, round_up
 
 if TYPE_CHECKING:
     from humming.schema.humming import HummingInputSchema, HummingWeightSchema
+
+
+def normalize_group_size(group_size: int | None) -> int:
+    """Map the checkpoint spellings of channel-wise scales (-1 and null) to 0."""
+    return 0 if group_size is None or group_size == -1 else group_size
+
+
+def expand_block_scale_rows(
+    weight_scale: torch.Tensor,
+    block_size_n: int,
+    shape_n_stacks: list[int],
+) -> torch.Tensor:
+    """Repeat block scales to one row per channel. Each stacked shard can end in a partial block."""
+    num_blocks = [ceil_div(shape_n, block_size_n) for shape_n in shape_n_stacks]
+    rows = [
+        scale.repeat_interleave(block_size_n, -2)[..., :shape_n, :]
+        for scale, shape_n in zip(weight_scale.split(num_blocks, -2), shape_n_stacks, strict=True)
+    ]
+    return torch.cat(rows, -2)
 
 
 @dataclasses.dataclass(kw_only=True)
