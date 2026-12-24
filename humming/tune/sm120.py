@@ -684,7 +684,8 @@ class Sm120Heuristics(Sm89Heuristics):
                 should_refit = True
 
         has_software_group_scales = mma_type == MmaType.MMA and layer_config.a_dtype.num_bits == 8
-        has_software_group_scales &= layer_config.is_group_input_scale or layer_config.is_group_weight_scale
+        has_group_weight_scale = layer_config.is_group_weight_scale or layer_config.is_block_weight_scale
+        has_software_group_scales &= layer_config.is_group_input_scale or has_group_weight_scale
         if has_software_group_scales and warp_m > 64:
             block_m, block_n, block_k = 64, min(block_n, 128), min(block_k, 128)
             warp_m, warp_n, warp_k = 32, min(warp_n, 32), block_k
