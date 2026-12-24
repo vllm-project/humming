@@ -507,3 +507,70 @@ def test_stream_k_locks_bound(tail_blocks):
     assert (locks[required:] == sentinel).all()
     reference = runner._matmul_reference(inputs.float(), runner.weight_ref, runner.bias_ref).to(outputs.dtype)
     torch.testing.assert_close(outputs, reference, rtol=2e-2, atol=2e-2)
+
+
+@pytest.mark.parametrize("use_tma", [False, True])
+@pytest.mark.parametrize("warp_spec", [False, True])
+def test_ordered_stream_k_nvfp4_bf16_graph(use_tma, warp_spec):
+    """SM120 must accumulate split output tiles in the same order on every launch."""
+    if current_device.sm_version != 120:
+        pytest.skip("Dense BF16/NVFP4 Stream-K repeatability requires SM120")
+    layer = LayerConfig(
+        shape_n=1024,
+        shape_k=8192,
+        a_dtype=dtypes.bfloat16,
+        b_dtype=dtypes.float4e2m1,
+        c_dtype=dtypes.bfloat16,
+        bs_dtype=dtypes.float8e4m3,
+        weight_scale_group_size=16,
+        weight_scale_2_type=WeightScale2Type.TENSOR,
+    )
+    compute = ComputeConfig(gemm_type=GemmType.DENSE)
+    case = KernelTestCase(
+        name="ordered-stream-k-nvfp4-bf16", layer_config=layer, compute_config=compute, seed=2026
+    )
+    runner = KernelTestRunner(case)
+    # One row of 16 tiles leaves multiple K slices per tile on a full SM120 GPU.
+    tuning = dict(
+        mma_type="mma",
+        block_shape=(64, 64, 128) if use_tma else (16, 64, 128),
+        warp_shape=(32, 32, 128) if use_tma else (16, 32, 64),
+        use_tma=use_tma,
+        use_warp_spec=warp_spec,
+        use_stream_k=True,
+        num_stages=3,
+        num_sms=current_device.sm_count,
+    )
+    configs = HummingKernel.prepare_kernels(
+        runner.layer_config.to_str(), compute.to_str(), tuning, device=runner.device
+    )
+    generator = torch.Generator(device=runner.device).manual_seed(2026)
+    rows = 64 if use_tma else 16
+    data = torch.randn((rows, 8192), device=runner.device, generator=generator) * 0.125
+    inputs_ref, inputs, _, _ = runner.prepare_inputs(data)
+    reference = runner.make_reference(inputs_ref, None, torch.arange(rows, device=runner.device))
+    locks = torch.zeros(ops.get_stream_k_locks_numel(runner.device), dtype=torch.int32, device=runner.device)
+    output = torch.empty((rows, 1024), dtype=torch.bfloat16, device=runner.device)
+
+    def launch():
+        ops.launch_kernel(
+            outputs=output, configs=configs, locks=locks, top_k=1, inputs=inputs, **runner.kernel_tensors
+        )
+
+    stream = torch.cuda.Stream(device=runner.device)
+    stream.wait_stream(torch.cuda.current_stream())
+    with torch.cuda.stream(stream):
+        for _ in range(3):
+            launch()
+        expected = output.clone()
+    torch.cuda.current_stream().wait_stream(stream)
+    torch.testing.assert_close(expected, reference, rtol=case.rtol, atol=case.atol)
+    graph = torch.cuda.CUDAGraph()
+    with torch.cuda.graph(graph, stream=stream):
+        launch()
+    for _ in range(16):
+        for invoke in (launch, graph.replay):
+            output.fill_(float("nan"))
+            invoke()
+            assert torch.equal(output.view(torch.int16), expected.view(torch.int16))
+            assert not locks.any()
