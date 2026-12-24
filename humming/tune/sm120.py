@@ -690,7 +690,14 @@ class Sm120Heuristics(Sm89Heuristics):
             block_m, block_n, block_k = 64, min(block_n, 128), min(block_k, 128)
             warp_m, warp_n, warp_k = 32, min(warp_n, 32), block_k
             cls._use_cp_async(config)
-            config["num_stages"] = min(config["num_stages"], 3)
+            fp8_dtypes = (dtypes.float8e4m3, dtypes.float8e5m2)
+            is_fp8 = layer_config.a_dtype in fp8_dtypes and layer_config.b_dtype in fp8_dtypes
+            if cls.sm_version == 120 and is_fp8:
+                # Faster than the 2 stages that the replaced tile often has. That does not hold for all
+                # weights below 8 bits, and is not verified for E3M4, INT8 inputs and SM121.
+                config["num_stages"] = 3
+            else:
+                config["num_stages"] = min(config["num_stages"], 3)
             should_refit = True
 
         if should_refit:
