@@ -4,7 +4,7 @@ import torch
 from humming import dtypes, ops
 from humming.config.enum import InputQuantizationMode
 from humming.layer import HummingLayer
-from humming.schema import BaseInputSchema
+from humming.schema import BaseInputSchema, BaseWeightSchema
 
 
 def _input_activations(
@@ -148,3 +148,25 @@ def test_packed_zero_point_with_unaligned_output_width(num_bits):
     inputs = torch.randn(17, shape_k, generator=generator, device="cuda", dtype=torch.bfloat16)
     expected = inputs.float() @ ((codes.float() - zero_point.T.float()) * scale.float()).T
     torch.testing.assert_close(layer(inputs).float(), expected, rtol=0.02, atol=0.1)
+
+
+@pytest.mark.skipif(not torch.cuda.is_available(), reason="CUDA is required")
+@pytest.mark.parametrize("quant_format", ["int-quantized", "naive-quantized"])
+def test_int8_weight_keeps_signed_values(quant_format):
+    # Both formats store signed int8 weights.
+    config = {
+        "quant_method": "compressed-tensors",
+        "format": quant_format,
+        "type": "int",
+        "num_bits": 8,
+        "strategy": "channel",
+    }
+    schema = BaseWeightSchema.from_config(config)
+    weight = torch.tensor([-128, -3, -1, 0, 1, 5, 64, 127], dtype=torch.int8, device="cuda").repeat(64, 16)
+    weight_scale = torch.ones(64, 1, dtype=torch.bfloat16, device="cuda")
+
+    humming_schema, tensors = schema.convert_humming(
+        {"weight": weight, "weight_scale": weight_scale}, [64], [128], torch.bfloat16
+    )
+    dequantized = humming_schema.dequant_tensors(tensors)
+    torch.testing.assert_close(dequantized.float(), weight.float(), rtol=0, atol=0)
