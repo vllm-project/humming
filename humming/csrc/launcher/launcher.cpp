@@ -177,10 +177,13 @@ Tensor launch_kernel_impl(
   DeviceContextGuard context_guard(dev);
   CUcontext context = context_guard.context();
   int64_t shape_m = a.size(0);
-  KernelLaunchData kernel_launch_data = find_kernel_launch_data(configs, shape_m, top_k, valid_shape_m, context);
+  // An empty batch matches no config range; any kernel gives the output width and dtype.
+  int64_t target_shape_m = std::max<int64_t>(shape_m, 1);
+  KernelLaunchData kernel_launch_data = find_kernel_launch_data(configs, target_shape_m, top_k, valid_shape_m, context);
   KernelData &kernel_data = kernel_launch_data.metadata;
   int64_t &num_sms = kernel_launch_data.num_sms;
   Tensor c = may_make_tensor_c(c_, a, kernel_data, top_k);
+  if (shape_m == 0) return c;
   uint32_t num_ctas = kernel_data.num_ctas_per_sm * get_num_sms(num_sms, dev);
   std::optional<Tensor> tensor_map_buffer = make_tensor_map_buffer(a, kernel_data, num_ctas);
   if (!a.is_contiguous()) a = torch_contiguous(a);

@@ -75,6 +75,7 @@ struct ProcessInputKernelLaunchData {
 
 struct ProcessInputShape {
   int64_t num_input_rows;
+  int64_t input_row_stride;
   int64_t num_output_rows;
   int64_t num_work_rows;
   int64_t num_experts;
@@ -208,14 +209,22 @@ inline void check_process_input_tensor(
     int64_t device,
     ScalarType dtype,
     bool allow_byte = false,
-    bool require_data_alignment = true) {
+    bool require_data_alignment = true,
+    bool require_contiguous = true) {
   ASSERT_CHECK(tensor.is_cuda(), name, " must be a CUDA tensor");
-  ASSERT_CHECK(tensor.is_contiguous(), name, " must be contiguous");
+  if (require_contiguous) ASSERT_CHECK(tensor.is_contiguous(), name, " must be contiguous");
   ASSERT_CHECK(tensor.get_device() == device, name, " must be on the input device");
   if (require_data_alignment) check_tensor_data_alignment(tensor, name);
   bool valid_dtype = tensor.scalar_type() == dtype;
   valid_dtype = valid_dtype || (allow_byte && tensor.scalar_type() == ScalarType::Byte);
   ASSERT_CHECK(valid_dtype, name, " has an invalid dtype");
+}
+
+// The kernel reads rows at any stride that keeps its vector loads aligned.
+inline Tensor may_make_inputs_contiguous(const Tensor &inputs) {
+  if (inputs.is_contiguous()) return inputs;
+  bool readable = inputs.dim() == 2 && inputs.stride(1) == 1 && inputs.stride(0) * inputs.element_size() % 16 == 0;
+  return readable ? inputs : torch_contiguous(inputs);
 }
 
 inline void check_process_input_index(const Tensor &tensor, const char *name, int64_t device) {
@@ -248,7 +257,8 @@ inline ProcessInputShape process_input_shape(
   ASSERT_CHECK(inputs.dim() == 2 && inputs.size(-1) == data.input_row_size, "process_input requires 2D inputs");
   ASSERT_CHECK(inputs.numel() % data.input_row_size == 0, "invalid input size");
   int64_t num_input_rows = inputs.numel() / data.input_row_size;
-  ProcessInputShape shape{num_input_rows, num_input_rows, num_input_rows, 1, 1, num_input_rows};
+  int64_t input_row_stride = inputs.is_contiguous() ? data.input_row_size : inputs.stride(0);
+  ProcessInputShape shape{num_input_rows, input_row_stride, num_input_rows, num_input_rows, 1, 1, num_input_rows};
 
   if (data.layout == 0) {
     ASSERT_CHECK(!expert_tokens.has_value() && !scatter_idx.has_value(), "normal layout does not use expert_tokens or scatter_idx");
@@ -381,6 +391,7 @@ inline void launch_process_input_main(
   const void *scatter_idx_ptr = scatter_idx.has_value() ? scatter_idx->data_ptr() : nullptr;
   const void *num_valid_tokens_ptr = num_valid_tokens.has_value() ? num_valid_tokens->data_ptr() : nullptr;
   uint64_t num_input_rows = static_cast<uint64_t>(shape.num_input_rows);
+  uint64_t input_row_stride = static_cast<uint64_t>(shape.input_row_stride);
   uint64_t num_output_rows = static_cast<uint64_t>(shape.num_output_rows);
   uint32_t max_tokens_per_expert = static_cast<uint32_t>(shape.max_tokens_per_expert);
   uint64_t group_scale_stride = static_cast<uint64_t>(shape.group_scale_stride);
@@ -397,6 +408,7 @@ inline void launch_process_input_main(
       &scatter_idx_ptr,
       &num_valid_tokens_ptr,
       &num_input_rows,
+      &input_row_stride,
       &num_output_rows,
       &max_tokens_per_expert,
       &group_scale_stride,
@@ -521,7 +533,9 @@ inline ProcessInputResult launch_process_input_impl(
   ProcessInputKernelLaunchData base_kernel = {};
   bool has_base_kernel = false;
   ProcessInputKernelData base = find_process_input_kernel_data(configs[2], context, base_kernel, has_base_kernel);
-  check_process_input_tensor(inputs, "inputs", inputs.get_device(), dtype_id_to_tensor_dtype(base.source_dtype_id));
+  inputs = may_make_inputs_contiguous(inputs);
+  check_process_input_tensor(
+      inputs, "inputs", inputs.get_device(), dtype_id_to_tensor_dtype(base.source_dtype_id), false, true, false);
   bool allocate = !maybe_outputs.has_value();
   if (allocate) {
     int64_t rows = base.layout == 4 && scatter_idx.has_value() ? scatter_idx->numel() : inputs.size(0);

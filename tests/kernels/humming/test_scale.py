@@ -162,15 +162,16 @@ SCALE_CASES = (
     *(
         dataclasses.replace(
             _case(
-                f"channel-float16-uint8-large-accum{'-bias' if has_bias else ''}",
+                f"channel-float16-{b_dtype}-large-accum{'-bias' if has_bias else ''}",
                 a_dtype=dtypes.float16,
                 c_dtype=dtypes.float16,
-                b_dtype=dtypes.uint8,
+                b_dtype=b_dtype,
                 has_bias=has_bias,
             ),
             input_std_scale=128.0,
             atol=0.05 * 128.0,
         )
+        for b_dtype in (dtypes.uint8, dtypes.float8e4m3)
         for has_bias in (False, True)
     ),
     _case(
