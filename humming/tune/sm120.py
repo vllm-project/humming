@@ -4,7 +4,7 @@ from humming import dtypes
 from humming.config import GemmType, MmaType
 from humming.config.mma import get_default_mma_type
 from humming.device import current_device
-from humming.tune.raster import get_moe_raster_group_m
+from humming.tune.raster import get_moe_raster_group_m, raster_group_m_for_config
 from humming.tune.sm8x import Sm89Heuristics
 from humming.utils.math import round_up
 from humming.utils.smem import estimate_smem_size_layer
@@ -208,7 +208,10 @@ class Sm120Heuristics(Sm89Heuristics):
                 config["use_tma"] = False
 
             cls._tune_small_m_dense(layer_config, config, shape_m, is_wna16)
-            cls._tune_mxmma_dense(layer_config, config, shape_m, is_mxmma, num_blocks_nk)
+            if is_mxmma and a == dtypes.float4e2m1:
+                cls._tune_nvfp4_dense(layer_config, config, shape_m)
+            else:
+                cls._tune_mxmma_dense(layer_config, config, shape_m, is_mxmma, num_blocks_nk)
             config["use_stream_k"] = cls._should_use_stream_k(layer_config, config, shape_m)
             use_stream_k = config["use_stream_k"]
             rebalance_stream_k = cls._should_rebalance_stream_k(layer_config, config, shape_m)
@@ -743,6 +746,30 @@ class Sm120Heuristics(Sm89Heuristics):
             config["block_shape"] = (block_m, block_n, block_k * 2)
             config["warp_shape"] = (warp_m, warp_n, 64)
             config["num_stages"] = 3
+
+    @staticmethod
+    def _tune_nvfp4_dense(layer_config, config, shape_m: int) -> None:
+        if shape_m < 512 or config["block_shape"] != (256, 128, 128):
+            return
+        if layer_config.b_dtype != dtypes.float4e2m1:
+            return
+        if layer_config.as_dtype != dtypes.float8e4m3 or layer_config.bs_dtype != dtypes.float8e4m3:
+            return
+        if layer_config.input_scale_group_size != 16 or layer_config.weight_scale_group_size != 16:
+            return
+        if layer_config.c_dtype != dtypes.bfloat16 or layer_config.has_bias:
+            return
+        if layer_config.pad_shape_n or layer_config.pad_shape_k:
+            return
+        if layer_config.shape_n < 4096 or layer_config.shape_k < 4096:
+            return
+
+        # Reduce register pressure without doubling the raster group on GB10.
+        config["raster_group_m"] = raster_group_m_for_config(layer_config, config["block_shape"])
+        config["block_shape"] = (128, 128, 128)
+        config["warp_shape"] = (64, 32, 128)
+        config["num_stages"] = 4
+        config["use_stream_k"] = False
 
     @classmethod
     def _tune_mxmma_dense(cls, layer_config, config, shape_m, is_mxmma, num_blocks_nk) -> None:
