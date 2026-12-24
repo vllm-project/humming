@@ -49,6 +49,11 @@ public:
   static constexpr uint32_t kNumKSlabs = WarpShape::K / kPartMmaShapeK;
   static constexpr uint32_t kRegsBKDim = kUsePackedKLayout ? kNumKSlabs : (kPartMmaShapeK / MmaShape::K);
   static constexpr uint32_t kLastKBlockValidK = (ProblemShape::K - PadShape::K - 1) % BlockShape::K + 1;
+  // With one packed input-scale group per block, slab zero always resets the
+  // partial accumulator. Only issue can shrink: wait_and_promote must still
+  // visit the group boundary to apply the scale exactly once.
+  static constexpr bool kSingleInputGroup = BlockShape::K == WarpShape::K && WarpShape::K == Ctx::kInputScaleGroupSize;
+  static constexpr bool kCanTrimPackedK = Ctx::kIsIndexedGemm && kUsePackedKLayout && kUseFusedE8m0Scale && kSingleInputGroup;
 
   Ctx &ctx;
   ArithClass &arith;
@@ -149,8 +154,9 @@ public:
     fence_accumulators(delta_j);
     wgmma_fence();
 
+    constexpr uint32_t kIssueSlabs = kInPartialKBlock && kCanTrimPackedK ? CEIL_DIV(kLastKBlockValidK, kPartMmaShapeK) : kRunKLoop;
     PRAGMA_UNROLL
-    for (uint32_t k = 0; k < kRunKLoop; k++) {
+    for (uint32_t k = 0; k < kIssueSlabs; k++) {
       uint32_t k_slab = (kUsePackedKLayout || Ctx::kUseWgmmaSsKBatch) ? k : ((iter_id % kItersPerHalf) * kPackedKFactor + k);
       uint64_t desc = stage_desc;
       reinterpret_cast<uint32_t *>(&desc)[0] += k_slab * 2;
@@ -260,10 +266,10 @@ public:
     return 0;
   };
 
-  // Padded K adds nothing while padded weights are finite. Promoting kernels still need the padded
-  // slabs: a scale group's first slab resets the partial accumulator.
+  // Other promoting kernels may need the first slab of a fully padded group
+  // to reset its partial accumulator.
   static constexpr bool should_skip_padded_k() {
-    return PadShape::K > 0 && final_regs_c_index() == 0 && !Ctx::kUseStreamK && !Ctx::kUseWarpSpec;
+    return PadShape::K > 0 && (final_regs_c_index() == 0 || kCanTrimPackedK) && !Ctx::kUseStreamK && !Ctx::kUseWarpSpec;
   };
 
   template <class T = uint32_t>
