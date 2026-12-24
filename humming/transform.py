@@ -62,6 +62,7 @@ def prepare_layer_config(
     torch_dtype: torch.dtype | None = None,
     device: int | torch.device | None = None,
     tensors: dict[str, torch.Tensor] | None = None,
+    weight_scale_code_bits: int = 0,
     allow_inplace: bool = False,
 ) -> LayerConfig:
     info = DeviceInfo(device)
@@ -131,12 +132,17 @@ def prepare_layer_config(
         is_fp_zero_point=weight_schema.is_fp_zero_point,
     )
     config = LayerConfig(**config_kwargs)
-    if config.use_fused_e8m0_scale and tensors is not None:
-        config = fit_fused_e8m0_scale_range(config, config_kwargs, tensors)
+    # The code bases take the place of the secondary scale.
+    has_checkpoint_scale_2 = weight_schema.weight_scale_2_type != WeightScale2Type.NONE
+    if weight_scale_code_bits and config.supports_weight_scale_codes and not has_checkpoint_scale_2:
+        config_kwargs["weight_scale_code_bits"] = weight_scale_code_bits
+        config = LayerConfig(**config_kwargs)
+    if (config.use_fused_e8m0_scale or config.weight_scale_code_bits) and tensors is not None:
+        config = fit_e8m0_scale_range(config, config_kwargs, tensors)
     return config
 
 
-def fit_fused_e8m0_scale_range(
+def fit_e8m0_scale_range(
     config: LayerConfig,
     config_kwargs: dict,
     tensors: dict[str, torch.Tensor],
@@ -145,9 +151,10 @@ def fit_fused_e8m0_scale_range(
 
     The fused E8M0 path only represents scales within 11 (FP8) or 3 (INT8)
     binades of the largest scale of the tensor, or of each row with a channel
-    weight_scale_2. Shards of a fused projection (e.g. q, k and v) can differ
-    by more than that; a per-row range gives each shard its own range at the
-    cost of a per-channel scale in the epilogue.
+    weight_scale_2, and scale codes within 2^bits - 1 binades. Shards of a fused
+    projection (e.g. q, k and v) can differ by more than that; a per-row range
+    gives each shard its own range at the cost of a per-channel scale in the
+    epilogue.
     """
     weight_scale = tensors["weight_scale"]
     is_channel_scale_2 = config.weight_scale_2_type == WeightScale2Type.CHANNEL
@@ -155,7 +162,11 @@ def fit_fused_e8m0_scale_range(
     if is_channel_scale_2 or not has_e8m0_codes or config.weight_scale_group_size_n > 1:
         return config
 
-    max_range = 11 if config.a_dtype == dtypes.float8e4m3 else 3
+    max_range = 255
+    if config.use_fused_e8m0_scale:
+        max_range = 11 if config.a_dtype == dtypes.float8e4m3 else 3
+    if config.weight_scale_code_bits:
+        max_range = min(max_range, (1 << config.weight_scale_code_bits) - 1)
     num_groups = weight_scale.size(-1)
     codes = weight_scale.view(torch.uint8).view(config.num_experts or 1, -1, num_groups).short()
     weight_bytes = tensors["weight"].view(torch.uint8).view(*codes.shape, -1)
@@ -179,6 +190,7 @@ def prepare_and_transform_humming_tensors(
     has_bias: bool = False,
     torch_dtype: torch.dtype | None = None,
     device: int | torch.device | None = None,
+    weight_scale_code_bits: int = 0,
     allow_inplace: bool = False,
 ) -> tuple[LayerConfig, dict[str, torch.Tensor]]:
     tensors = tensors.copy()
@@ -194,6 +206,7 @@ def prepare_and_transform_humming_tensors(
         torch_dtype=torch_dtype,
         device=device,
         tensors=tensors,
+        weight_scale_code_bits=weight_scale_code_bits,
         allow_inplace=allow_inplace,
     )
     config, tensors = prepare_fp16_e8m0_scale(config, tensors)
@@ -221,7 +234,9 @@ def check_and_pad_tensors(config: LayerConfig, tensors: dict[str, torch.Tensor])
             scale = decode_e5m3_scale(scale)
         tensors["weight_scale"] = scale.to(dtype)
 
-    if config.use_int_weight_scale or config.use_fused_e8m0_scale:
+    # Fused E8M0 scales and scale codes are rebased against the scale range.
+    rebases_e8m0_scale = config.use_fused_e8m0_scale or config.weight_scale_code_bits > 0
+    if config.use_int_weight_scale or rebases_e8m0_scale:
         if (
             config.weight_scale_2_type == WeightScale2Type.CHANNEL
             and "weight_scale_2" in tensors
@@ -279,7 +294,7 @@ def check_and_pad_tensors(config: LayerConfig, tensors: dict[str, torch.Tensor])
             )
         if (
             key == "weight_scale"
-            and config.use_fused_e8m0_scale
+            and rebases_e8m0_scale
             and tensor.dtype == torch.float8_e8m0fnu
             and tensor.shape[-1] < shape[-1]
         ):
@@ -290,7 +305,7 @@ def check_and_pad_tensors(config: LayerConfig, tensors: dict[str, torch.Tensor])
             tensor = tensor.view(torch.float8_e8m0fnu)
         if (
             key == "weight_scale"
-            and config.use_fused_e8m0_scale
+            and rebases_e8m0_scale
             and tensor.dtype == torch.float8_e8m0fnu
             and tensor.shape[-2] < shape[-2]
         ):
@@ -340,33 +355,29 @@ def process_int_weight_scale(
     return weight_scale, out_weight_scale_2
 
 
-def process_fused_e8m0_scale(
+def rebase_e8m0_scale(
     config: LayerConfig,
     weight: torch.Tensor,
     weight_scale: torch.Tensor,
-    weight_scale_2: torch.Tensor | None = None,
+    max_range: int,
     allow_inplace: bool = False,
 ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
-    origin_dtype = weight_scale.dtype
+    """Express E8M0 scales relative to the lowest scale kept in range.
+
+    The range is per tensor, or per row with a channel weight_scale_2. Scales
+    more than `max_range` binades below the largest one are raised to the
+    lowest kept scale, and their FP4 weights are requantized to match.
+    Returns the weight, the relative scales and the base E8M0 codes.
+    """
     origin_shape = weight_scale.shape
-    assert origin_dtype in [torch.uint8, torch.float8_e8m0fnu]
     num_experts = config.num_experts or 1
     is_channel = config.weight_scale_2_type == WeightScale2Type.CHANNEL
     num_rows = config.shape_n if is_channel else 1
     weight_scale = weight_scale.view(torch.uint8).view(num_experts, num_rows, -1)
 
     scale_max = weight_scale.amax(-1, keepdim=True)
-    scale_min = weight_scale.amin(-1, keepdim=True)
-    scale_range = scale_max - scale_min
-    if config.a_dtype == dtypes.int8:
-        max_range_val = 3
-    elif config.a_dtype == dtypes.float8e4m3:
-        max_range_val = 11
-    else:
-        raise ValueError(f"unsupported a_dtype: {config.a_dtype}")
-
-    max_range = torch.tensor(max_range_val, dtype=torch.uint8, device=scale_range.device)
-    scale_range = scale_range.minimum(max_range)
+    scale_range = scale_max - weight_scale.amin(-1, keepdim=True)
+    scale_range = scale_range.minimum(torch.tensor(max_range, dtype=torch.uint8, device=scale_range.device))
     scale_min_new = scale_max - scale_range
     delta_scale_offsets = weight_scale.maximum(scale_min_new) - weight_scale
     weight_n = weight.size(-2)
@@ -383,24 +394,77 @@ def process_fused_e8m0_scale(
         )
     delta_scale_offsets = delta_scale_offsets.contiguous().view(num_experts, -1)
     weight_scale = weight_scale.maximum(scale_min_new) - scale_min_new
-    if config.a_dtype == dtypes.float8e4m3:
-        weight_scale = weight_scale + 1
-    weight_scale = weight_scale.view(origin_dtype).view(origin_shape)
-    weight = ops.process_mxfp4_w4a8_weight(weight, delta_scale_offsets, inplace=allow_inplace)
+    # The fused path also relies on the kernel canonicalizing negative zeros.
+    if config.use_fused_e8m0_scale or delta_scale_offsets.any():
+        weight = ops.process_mxfp4_w4a8_weight(weight, delta_scale_offsets, inplace=allow_inplace)
+    return weight, weight_scale.view(origin_shape), scale_min_new.view(num_experts, num_rows)
 
-    scale_factor = 2 ** (scale_min_new.view(num_experts, num_rows).float() - 127)
-    scale_factor = scale_factor / 2
-    if is_channel:
+
+def _apply_scale_2_factor(
+    config: LayerConfig, scale_factor: torch.Tensor, weight_scale_2: torch.Tensor | None
+) -> torch.Tensor:
+    if config.weight_scale_2_type == WeightScale2Type.CHANNEL:
         if not config.num_experts:
             scale_factor = scale_factor.squeeze(0)
     else:
         scale_factor = scale_factor.view(-1)
     if weight_scale_2 is not None:
-        out_weight_scale_2 = weight_scale_2.float() * scale_factor
-    else:
-        out_weight_scale_2 = scale_factor
+        return weight_scale_2.float() * scale_factor
+    return scale_factor
 
-    return weight, weight_scale, out_weight_scale_2
+
+def process_fused_e8m0_scale(
+    config: LayerConfig,
+    weight: torch.Tensor,
+    weight_scale: torch.Tensor,
+    weight_scale_2: torch.Tensor | None = None,
+    allow_inplace: bool = False,
+) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
+    origin_dtype = weight_scale.dtype
+    assert origin_dtype in [torch.uint8, torch.float8_e8m0fnu]
+    if config.a_dtype == dtypes.int8:
+        max_range = 3
+    elif config.a_dtype == dtypes.float8e4m3:
+        max_range = 11
+    else:
+        raise ValueError(f"unsupported a_dtype: {config.a_dtype}")
+    if config.weight_scale_code_bits:
+        max_range = min(max_range, (1 << config.weight_scale_code_bits) - 1)
+
+    weight, weight_scale, base = rebase_e8m0_scale(config, weight, weight_scale, max_range, allow_inplace)
+    if config.a_dtype == dtypes.float8e4m3:
+        weight_scale = weight_scale + 1
+    weight_scale = weight_scale.view(origin_dtype)
+
+    scale_factor = 2 ** (base.float() - 127) / 2
+    return weight, weight_scale, _apply_scale_2_factor(config, scale_factor, weight_scale_2)
+
+
+def process_e8m0_scale_codes(
+    config: LayerConfig,
+    weight: torch.Tensor,
+    weight_scale: torch.Tensor,
+    weight_scale_2: torch.Tensor | None = None,
+    allow_inplace: bool = False,
+) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
+    """Rebase unfused E8M0 scales on per-tensor or per-channel bases moved into weight_scale_2."""
+    origin_dtype = weight_scale.dtype
+    max_range = (1 << config.weight_scale_code_bits) - 1
+    weight, weight_scale, base = rebase_e8m0_scale(config, weight, weight_scale, max_range, allow_inplace)
+    weight_scale = (weight_scale + config.weight_scale_code_offset).view(origin_dtype)
+    scale_factor = 2 ** (base.float() - 127)
+    return weight, weight_scale, _apply_scale_2_factor(config, scale_factor, weight_scale_2)
+
+
+def pack_weight_scale_codes(config: LayerConfig, weight_scale: torch.Tensor) -> torch.Tensor:
+    """Pack kernel-layout scale bytes into little-endian codes along the last dim."""
+    bits = config.weight_scale_code_bits
+    codes = weight_scale.view(torch.uint8) - config.weight_scale_code_offset
+    assert int(codes.max()) < (1 << bits), "weight scale codes exceed weight_scale_code_bits"
+    per_byte = 8 // bits
+    codes = codes.view(*codes.shape[:-1], -1, per_byte)
+    shifts = torch.arange(0, 8, bits, dtype=torch.uint8, device=codes.device)
+    return (codes << shifts).sum(-1, dtype=torch.uint8).contiguous()
 
 
 def transform_humming_weight(
@@ -732,6 +796,15 @@ def transform_humming_tensors(
             weight_scale_2=weight_scale_2,
             allow_inplace=allow_inplace,
         )
+    elif config.weight_scale_code_bits:
+        assert weight_scale is not None
+        weight, weight_scale, weight_scale_2 = process_e8m0_scale_codes(
+            config,
+            weight=weight,
+            weight_scale=weight_scale,
+            weight_scale_2=weight_scale_2,
+            allow_inplace=allow_inplace,
+        )
 
     interleave_mode = 3
     if config.use_fused_e8m0_scale and config.a_dtype == dtypes.float8e4m3:
@@ -784,6 +857,8 @@ def transform_humming_tensors(
             mxmma_scale_vec=mxmma_scale_vec,
             is_umma=has_native_weight_scale and config.sm_version // 10 in (10, 11),
         )
+        if config.weight_scale_code_bits:
+            weight_scale = pack_weight_scale_codes(config, weight_scale)
 
     if zero_point is not None:
         use_grouped_fp4_zp_layout = (

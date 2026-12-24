@@ -335,6 +335,7 @@ std::tuple<int64_t, std::string> register_kernel(const std::string &cubin_path) 
       reader.getUint32("INPUT_SCALE_GROUP_SIZE"),
       reader.getUint32("WEIGHT_SCALE_GROUP_SIZE"),
       reader.getUint32("WEIGHT_SCALE_GROUP_SIZE_N"),
+      reader.getUint32("WEIGHT_SCALE_CODE_BITS"),
       reader.getUint32("NUM_CTAS_PER_SM"),
       reader.getUint32("UMMA_CTA_GROUP_SIZE"),
       reader.getUint32("OUTPUT_CHUNK_ROWS"),

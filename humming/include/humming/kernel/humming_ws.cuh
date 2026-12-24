@@ -146,6 +146,7 @@ __global__ __launch_bounds__(TuningConfig::kNumThreads, TuningConfig::kNumCtasPe
           produce_stage(stage_id, num_full_stage_cycles * kNumStages + stage_id);
         }
       });
+      producer.flush_stage();
       if constexpr (Ctx::kIsIndexedGemm) {
         ctx.row_index_buffer ^= 1;
         producer.wait_math_epilogue();

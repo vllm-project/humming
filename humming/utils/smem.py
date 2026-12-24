@@ -36,6 +36,7 @@ def _stage_storage_bytes(
     logical_block_m: int,
     mma_type: MmaType,
     use_wide_row_input_scale: bool = False,
+    expand_weight_scale_codes: bool = False,
 ) -> int:
     block_m, block_n, block_k = block_shape
     a_bits = layer_config.a_dtype.num_bits
@@ -80,7 +81,9 @@ def _stage_storage_bytes(
         if is_mxmma and mma_type == MmaType.UMMA:
             storage_groups_b = round_up(num_groups_b, 4)
             scale_n = max(block_n, 128)
-        fields.append((storage_groups_b * scale_n * bs_bits // 8, 128))
+        code_bits = 0 if expand_weight_scale_codes else layer_config.weight_scale_code_bits
+        stage_bs_bits = code_bits or bs_bits
+        fields.append((storage_groups_b * scale_n * stage_bs_bits // 8, 128))
         if has_stage_zp:
             fields.append((num_groups_b * block_n * zp_bits // 8, 128))
 
@@ -132,6 +135,7 @@ def estimate_smem_size_layer(
     umma_cta_group_size: int = 1,
     output_chunk_rows: int = 0,
     use_m_major_input_scale: bool = False,
+    expand_weight_scale_codes: bool = False,
 ) -> int:
     mma_type = MmaType(mma_type)
     if smem_reuse_mode is None:
@@ -162,6 +166,7 @@ def estimate_smem_size_layer(
         block_m,
         mma_type,
         use_wide_row_input_scale,
+        expand_weight_scale_codes,
     )
 
     channel_zp = layer_config.has_zero_point and layer_config.is_channel_weight_scale
@@ -280,6 +285,7 @@ def estimate_smem_size_config(
         umma_cta_group_size=tuning_config.umma_cta_group_size,
         output_chunk_rows=tuning_config.output_chunk_rows,
         use_m_major_input_scale=compute_config.use_m_major_input_scale,
+        expand_weight_scale_codes=tuning_config.expand_weight_scale_codes,
     )
 
 

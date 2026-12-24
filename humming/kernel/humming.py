@@ -616,6 +616,11 @@ class HummingKernel(KernelRuntime, LayerConfig, ComputeConfig, TuningConfig):
             self.use_tma_bs = False
         if not self.is_channel_weight_scale_2:
             self.use_tma_bs2 = False
+        if self.expand_weight_scale_codes:
+            assert self.weight_scale_code_bits and self.use_warp_spec, (
+                "expand_weight_scale_codes requires scale codes and warp specialization"
+            )
+            self.use_tma_bs = False
         if not self.has_zero_point:
             self.use_tma_bzp = False
         if not self.has_bias:
