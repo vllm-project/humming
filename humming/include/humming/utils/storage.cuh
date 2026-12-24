@@ -252,14 +252,17 @@ public:
   IF_HAS_BIAS(alignas(128) int4 bias[kBiasSize];)
   IF_HAS_CHANNEL_INPUT_SCALE(alignas(128) int4 as_c[kChannelSizeAS];)
 
+  // Named because NVRTC before CUDA 12.8 drops anonymous structs nested in a union.
+  struct ReduceStorage {
+#if defined(HUMMING_SMEM_REUSE_MODE_ID) && HUMMING_SMEM_REUSE_MODE_ID != 2
+    StageStorage skipped_stages[kNumStages - (HUMMING_SMEM_REUSE_MODE_ID == 1)];
+#endif
+    alignas(128) int4 data[MAX(kWarpReduceSize, kBlockOutputSize)];
+  };
+
   union alignas(1024) {
     StageStorage stages[kNumStages];
-    struct {
-#if defined(HUMMING_SMEM_REUSE_MODE_ID) && HUMMING_SMEM_REUSE_MODE_ID != 2
-      StageStorage reduce_skip[kNumStages - (HUMMING_SMEM_REUSE_MODE_ID == 1)];
-#endif
-      alignas(128) int4 reduce[MAX(kWarpReduceSize, kBlockOutputSize)];
-    };
+    ReduceStorage reduce;
   };
 
   IF_IS_INDEXED_GEMM(uint32_t rd_row_index[BlockShape::M];)
