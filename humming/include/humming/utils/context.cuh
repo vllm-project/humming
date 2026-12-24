@@ -1,7 +1,13 @@
 #pragma once
 
 #include <humming/utils/base.cuh>
-#include <humming/utils/storage.cuh>
+
+template <
+    class MmaOpClass,
+    class BlockShape, class WarpShape,
+    class ElementA, class ElementQB, class ElementBS,
+    class LayerConfig, class ComputeConfig, class TuningConfig>
+struct SharedStorage;
 
 struct KernelParams {
   uint32_t shape_m;
@@ -112,11 +118,58 @@ struct KernelContext : LayerConfig_, ComputeConfig_, TuningConfig_ {
   static constexpr bool kEvictWeightsFirst = TuningConfig_::kEvictWeightsFirst;
 
   SharedStorage &smem;
+  uint32_t smem_base;
   const KernelParams &params;
   uint32_t row_index_buffer = 0;
 
   CUDA_INLINE KernelContext(SharedStorage &smem, const KernelParams &params)
-      : smem(smem), params(params) {}
+      : smem(smem), smem_base(cast_smem_ptr_to_uint(&smem)), params(params) {}
+
+  static constexpr uint32_t kStageStride = sizeof(typename SharedStorage::StageStorage);
+
+  CUDA_INLINE uint32_t smem_stage_addr(uint32_t stage_id, uint32_t field_offset) const {
+    return smem_base + offsetof(SharedStorage, stages) + stage_id * kStageStride + field_offset;
+  }
+
+  CUDA_INLINE uint32_t smem_stage_a_addr(uint32_t stage_id) const {
+    return smem_stage_addr(stage_id, offsetof(typename SharedStorage::StageStorage, a));
+  }
+
+  CUDA_INLINE uint32_t smem_stage_b_addr(uint32_t stage_id) const {
+    return smem_stage_addr(stage_id, offsetof(typename SharedStorage::StageStorage, b));
+  }
+
+  CUDA_INLINE uint32_t smem_stage_as_addr(uint32_t stage_id) const {
+    return smem_stage_addr(stage_id, offsetof(typename SharedStorage::StageStorage, as));
+  }
+
+  CUDA_INLINE uint32_t smem_stage_bs_addr(uint32_t stage_id) const {
+    return smem_stage_addr(stage_id, offsetof(typename SharedStorage::StageStorage, bs));
+  }
+
+  CUDA_INLINE uint32_t smem_stage_bzp_addr(uint32_t stage_id) const {
+    return smem_stage_addr(stage_id, offsetof(typename SharedStorage::StageStorage, bzp));
+  }
+
+  CUDA_INLINE uint32_t smem_channel_as_addr() const {
+    return smem_base + offsetof(SharedStorage, as_c);
+  }
+
+  CUDA_INLINE uint32_t smem_channel_bs_addr() const {
+    return smem_base + offsetof(SharedStorage, bs_c);
+  }
+
+  CUDA_INLINE uint32_t smem_channel_bs2_addr() const {
+    return smem_base + offsetof(SharedStorage, bs2_c);
+  }
+
+  CUDA_INLINE uint32_t smem_channel_bzp_addr() const {
+    return smem_base + offsetof(SharedStorage, bzp_c);
+  }
+
+  CUDA_INLINE uint32_t smem_bias_addr() const {
+    return smem_base + offsetof(SharedStorage, bias);
+  }
 
   CUDA_INLINE uint32_t math_thread_id() { return threadIdx.x; }
   CUDA_INLINE uint32_t warp_id() { return threadIdx.x / 32; }
@@ -173,17 +226,19 @@ struct UmmaPipelineContext : KernelContext<ContextArgs...> {
   static constexpr bool kCanSplitInputScaleLoad = !Base::kIsGroupInputScale || Base::kUseTmaAS;
   static constexpr bool kHasTmaWeightLoads = Base::kUseTmaB && kCanSplitWeightScaleLoad && kCanSplitZeroPointLoad;
   static constexpr bool kHasTmaActivationLoads = Base::kUseTmaA && kCanSplitInputScaleLoad;
-  static_assert(!TuningConfig::kUmmaSplitAsyncLoads || (Base::kUseUmmaSs && Base::kIsIndexedGemm && !Base::kUseTmaA && kHasTmaWeightLoads));
+  static_assert(!TuningConfig::kUmmaSplitAsyncLoads || (!Base::kUseTmaA && kHasTmaWeightLoads));
   static constexpr bool kUseUmmaSplitLoads = kHasTmaWeightLoads && (kHasTmaActivationLoads || TuningConfig::kUmmaSplitAsyncLoads);
   static constexpr bool kUseUmmaSeparateInputScale = Base::kUseUmmaSs && kUseUmmaSplitLoads && kHasTmaActivationLoads;
-  static constexpr bool kUseUmmaAsyncActivationLoads = Base::kUseUmmaSs && !Base::kUseTmaA && kHasTmaWeightLoads;
+  static constexpr bool kUseUmmaAsyncActivationLoads =
+      !Base::kUseTmaA && kHasTmaWeightLoads && (Base::kUseUmmaSs || TuningConfig::kUmmaSplitAsyncLoads);
   // A cooperative completion is consumed by the issuer. Scale preparation must
   // not need generic reads of B/BS in the other CTA before that completion.
   static constexpr bool kCanPrepareScalesBeforeWeights =
       !Base::kUseBlockScaledMma || !Base::kIsGroupWeightScale || Base::SharedStorage::kUseUmmaDirectWeightScale;
-  static constexpr bool kUseUmmaCooperativeTma = (kUseUmmaSeparateInputScale || kUseUmmaAsyncActivationLoads) &&
-                                                 Base::kUmmaCtaGroupSize == 2 && kCanPrepareScalesBeforeWeights && !Base::kHasZeroPoint &&
-                                                 Base::kMultiCastSizeA == 1 && Base::kMultiCastSizeB == 1;
+  static constexpr bool kUseUmmaCooperativeTma =
+      Base::kUseUmmaSs && (kUseUmmaSeparateInputScale || kUseUmmaAsyncActivationLoads) &&
+      Base::kUmmaCtaGroupSize == 2 && kCanPrepareScalesBeforeWeights && !Base::kHasZeroPoint &&
+      Base::kMultiCastSizeA == 1 && Base::kMultiCastSizeB == 1;
   static constexpr uint32_t kLoadThreadOffset = 0;
   static constexpr uint32_t kNumLoadThreads = TuningConfig::kNumLoadThreads;
   static constexpr uint32_t kNumMathThreads = 128;

@@ -83,12 +83,11 @@ public:
     stage_id = get_fragment_stage(stage_id, iter_id);
     iter_id = iter_id % Ctx::kWarpIters;
     uint32_t buffer_id = iter_id % 2;
-    auto &smem = ctx.smem;
 
     if constexpr (!Ctx::kUseWgmmaSs)
-      loader_b.load(smem.stages[stage_id].b, mma.regs_qb_as_ptr(buffer_id), iter_id);
+      loader_b.load(stage_id, mma.regs_qb_as_ptr(buffer_id), iter_id);
     if constexpr (!kUseWgmma && !Ctx::kUseUmma)
-      loader_a.load(smem.stages[stage_id].a, mma.regs_a_as_ptr(buffer_id), iter_id, stage_id);
+      loader_a.load(stage_id, mma.regs_a_as_ptr(buffer_id), iter_id);
   }
 
   template <bool kIsFirst = false>
@@ -98,34 +97,30 @@ public:
     uint32_t buffer_id = iter_id % 2;
     uint32_t k_iter_id = Ctx::kUsePackedKLayout ? 0 : iter_id;
     uint32_t bs_iter_id = Ctx::kUsePackedKLayout && Ctx::kUseFusedE8m0Scale ? iter_id : k_iter_id;
-    auto &smem = ctx.smem;
 
     if constexpr (USE_PPU && !kUseMxmma && kIsGroupOrBlockWeightScale)
-      loader_bs.load(smem.stages[stage_id].bs, mma.arith.regs_bs_as_ptr(buffer_id), bs_iter_id);
+      loader_bs.load(stage_id, mma.arith.regs_bs_as_ptr(buffer_id), bs_iter_id);
     if constexpr (kUseMxmma) {
       if constexpr (kIsGroupInputScale)
-        loader_as.load_sf(smem.stages[stage_id].as, mma.regs_sfa_as_ptr(buffer_id), k_iter_id);
+        loader_as.load_sf(stage_id, mma.regs_sfa_as_ptr(buffer_id), k_iter_id);
       if constexpr (kIsGroupOrBlockWeightScale)
-        loader_bs.load_sf(smem.stages[stage_id].bs, mma.regs_sfb_as_ptr(buffer_id), k_iter_id);
+        loader_bs.load_sf(stage_id, mma.regs_sfb_as_ptr(buffer_id), k_iter_id);
     } else if constexpr (!Ctx::kUseBlockScaledMma) {
       if constexpr (kIsGroupInputScale && !Ctx::kWgmmaUseLateAS)
-        loader_as.load(smem.stages[stage_id].as, mma.arith.regs_as_as_ptr(buffer_id), k_iter_id);
+        loader_as.load(stage_id, mma.arith.regs_as_as_ptr(buffer_id), k_iter_id);
       if constexpr (!USE_PPU && kIsGroupOrBlockWeightScale)
-        loader_bs.load(smem.stages[stage_id].bs, mma.arith.regs_bs_as_ptr(buffer_id), bs_iter_id);
+        loader_bs.load(stage_id, mma.arith.regs_bs_as_ptr(buffer_id), bs_iter_id);
     }
     if constexpr (kHasZeroPoint && (kIsGroupOrBlockWeightScale || kIsFirst)) {
-      if constexpr (kIsChannelWeightScale)
-        loader_bzp.load(smem.bzp_c, mma.arith.regs_zp_as_ptr(buffer_id), k_iter_id);
-      else
-        loader_bzp.load(smem.stages[stage_id].bzp, mma.arith.regs_zp_as_ptr(buffer_id), k_iter_id);
+      loader_bzp.load(stage_id, mma.arith.regs_zp_as_ptr(buffer_id), k_iter_id);
     }
   }
 
   CUDA_INLINE void load_channel(uint32_t slice_id) {
     auto &smem = ctx.smem;
-    if constexpr (kIsChannelInputScale) loader_as.load(smem.as_c, epilogue.arith.regs_as_as_ptr(), -1);
-    if constexpr (kIsChannelInputScale2) loader_as2.load(smem.as_c, epilogue.arith.regs_as_as_ptr(), -1);
-    if constexpr (kIsChannelWeightScale) loader_bs.load(smem.bs_c, epilogue.arith.regs_bs_as_ptr(), -1);
+    if constexpr (kIsChannelInputScale) loader_as.load_channel(epilogue.arith.regs_as_as_ptr());
+    if constexpr (kIsChannelInputScale2) loader_as2.load_channel(epilogue.arith.regs_as_as_ptr());
+    if constexpr (kIsChannelWeightScale) loader_bs.load_channel(epilogue.arith.regs_bs_as_ptr());
     if constexpr (kIsChannelWeightScale2) loader_bias.load(smem.bs2_c, epilogue.arith.regs_bs2_as_ptr(), 1);
     if constexpr (kHasBias) loader_bias.load(smem.bias, epilogue.arith.regs_bias_as_ptr(), slice_id == 0);
   }

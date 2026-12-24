@@ -14,12 +14,29 @@ steps:
       - kubernetes:
           podSpec:
             runtimeClassName: nvidia
+            hostNetwork: false
+            automountServiceAccountToken: false
+            serviceAccountName: b200-job
+            dnsPolicy: ClusterFirst
+            securityContext:
+              seccompProfile:
+                type: RuntimeDefault
+            nodeSelector:
+              vllm.ai/ci-pool: b200-isolated
             containers:
               # NGC 26.07 multi-arch: PyTorch 2.13 development snapshot and CUDA 13.3.
               - image: &test_image nvcr.io/nvidia/pytorch:26.07-py3@sha256:2140e699b3beaf7f96a0081fd9c9406bc3832b435cdb60dfa2d261f7d2f34a1c
                 resources:
                   limits:
                     nvidia.com/gpu: 1
+                securityContext:
+                  allowPrivilegeEscalation: false
+                  capabilities:
+                    drop:
+                      - ALL
+                    add:
+                      - IPC_LOCK
+                      - SYS_RESOURCE
                 volumeMounts:
                   - name: devshm
                     mountPath: /dev/shm
@@ -66,13 +83,19 @@ steps:
               karpenter.sh/do-not-disrupt: "true"
           podSpec:
             priorityClassName: ci
-            serviceAccountName: buildkite-gpu-jobs
+            serviceAccountName: l4-job
+            automountServiceAccountToken: false
+            hostNetwork: false
+            dnsPolicy: ClusterFirst
+            securityContext:
+              seccompProfile:
+                type: RuntimeDefault
             tolerations:
               - key: nvidia.com/gpu
                 operator: Exists
                 effect: NoSchedule
             nodeSelector:
-              vllm.ci/gpu-pool: l4x4
+              vllm.ai/ci-pool: l4-isolated
             containers:
               - image: *test_image
                 resources:
@@ -82,6 +105,14 @@ steps:
                     nvidia.com/gpu: 1
                     cpu: "10"
                     memory: 40Gi
+                securityContext:
+                  allowPrivilegeEscalation: false
+                  capabilities:
+                    drop:
+                      - ALL
+                    add:
+                      - IPC_LOCK
+                      - SYS_RESOURCE
                 volumeMounts:
                   - name: devshm
                     mountPath: /dev/shm

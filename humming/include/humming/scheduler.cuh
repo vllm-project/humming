@@ -2,6 +2,13 @@
 
 #include <humming/utils/all.cuh>
 
+// A Stream-K tail of at most 1/divisor of a wave joins the previous wave.
+__host__ __device__ constexpr uint32_t stream_k_merge_divisor(uint32_t sm_version, bool use_tma_c) {
+  if (sm_version == 89 && !use_tma_c) return 2;
+  if (sm_version >= 100 && sm_version < 110 && use_tma_c) return 1;
+  return 10;
+}
+
 template <class Ctx>
 class Scheduler {
 private:
@@ -42,9 +49,9 @@ private:
 
   static constexpr uint32_t kRasterGroupM = Ctx::kRasterGroupM;
   static constexpr bool kUseGroupedRaster = kIsGroupedGemm && kRasterGroupM > 1;
-  static constexpr uint32_t kNumStages = Ctx::TuningConfig::kNumStages;
 
-  static constexpr int32_t ct_gcd(int32_t a, int32_t b) { return b == 0 ? a : ct_gcd(b, a % b); }
+  static constexpr uint32_t kRowsPerThread = CEIL_DIV(BlockShape::M, kNumLoadThreads);
+  uint32_t row_ids[kRowsPerThread];
 
   uint32_t m_blocks;
   uint32_t mn_blocks;
@@ -104,13 +111,8 @@ public:
       uint32_t streamk_mn_blocks = mn_blocks;
       if (mn_blocks > kNumCtaGroups) {
         streamk_mn_blocks = mn_blocks % kNumCtaGroups;
-        bool should_merge_previous_wave = streamk_mn_blocks * 10 <= kNumCtaGroups;
-        if constexpr (Ctx::kSmVersion == 89 && !Ctx::kUseTmaC) {
-          should_merge_previous_wave = streamk_mn_blocks * 2 <= kNumCtaGroups;
-        } else if constexpr (Ctx::kSmVersion >= 100 && Ctx::kSmVersion < 110 && Ctx::kUseTmaC) {
-          should_merge_previous_wave = true;
-        }
-        if (streamk_mn_blocks && should_merge_previous_wave) streamk_mn_blocks += kNumCtaGroups;
+        constexpr uint32_t kMergeDivisor = stream_k_merge_divisor(Ctx::kSmVersion, Ctx::kUseTmaC);
+        if (streamk_mn_blocks && streamk_mn_blocks * kMergeDivisor <= kNumCtaGroups) streamk_mn_blocks += kNumCtaGroups;
       }
 
       dp_mn_iters = (mn_blocks - streamk_mn_blocks) / kNumCtaGroups;
@@ -122,14 +124,12 @@ public:
       // A tile can start in the last iteration of a CTA's work interval.
       // Include that partial first slice when bounding the total slice count.
       constexpr uint32_t kMaxSlices = 10;
-      constexpr uint32_t kMinSliceIters = CEIL_DIV(kStreamKBlocks - 1, kMaxSlices - 1);
+      constexpr uint32_t kMinSliceIters = MAX(MIN(kStreamKBlocks, 2u), CEIL_DIV(kStreamKBlocks - 1, kMaxSlices - 1));
       streamk_mnk_total_iters = MAX(streamk_mnk_total_iters, kMinSliceIters);
 
-      constexpr int32_t bpg = kStreamKBlockAlignment;
-      constexpr int32_t align_iters = bpg / ct_gcd(bpg, kNumStages) * kNumStages;
-      if constexpr (align_iters > 1) {
-        streamk_mnk_total_iters = align_iters * CEIL_DIV(streamk_mnk_total_iters, align_iters);
-      };
+      if constexpr (kStreamKBlockAlignment > 1) {
+        streamk_mnk_total_iters = kStreamKBlockAlignment * CEIL_DIV(streamk_mnk_total_iters, kStreamKBlockAlignment);
+      }
 
       streamk_mnk_next_index = kNumCtaGroups * dp_mn_iters * kStreamKBlocks + streamk_mnk_total_iters * (blockIdx.x / kCtaGroupSize);
 
@@ -395,25 +395,32 @@ public:
   };
 
   CUDA_INLINE
-  void fetch_moe_index_block() {
-    if (kUseWarpSpec && !ctx.is_load_thread()) return;
-
-    const uint32_t *gmem_ptr = ctx.params.sorted_ids_ptr + m_block_id * BlockShape::M;
-    uint32_t *wr_row_index = ctx.get_wr_row_index();
-    uint32_t *rd_row_index = ctx.get_rd_row_index();
-    uint32_t thread_id = threadIdx.x;
-    if constexpr (kUseWarpSpec) thread_id = ctx.load_thread_id();
-
+  void prefetch_moe_indices() {
+    const uint32_t *ids = ctx.params.sorted_ids_ptr + m_block_id * BlockShape::M;
     PRAGMA_UNROLL
-    for (uint32_t i = 0; i < CEIL_DIV(BlockShape::M, kNumLoadThreads); i++) {
-      uint32_t index = kNumLoadThreads * i + thread_id;
+    for (uint32_t i = 0; i < kRowsPerThread; i++) {
+      uint32_t index = i * kNumLoadThreads + ctx.load_thread_id();
+      if (index < BlockShape::M) row_ids[i] = ids[index];
+    }
+  }
+
+  CUDA_INLINE
+  void store_moe_indices() {
+    PRAGMA_UNROLL
+    for (uint32_t i = 0; i < kRowsPerThread; i++) {
+      uint32_t index = i * kNumLoadThreads + ctx.load_thread_id();
       if (index < BlockShape::M) {
-        uint32_t idx = gmem_ptr[index];
-        wr_row_index[index] = idx;
-        rd_row_index[index] = idx / ctx.params.top_k;
+        ctx.get_wr_row_index()[index] = row_ids[i];
+        ctx.get_rd_row_index()[index] = row_ids[i] / ctx.params.top_k;
       }
     }
-
     ctx.sync_load_threads();
+  }
+
+  CUDA_INLINE
+  void fetch_moe_index_block() {
+    if (kUseWarpSpec && !ctx.is_load_thread()) return;
+    prefetch_moe_indices();
+    store_moe_indices();
   };
 };

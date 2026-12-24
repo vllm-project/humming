@@ -1,4 +1,4 @@
-#pragma
+#pragma once
 
 #include <humming/utils/base.cuh>
 #include <humming/utils/enum.cuh>
@@ -12,4 +12,3 @@
 #include <humming/utils/ptx/wgmma.cuh>
 
 #include <humming/utils/context.cuh>
-#include <humming/utils/storage.cuh>

@@ -258,6 +258,46 @@ def test_autoround_delegate_checkpoint_format() -> None:
     assert isinstance(awq_schema._delegate, AWQWeightSchema)
 
 
+@pytest.mark.parametrize("group_size", [-1, None])
+@pytest.mark.parametrize("schema_cls", [GPTQWeightSchema, AWQWeightSchema, AutoRoundWeightSchema])
+def test_channel_group_size_attrs(schema_cls, group_size) -> None:
+    schema = schema_cls(bits=4, group_size=group_size)
+    attrs = schema.get_tensors_attrs(shape_n=64, shape_k=128, param_dtype=torch.float16)
+    assert attrs["scales"]["shape"] == (1, 64)
+    assert attrs["qzeros"]["shape"] == (1, 8)
+    for name in ("scales", "qzeros"):
+        assert attrs[name]["extra_attrs"]["scale_type"] == "channel"
+        assert "input_dim" not in attrs[name]["extra_attrs"]
+
+
+@pytest.mark.skipif(not torch.cuda.is_available(), reason="CUDA is required")
+@pytest.mark.parametrize("sym", [False, True])
+@pytest.mark.parametrize("bits", [4, 8])
+def test_gptq_channel_scale_forward(bits: int, sym: bool) -> None:
+    shape_n, shape_k = 128, 256
+    cpu_tensors, _, ref_weight_nk = _build_gptq_checkpoint_tensors(
+        shape_n=shape_n,
+        shape_k=shape_k,
+        bits=bits,
+        group_size=shape_k,
+        param_dtype=torch.float16,
+        checkpoint_format="gptq",
+        sym=sym,
+    )
+    layer = HummingLayer(
+        shape_n=shape_n,
+        shape_k=shape_k,
+        weight_config={"quant_method": "gptq", "bits": bits, "group_size": -1, "sym": sym},
+        torch_dtype=torch.float16,
+    )
+    layer.load_from_tensors(cpu_tensors)
+    layer = layer.cuda()
+    layer.transform()
+    inputs = torch.rand((16, shape_k), dtype=torch.float16, device="cuda") / 16
+    expected = inputs.float() @ ref_weight_nk.cuda().t()
+    torch.testing.assert_close(layer(inputs).float(), expected, rtol=1e-2, atol=5e-2)
+
+
 @pytest.mark.skipif(not torch.cuda.is_available(), reason="CUDA is required")
 @pytest.mark.parametrize("bits", [2, 3, 4, 5, 6, 7, 8])
 @pytest.mark.parametrize("checkpoint_format", ["gptq", "gptq_v2"])

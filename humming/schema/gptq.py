@@ -4,7 +4,7 @@ from typing import Any, ClassVar
 import torch
 
 from humming import dtypes, ops
-from humming.schema.base import BaseWeightSchema
+from humming.schema.base import BaseWeightSchema, normalize_group_size
 from humming.schema.humming import HummingWeightSchema
 
 
@@ -20,6 +20,7 @@ class GPTQWeightSchema(BaseWeightSchema):
     KWARGS_ALIAS: ClassVar[dict[str, list[str]]] = {"checkpoint_format": ["format"]}
 
     def __post_init__(self):
+        self.group_size = normalize_group_size(self.group_size)
         checkpoint_format = (self.checkpoint_format or "gptq").lower()
         if checkpoint_format not in ("gptq", "gptq_v2"):
             raise ValueError(f"unsupported GPTQ checkpoint_format: {self.checkpoint_format!r}")
@@ -35,7 +36,10 @@ class GPTQWeightSchema(BaseWeightSchema):
         stack_size: int = 1,
     ) -> dict[str, dict[str, Any]]:
         num_bits = self.bits
-        group_size = self.group_size
+        group_size = self.group_size or shape_k
+        scale_attrs: dict[str, Any] = {"output_dim": 1, "scale_type": "channel"}
+        if self.group_size:
+            scale_attrs.update(input_dim=0, scale_type="group")
         tensor_meta = {
             "qweight": {
                 "shape": (shape_k * num_bits // 32, shape_n),
@@ -50,17 +54,15 @@ class GPTQWeightSchema(BaseWeightSchema):
             "scales": {
                 "shape": (shape_k // group_size, shape_n),
                 "dtype": param_dtype,
-                "extra_attrs": {"output_dim": 1, "input_dim": 0, "scale_type": "group"},
+                "extra_attrs": dict(scale_attrs),
             },
             "qzeros": {
                 "shape": (shape_k // group_size, shape_n * num_bits // 32),
                 "dtype": torch.int32,
                 "extra_attrs": {
-                    "output_dim": 1,
-                    "input_dim": 0,
+                    **scale_attrs,
                     "packed_dim": 1,
                     "packed_factor": 32 / num_bits,
-                    "scale_type": "group",
                 },
             },
             "g_idx": {

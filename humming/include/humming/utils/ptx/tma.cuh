@@ -17,8 +17,8 @@ void prefetch_tensor_map(const void *desc_ptr) {
                : "memory");
 };
 
-template <uint32_t kMultiCastSize = 1, bool kEvictFirst = false>
-CUDA_INLINE void tma_load_1d(const void *desc_ptr, void *smem_ptr, void *mbar_ptr, uint32_t crd0) {
+template <uint32_t kMultiCastSize = 1, bool kEvictFirst = false, typename SmemAddr = void *>
+CUDA_INLINE void tma_load_1d(const void *desc_ptr, SmemAddr smem_ptr, void *mbar_ptr, uint32_t crd0) {
   uint64_t gmem_int_desc = reinterpret_cast<uint64_t>(desc_ptr);
   uint32_t smem_int_mbar = cast_smem_ptr_to_uint(mbar_ptr);
   uint32_t smem_int_ptr = cast_smem_ptr_to_uint(smem_ptr);
@@ -120,8 +120,8 @@ CUDA_INLINE void tma_prefetch_4d(const void *desc_ptr, uint32_t c0, uint32_t c1,
 }
 
 
-template <uint32_t kMultiCastSize = 1, bool kEvictFirst = false, uint32_t kCtaGroupSize = 1>
-CUDA_INLINE void tma_load_2d(const void *desc_ptr, void *smem_ptr, void *mbar_ptr, uint32_t crd0, uint32_t crd1) {
+template <uint32_t kMultiCastSize = 1, bool kEvictFirst = false, uint32_t kCtaGroupSize = 1, typename SmemAddr = void *>
+CUDA_INLINE void tma_load_2d(const void *desc_ptr, SmemAddr smem_ptr, void *mbar_ptr, uint32_t crd0, uint32_t crd1) {
   uint64_t gmem_int_desc = reinterpret_cast<uint64_t>(desc_ptr);
   uint32_t smem_int_mbar = cast_smem_ptr_to_uint(mbar_ptr);
   uint32_t smem_int_ptr = cast_smem_ptr_to_uint(smem_ptr);
@@ -175,8 +175,8 @@ CUDA_INLINE void tma_load_2d(const void *desc_ptr, void *smem_ptr, void *mbar_pt
   }
 }
 
-template <uint32_t kMultiCastSize = 1, bool kEvictFirst = false, uint32_t kCtaGroupSize = 1>
-CUDA_INLINE void tma_load_3d(const void *desc_ptr, void *smem_ptr, void *mbar_ptr, uint32_t crd0, uint32_t crd1, uint32_t crd2) {
+template <uint32_t kMultiCastSize = 1, bool kEvictFirst = false, uint32_t kCtaGroupSize = 1, typename SmemAddr = void *>
+CUDA_INLINE void tma_load_3d(const void *desc_ptr, SmemAddr smem_ptr, void *mbar_ptr, uint32_t crd0, uint32_t crd1, uint32_t crd2) {
   uint64_t gmem_int_desc = reinterpret_cast<uint64_t>(desc_ptr);
   uint32_t smem_int_mbar = cast_smem_ptr_to_uint(mbar_ptr);
   uint32_t smem_int_ptr = cast_smem_ptr_to_uint(smem_ptr);
@@ -230,8 +230,8 @@ CUDA_INLINE void tma_load_3d(const void *desc_ptr, void *smem_ptr, void *mbar_pt
   }
 }
 
-template <uint32_t kMultiCastSize = 1, bool kEvictFirst = false, uint32_t kCtaGroupSize = 1>
-CUDA_INLINE void tma_load_4d(const void *desc_ptr, void *smem_ptr, void *mbar_ptr, uint32_t crd0, uint32_t crd1, uint32_t crd2, uint32_t crd3) {
+template <uint32_t kMultiCastSize = 1, bool kEvictFirst = false, uint32_t kCtaGroupSize = 1, typename SmemAddr = void *>
+CUDA_INLINE void tma_load_4d(const void *desc_ptr, SmemAddr smem_ptr, void *mbar_ptr, uint32_t crd0, uint32_t crd1, uint32_t crd2, uint32_t crd3) {
   uint64_t gmem_int_desc = reinterpret_cast<uint64_t>(desc_ptr);
   uint32_t smem_int_mbar = cast_smem_ptr_to_uint(mbar_ptr);
   uint32_t smem_int_ptr = cast_smem_ptr_to_uint(smem_ptr);
@@ -363,8 +363,8 @@ CUDA_INLINE void tensor_map_acquire_cta(const void *gmem_desc_ptr) {
                : "memory");
 };
 
-template <uint32_t kMultiCastSize = 1, bool kEvictFirst = false>
-CUDA_INLINE void tma_load_5d(const void *desc_ptr, void *smem_ptr, void *mbar_ptr,
+template <uint32_t kMultiCastSize = 1, bool kEvictFirst = false, typename SmemAddr = void *>
+CUDA_INLINE void tma_load_5d(const void *desc_ptr, SmemAddr smem_ptr, void *mbar_ptr,
                             uint32_t c0, uint32_t c1, uint32_t c2, uint32_t c3, uint32_t c4) {
   uint32_t smem = cast_smem_ptr_to_uint(smem_ptr);
   uint32_t mbar = cast_smem_ptr_to_uint(mbar_ptr);

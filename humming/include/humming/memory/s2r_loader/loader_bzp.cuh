@@ -34,9 +34,14 @@ public:
   CUDA_INLINE S2RMemoryLoaderBZP(Ctx &ctx) : ctx(ctx) {}
 
   CUDA_INLINE
-  void load(const int4 *smem_ptr, uint32_t *regs_ptr, int32_t iter_id) {
+  void load(uint32_t stage_id, uint32_t *regs_ptr, int32_t iter_id) {
     static_assert(BlockShape::N >= 64);
-    constexpr uint32_t kNumLoadBlockEvery64Rows = (64 * kNumZPBits) / kLoadBytes;
+    uint32_t smem_addr;
+    if constexpr (kIsChannelScale) {
+      smem_addr = ctx.smem_channel_bzp_addr();
+    } else {
+      smem_addr = ctx.smem_stage_bzp_addr(stage_id);
+    }
     constexpr uint32_t kNumWarpsEvery64Rows = 64 / WarpShape::N;
     uint32_t warp_id = ctx.warp_id();
     uint32_t lane_id = ctx.lane_id();
@@ -54,12 +59,12 @@ public:
       };
 
       LoadType *reg_ptr_load = reinterpret_cast<LoadType *>(regs_ptr);
-      const LoadType *smem_ptr_load = reinterpret_cast<const LoadType *>(smem_ptr);
+      LoadType val = ld_shared_val<LoadType>(smem_addr + zp_sh_rd * sizeof(LoadType));
 
       if constexpr (sizeof(LoadType) < sizeof(uint32_t)) {
-        regs_ptr[0] = static_cast<uint32_t>(smem_ptr_load[zp_sh_rd]);
+        regs_ptr[0] = static_cast<uint32_t>(val);
       } else {
-        reg_ptr_load[0] = smem_ptr_load[zp_sh_rd];
+        reg_ptr_load[0] = val;
       }
     } else {
       static_assert(ElementA::kBits == 16);
@@ -71,8 +76,7 @@ public:
         zp_sh_rd += group_index * kSmemStrideLoadType;
       };
       LoadType *reg_ptr_load = reinterpret_cast<LoadType *>(regs_ptr);
-      const LoadType *smem_ptr_load = reinterpret_cast<const LoadType *>(smem_ptr);
-      reg_ptr_load[0] = smem_ptr_load[zp_sh_rd];
+      reg_ptr_load[0] = ld_shared_val<LoadType>(smem_addr + zp_sh_rd * sizeof(LoadType));
     }
   }
 };

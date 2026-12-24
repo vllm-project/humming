@@ -3,6 +3,7 @@ from humming.ops.gemm import humming_gemm
 from humming.ops.input import process_input
 from humming.ops.launcher import (
     get_kernel_smem_size,
+    get_stream_k_locks_numel,
     launch_kernel,
     register_kernel,
     register_process_input_kernel,
@@ -21,6 +22,7 @@ __all__ = [
     "register_kernel",
     "register_process_input_kernel",
     "get_kernel_smem_size",
+    "get_stream_k_locks_numel",
     "launch_kernel",
     "process_input",
     "convert_weight",

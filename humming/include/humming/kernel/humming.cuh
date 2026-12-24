@@ -1,27 +1,6 @@
 #pragma once
 
-#include <humming/scheduler.cuh>
-#include <humming/utils/all.cuh>
-
-#include <humming/arith/epilogue_arith.cuh>
-#include <humming/arith/mainloop_arith.cuh>
-
-#include <humming/epilogue/pipeline.cuh>
-#include <humming/memory/g2s_pipeline.cuh>
-#include <humming/memory/s2r_pipeline.cuh>
-#include <humming/mma/all.cuh>
-
-#include <humming/datatype/dequant.cuh>
-
-
-template <bool kUseTma>
-class KernelTensorParamType {
-public:
-  using Type = std::conditional_t<kUseTma, CUtensorMap const, void *const>;
-};
-
-CUDA_INLINE const void *param_to_ptr(const CUtensorMap &x) { return &x; }
-CUDA_INLINE const void *param_to_ptr(void *const &x) { return x; }
+#include <humming/kernel/common.cuh>
 
 
 template <
@@ -117,6 +96,7 @@ __global__ __launch_bounds__(TuningConfig::kNumThreads, TuningConfig::kNumCtasPe
     const uint32_t num_slice_iters = Ctx::kUseStreamK ? slice_iters : kStaticSliceIters;
     const uint32_t num_loop_iters = num_slice_iters - (kHasPartialKBlock ? 1 : 0);
     if constexpr (Ctx::kIsIndexedGemm) {
+      scheduler.prefetch_moe_indices();
       producer.seek_weight(scheduler.expert_id, scheduler.n_block_id, scheduler.k_block_id);
     } else {
       producer.seek(scheduler.expert_id, scheduler.m_block_id, scheduler.n_block_id, scheduler.k_block_id, scheduler.current_shape_m, scheduler.m_offset);
@@ -132,7 +112,7 @@ __global__ __launch_bounds__(TuningConfig::kNumThreads, TuningConfig::kNumCtasPe
     }
     if constexpr (Ctx::kIsIndexedGemm) {
       producer.template load_weight_stage<true, true>(0);
-      scheduler.fetch_moe_index_block();
+      scheduler.store_moe_indices();
       producer.seek_activation(
           scheduler.expert_id, scheduler.m_block_id, scheduler.k_block_id,
           scheduler.current_shape_m, scheduler.m_offset);

@@ -1,6 +1,7 @@
 #pragma once
 
 #include <humming/utils/base.cuh>
+#include <humming/utils/ptx/shared.cuh>
 #include <humming/utils/ptx/tma.cuh>
 
 #if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 800
@@ -70,19 +71,18 @@
 
 
 template <bool use_cp_async, typename T, uint32_t cache_type = 0, bool evict_first = false>
-CUDA_INLINE void legacy_load(const T *gmem_ptr, T *smem_ptr) {
+CUDA_INLINE void legacy_load(const T *gmem_ptr, uint32_t smem) {
   if constexpr (!use_cp_async) {
     if constexpr (evict_first && !USE_PPU) {
-      smem_ptr[0] = __ldcs(gmem_ptr);
+      st_shared_val<T>(smem, __ldcs(gmem_ptr));
     } else {
-      smem_ptr[0] = gmem_ptr[0];
+      st_shared_val<T>(smem, gmem_ptr[0]);
     }
     return;
   }
 
   constexpr uint32_t BYTES = sizeof(T);
   static_assert(cache_type != 2 || BYTES == 16);
-  uint32_t smem = cast_smem_ptr_to_uint(smem_ptr);
 
   if constexpr (cache_type == 2 || (cache_type == 0 && BYTES == 16)) {
     CP_ASYNC_ASM(cg, evict_first)
@@ -92,15 +92,19 @@ CUDA_INLINE void legacy_load(const T *gmem_ptr, T *smem_ptr) {
 };
 
 template <bool use_cp_async, typename T, uint32_t cache_type = 0, bool evict_first = false>
-CUDA_INLINE void legacy_load_pred(const T *gmem_ptr, T *smem_ptr, bool pred) {
+CUDA_INLINE void legacy_load(const T *gmem_ptr, T *smem_ptr) {
+  legacy_load<use_cp_async, T, cache_type, evict_first>(gmem_ptr, cast_smem_ptr_to_uint(smem_ptr));
+};
+
+template <bool use_cp_async, typename T, uint32_t cache_type = 0, bool evict_first = false>
+CUDA_INLINE void legacy_load_pred(const T *gmem_ptr, uint32_t smem, bool pred) {
   if constexpr (!use_cp_async) {
-    if (pred) legacy_load<false, T, cache_type, evict_first>(gmem_ptr, smem_ptr);
+    if (pred) legacy_load<false, T, cache_type, evict_first>(gmem_ptr, smem);
     return;
   }
 
   constexpr uint32_t BYTES = sizeof(T);
   static_assert(cache_type != 2 || BYTES == 16);
-  uint32_t smem = cast_smem_ptr_to_uint(smem_ptr);
   if constexpr (cache_type == 2 || (cache_type == 0 && BYTES == 16)) {
     CP_ASYNC_PRED_ASM(cg, evict_first)
   } else {
@@ -108,8 +112,13 @@ CUDA_INLINE void legacy_load_pred(const T *gmem_ptr, T *smem_ptr, bool pred) {
   }
 };
 
+template <bool use_cp_async, typename T, uint32_t cache_type = 0, bool evict_first = false>
+CUDA_INLINE void legacy_load_pred(const T *gmem_ptr, T *smem_ptr, bool pred) {
+  legacy_load_pred<use_cp_async, T, cache_type, evict_first>(gmem_ptr, cast_smem_ptr_to_uint(smem_ptr), pred);
+};
+
 template <bool use_cp_async, typename T, uint32_t cache_type = 0>
-CUDA_INLINE void legacy_load_zfill(const T *gmem_ptr, T *smem_ptr, bool pred) {
+CUDA_INLINE void legacy_load_zfill(const T *gmem_ptr, uint32_t smem, bool pred) {
   if constexpr (!use_cp_async) {
     if constexpr (sizeof(T) == sizeof(int4) && alignof(T) >= alignof(int4)) {
       int4 value;
@@ -119,16 +128,15 @@ CUDA_INLINE void legacy_load_zfill(const T *gmem_ptr, T *smem_ptr, bool pred) {
           : "=r"(value.x), "=r"(value.y), "=r"(value.z), "=r"(value.w)
           : "l"(gmem_ptr), "r"(uint32_t(pred))
           : "memory");
-      reinterpret_cast<int4 *>(smem_ptr)[0] = value;
+      st_shared_val<int4>(smem, value);
     } else {
-      smem_ptr[0] = pred ? gmem_ptr[0] : T();
+      st_shared_val<T>(smem, pred ? gmem_ptr[0] : T());
     }
     return;
   }
 
   constexpr uint32_t BYTES = sizeof(T);
   static_assert(cache_type != 2 || BYTES == 16);
-  uint32_t smem = cast_smem_ptr_to_uint(smem_ptr);
   const uint32_t src_size = pred ? BYTES : 0;
   if constexpr (cache_type == 2 || (cache_type == 0 && BYTES == 16)) {
     CP_ASYNC_ZFILL_ASM(cg);
@@ -138,15 +146,19 @@ CUDA_INLINE void legacy_load_zfill(const T *gmem_ptr, T *smem_ptr, bool pred) {
 };
 
 template <bool use_cp_async, typename T, uint32_t cache_type = 0>
-CUDA_INLINE void legacy_load_zfill_pred(const T *gmem_ptr, T *smem_ptr, bool pred1, bool pred2) {
+CUDA_INLINE void legacy_load_zfill(const T *gmem_ptr, T *smem_ptr, bool pred) {
+  legacy_load_zfill<use_cp_async, T, cache_type>(gmem_ptr, cast_smem_ptr_to_uint(smem_ptr), pred);
+};
+
+template <bool use_cp_async, typename T, uint32_t cache_type = 0>
+CUDA_INLINE void legacy_load_zfill_pred(const T *gmem_ptr, uint32_t smem, bool pred1, bool pred2) {
   if constexpr (!use_cp_async) {
-    if (pred2) legacy_load_zfill<false, T, cache_type>(gmem_ptr, smem_ptr, pred1);
+    if (pred2) legacy_load_zfill<false, T, cache_type>(gmem_ptr, smem, pred1);
     return;
   }
 
   constexpr uint32_t BYTES = sizeof(T);
   static_assert(cache_type != 2 || BYTES == 16);
-  uint32_t smem = cast_smem_ptr_to_uint(smem_ptr);
   const uint32_t src_size = pred1 ? BYTES : 0;
   if constexpr (cache_type == 2 || (cache_type == 0 && BYTES == 16)) {
     CP_ASYNC_ZFILL_PRED_ASM(cg);
@@ -155,8 +167,13 @@ CUDA_INLINE void legacy_load_zfill_pred(const T *gmem_ptr, T *smem_ptr, bool pre
   }
 };
 
+template <bool use_cp_async, typename T, uint32_t cache_type = 0>
+CUDA_INLINE void legacy_load_zfill_pred(const T *gmem_ptr, T *smem_ptr, bool pred1, bool pred2) {
+  legacy_load_zfill_pred<use_cp_async, T, cache_type>(gmem_ptr, cast_smem_ptr_to_uint(smem_ptr), pred1, pred2);
+};
+
 template <bool use_cp_async, uint32_t num_int4s, uint32_t threads, uint32_t thread_offset = 0, typename T = int4, bool evict_first = false>
-CUDA_INLINE void legacy_load_1d(const T *gmem_ptr, T *smem_ptr) {
+CUDA_INLINE void legacy_load_1d(const T *gmem_ptr, uint32_t smem_addr) {
   constexpr uint32_t iters = CEIL_DIV(num_int4s, threads);
   const uint32_t thread_id = threadIdx.x - thread_offset;
 
@@ -165,13 +182,19 @@ CUDA_INLINE void legacy_load_1d(const T *gmem_ptr, T *smem_ptr) {
     const uint32_t index = i * threads + thread_id;
 
     if (num_int4s % threads == 0 || i != iters - 1 || index < num_int4s) {
-      legacy_load<use_cp_async, T, 0, evict_first>(gmem_ptr + index, smem_ptr + index);
+      legacy_load<use_cp_async, T, 0, evict_first>(gmem_ptr + index, smem_addr + index * sizeof(T));
     }
   }
 };
 
+template <bool use_cp_async, uint32_t num_int4s, uint32_t threads, uint32_t thread_offset = 0, typename T = int4, bool evict_first = false>
+CUDA_INLINE void legacy_load_1d(const T *gmem_ptr, T *smem_ptr) {
+  legacy_load_1d<use_cp_async, num_int4s, threads, thread_offset, T, evict_first>(
+      gmem_ptr, cast_smem_ptr_to_uint(smem_ptr));
+};
+
 template <bool use_cp_async, uint32_t num_int4s, uint32_t threads, uint32_t gmem_stride, uint32_t smem_stride, uint32_t thread_offset = 0, typename T = int4, bool evict_first = false>
-CUDA_INLINE void legacy_load_2d(const T *gmem_ptr, T *smem_ptr) {
+CUDA_INLINE void legacy_load_2d(const T *gmem_ptr, uint32_t smem_addr) {
   static_assert(num_int4s % smem_stride == 0);
   const uint32_t thread_id = threadIdx.x - thread_offset;
 
@@ -183,11 +206,10 @@ CUDA_INLINE void legacy_load_2d(const T *gmem_ptr, T *smem_ptr) {
     for (uint32_t i = 0; i < num_lines; i++) {
       PRAGMA_UNROLL
       for (uint32_t j = 0; j < line_iters; j++) {
-        uint32_t col = j * threads + thread_id;
         uint32_t smem_offset = (i * line_iters + j) * threads + thread_id;
         uint32_t gmem_offset = i * gmem_stride + j * threads + thread_id;
 
-        legacy_load<use_cp_async, T, 0, evict_first>(gmem_ptr + gmem_offset, smem_ptr + smem_offset);
+        legacy_load<use_cp_async, T, 0, evict_first>(gmem_ptr + gmem_offset, smem_addr + smem_offset * sizeof(T));
       }
     }
   } else {
@@ -197,16 +219,21 @@ CUDA_INLINE void legacy_load_2d(const T *gmem_ptr, T *smem_ptr) {
     for (uint32_t i = 0; i < iters; i++) {
       uint32_t smem_offset = i * threads + thread_id;
       uint32_t gmem_row = smem_offset / smem_stride;
-      uint32_t gmem_col = smem_offset - gmem_row * smem_stride;
       uint32_t gmem_offset = smem_offset + (gmem_stride - smem_stride) * gmem_row;
 
       if (num_int4s % threads == 0 || i != iters - 1) {
-        legacy_load<use_cp_async, T, 0, evict_first>(gmem_ptr + gmem_offset, smem_ptr + smem_offset);
+        legacy_load<use_cp_async, T, 0, evict_first>(gmem_ptr + gmem_offset, smem_addr + smem_offset * sizeof(T));
       } else {
-        legacy_load_pred<use_cp_async, T, 0, evict_first>(gmem_ptr + gmem_offset, smem_ptr + smem_offset, smem_offset < num_int4s);
+        legacy_load_pred<use_cp_async, T, 0, evict_first>(gmem_ptr + gmem_offset, smem_addr + smem_offset * sizeof(T), smem_offset < num_int4s);
       }
     }
   }
+}
+
+template <bool use_cp_async, uint32_t num_int4s, uint32_t threads, uint32_t gmem_stride, uint32_t smem_stride, uint32_t thread_offset = 0, typename T = int4, bool evict_first = false>
+CUDA_INLINE void legacy_load_2d(const T *gmem_ptr, T *smem_ptr) {
+  legacy_load_2d<use_cp_async, num_int4s, threads, gmem_stride, smem_stride, thread_offset, T, evict_first>(
+      gmem_ptr, cast_smem_ptr_to_uint(smem_ptr));
 }
 
 
@@ -230,7 +257,7 @@ CUDA_INLINE void cp_async_wait_group() {
 // Offsets and bounds are measured in T elements; gmem_ptr already points to the tile.
 template <bool kUseCpAsync, uint32_t kNumElements, uint32_t kNumThreads,
     uint32_t kGmemStride, uint32_t kSmemStride, uint32_t kThreadOffset = 0, typename T = int4>
-CUDA_INLINE void legacy_load_2d_zfill(const T *gmem_ptr, T *smem_ptr,
+CUDA_INLINE void legacy_load_2d_zfill(const T *gmem_ptr, uint32_t smem_addr,
     uint32_t row_offset, uint32_t col_offset, uint32_t num_rows, uint32_t num_cols) {
   uint32_t thread_id = threadIdx.x - kThreadOffset;
   PRAGMA_UNROLL
@@ -239,15 +266,22 @@ CUDA_INLINE void legacy_load_2d_zfill(const T *gmem_ptr, T *smem_ptr,
     uint32_t row = index / kSmemStride;
     uint32_t col = index % kSmemStride;
     bool valid = row_offset + row < num_rows && col_offset + col < num_cols;
-    legacy_load_zfill_pred<kUseCpAsync>(gmem_ptr + row * kGmemStride + col, smem_ptr + index,
+    legacy_load_zfill_pred<kUseCpAsync>(gmem_ptr + row * kGmemStride + col, smem_addr + index * sizeof(T),
         valid, index < kNumElements);
   }
 }
 
+template <bool kUseCpAsync, uint32_t kNumElements, uint32_t kNumThreads,
+    uint32_t kGmemStride, uint32_t kSmemStride, uint32_t kThreadOffset = 0, typename T = int4>
+CUDA_INLINE void legacy_load_2d_zfill(const T *gmem_ptr, T *smem_ptr,
+    uint32_t row_offset, uint32_t col_offset, uint32_t num_rows, uint32_t num_cols) {
+  legacy_load_2d_zfill<kUseCpAsync, kNumElements, kNumThreads, kGmemStride, kSmemStride, kThreadOffset, T>(
+      gmem_ptr, cast_smem_ptr_to_uint(smem_ptr), row_offset, col_offset, num_rows, num_cols);
+}
 
-template <uint32_t kBits>
+template <uint32_t kBits, typename SmemAddr>
 CUDA_INLINE void aiu_load_gmem(
-    const void *gmem_ptr, void *smem_ptr,
+    const void *gmem_ptr, SmemAddr smem_ptr,
     uint32_t gmem_dim1, uint32_t gmem_dim2,
     uint32_t gmem_offset1, uint32_t gmem_offset2,
     uint32_t smem_dim1, uint32_t smem_dim2) {
@@ -270,8 +304,9 @@ CUDA_INLINE void aiu_load_gmem(
 };
 
 
+template <typename SmemAddr>
 CUDA_INLINE void aiu_load_gmem_linear_2d(
-    const void *gmem_ptr, void *smem_ptr,
+    const void *gmem_ptr, SmemAddr smem_ptr,
     uint32_t gmem_dim1, uint32_t gmem_dim2,
     uint32_t gmem_offset1, uint32_t gmem_offset2,
     uint32_t smem_dim1, uint32_t smem_dim2) {
@@ -285,8 +320,9 @@ CUDA_INLINE void aiu_load_gmem_linear_2d(
 };
 
 
+template <typename SmemAddr>
 CUDA_INLINE void aiu_load_gmem_linear_3d(
-    const void *gmem_ptr, void *smem_ptr,
+    const void *gmem_ptr, SmemAddr smem_ptr,
     uint32_t gmem_dim1, uint32_t gmem_dim2, uint32_t gmem_dim3,
     uint32_t gmem_offset1, uint32_t gmem_offset2, uint32_t gmem_offset3,
     uint32_t smem_dim1, uint32_t smem_dim2, uint32_t smem_dim3) {

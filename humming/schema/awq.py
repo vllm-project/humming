@@ -4,7 +4,7 @@ from typing import Any
 import torch
 
 from humming import dtypes, ops
-from humming.schema.base import BaseWeightSchema
+from humming.schema.base import BaseWeightSchema, normalize_group_size
 from humming.schema.humming import HummingWeightSchema
 
 
@@ -14,6 +14,9 @@ class AWQWeightSchema(BaseWeightSchema):
     bits: int
     group_size: int
     zero_point: bool = True
+
+    def __post_init__(self):
+        self.group_size = normalize_group_size(self.group_size)
 
     def get_tensors_attrs(
         self,
@@ -25,7 +28,10 @@ class AWQWeightSchema(BaseWeightSchema):
         stack_size: int = 1,
     ) -> dict[str, dict[str, Any]]:
         num_bits = self.bits
-        group_size = self.group_size
+        group_size = self.group_size or shape_k
+        scale_attrs: dict[str, Any] = {"output_dim": 1, "scale_type": "channel"}
+        if self.group_size:
+            scale_attrs.update(input_dim=0, scale_type="group")
         tensor_meta = {
             "qweight": {
                 "shape": (shape_k, shape_n * num_bits // 32),
@@ -40,14 +46,13 @@ class AWQWeightSchema(BaseWeightSchema):
             "scales": {
                 "shape": (shape_k // group_size, shape_n),
                 "dtype": param_dtype,
-                "extra_attrs": {"input_dim": 0, "output_dim": 1, "scale_type": "group"},
+                "extra_attrs": dict(scale_attrs),
             },
             "qzeros": {
                 "shape": (shape_k // group_size, shape_n * num_bits // 32),
                 "dtype": torch.int32,
                 "extra_attrs": {
-                    "input_dim": 0,
-                    "output_dim": 1,
+                    **scale_attrs,
                     "packed_dim": 1,
                     "packed_factor": 8,
                 },

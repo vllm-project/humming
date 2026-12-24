@@ -108,6 +108,8 @@ class LayerConfig(BaseHummingConfig):
 
     @property
     def is_umma_supported(self):
+        if self.use_fused_e8m0_scale:
+            return False
         if self.sm_version // 10 not in (10, 11):
             return False
         has_fp8_epilogue_scales = (
@@ -184,11 +186,8 @@ class LayerConfig(BaseHummingConfig):
 
     @property
     def supports_umma_split_async_loads(self) -> bool:
-        has_mx_operands = self.a_dtype == dtypes.float8e4m3 and self.b_dtype == dtypes.float4e2m1
-        has_mx_scales = self.as_dtype == self.bs_dtype == dtypes.float8e8m0
-        has_group_scales = self.input_scale_group_size == self.weight_scale_group_size == 32
-        has_supported_scales = has_mx_scales and has_group_scales and not self.has_input_scale_2
-        return self.use_raw_weight and has_mx_operands and has_supported_scales and not self.has_zero_point
+        has_supported_zero_point = not self.has_zero_point or self.is_group_weight_scale
+        return self.is_umma_supported and has_supported_zero_point
 
     @property
     def use_flat_weight(self):
@@ -248,6 +247,8 @@ class LayerConfig(BaseHummingConfig):
     @property
     def mxmma_supported(self):
         assert self.sm_version is not None
+        if self.use_fused_e8m0_scale:
+            return False
         if self.sm_version // 10 != 12:
             return False
         if self.input_quant_mode == InputQuantizationMode.DynamicGroupToken:
