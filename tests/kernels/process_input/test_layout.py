@@ -295,6 +295,89 @@ def test_empty_batch_grouped_mask_layout(quant_mode):
     assert token_scales is None
 
 
+@pytest.mark.parametrize("activation_type", ["none", "unary", "binary_split", "binary_interleaved"])
+@pytest.mark.parametrize(
+    "quant_mode,group_scale_dtype",
+    [
+        ("none", "float32"),
+        ("static_tensor", "float32"),
+        ("dynamic_token", "float32"),
+        ("dynamic_group", "float8e8m0"),
+        ("static_tensor_dynamic_group", "float8e4m3"),
+        ("dynamic_group_token", "float8e4m3"),
+    ],
+)
+@pytest.mark.parametrize(
+    "column_offset,row_padding",
+    # Aligned rows are read in place, a misaligned row stride is copied.
+    [(0, 64), (64, 64), (0, 1)],
+)
+def test_strided_inputs(quant_mode, group_scale_dtype, activation_type, column_offset, row_padding):
+    quant_mode = InputQuantizationMode(quant_mode)
+    quant_dtype = "int8" if quant_mode.should_quantize else None
+    skip_if_process_input_unsupported(quant_dtype, group_scale_dtype)
+    torch.manual_seed(0)
+
+    hidden_size = 768
+    row_size = hidden_size * (2 if activation_type.startswith("binary") else 1)
+    buffer_width = column_offset + row_size + row_padding
+    activation_impl = None
+    if activation_type != "none":
+        activation_impl = ACTIVATION_TYPE_IMPL_TEST_MAP[ActivationType(activation_type)]["impl"]
+    static_tensor_scale = None
+    if quant_mode.has_tensor_scale:
+        static_tensor_scale = torch.tensor([0.5], device="cuda")
+
+    options = dict(
+        quant_mode=quant_mode.value,
+        quant_dtype=quant_dtype,
+        quant_group_size=128,
+        group_scale_dtype=group_scale_dtype,
+        token_scales=static_tensor_scale,
+        activation_type=activation_type,
+        activation_impl=activation_impl,
+    )
+    # Few and many rows, which select different tuning configs.
+    for shape_m in (1, 5, 2048):
+        buffer = torch.randn(shape_m, buffer_width, device="cuda", dtype=torch.bfloat16)
+        inputs = buffer[:, column_offset : column_offset + row_size]
+        actual = process_input(inputs, **options)
+        expected = process_input(inputs.contiguous(), **options)
+        for actual_tensor, expected_tensor in zip(actual, expected, strict=True):
+            assert (actual_tensor is None) == (expected_tensor is None)
+            if actual_tensor is not None:
+                assert torch.equal(actual_tensor, expected_tensor)
+
+
+@pytest.mark.parametrize("layout", ["scatter", "grouped_mask"])
+def test_strided_inputs_expert_layouts(layout):
+    inputs = torch.randn(4, 320, device="cuda", dtype=torch.bfloat16)[:, :256]
+    options = dict(quant_mode="dynamic_token", quant_dtype="int8", layout=layout, zero_invalid=True)
+    if layout == "scatter":
+        options["scatter_idx"] = torch.tensor([[5, 1], [3, 0], [4, 2], [7, 6]], device="cuda")
+    else:
+        options["expert_tokens"] = torch.tensor([2, 1], device="cuda")
+    outputs, _, token_scales = process_input(inputs, **options)
+    expected = process_input(inputs.contiguous(), **options)
+    valid_rows = [0, 1, 2] if layout == "grouped_mask" else slice(None)
+    assert torch.equal(outputs, expected[0])
+    assert torch.equal(token_scales[valid_rows], expected[2][valid_rows])
+
+
+def test_transposed_inputs():
+    inputs = torch.randn(256, 64, device="cuda", dtype=torch.bfloat16).t()
+    outputs, _, token_scales = process_input(inputs, quant_mode="dynamic_token", quant_dtype="int8")
+    expected = process_input(inputs.contiguous(), quant_mode="dynamic_token", quant_dtype="int8")
+    assert torch.equal(outputs, expected[0])
+    assert torch.equal(token_scales, expected[2])
+
+
+def test_inplace_rejects_strided_inputs():
+    inputs = torch.randn(4, 320, device="cuda", dtype=torch.float16)[:, :256]
+    with pytest.raises(RuntimeError, match="outputs must be contiguous"):
+        process_input(inputs, outputs=inputs, hadamard_block_size=32)
+
+
 @pytest.mark.parametrize("shape_m", [0, 4])
 def test_inplace_validation_guards(shape_m):
     skip_if_process_input_unsupported("int8")
