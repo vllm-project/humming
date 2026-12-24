@@ -44,6 +44,17 @@ def _token_mxfp4_layer(
     )
 
 
+def _token_w8a8_layer(shape_n: int, shape_k: int, a_dtype) -> LayerConfig:
+    return LayerConfig(
+        shape_n=shape_n,
+        shape_k=shape_k,
+        a_dtype=a_dtype,
+        b_dtype=a_dtype,
+        c_dtype=dtypes.bfloat16,
+        sm_version=90,
+    )
+
+
 def _mxfp4_layer(shape_n: int, shape_k: int, a_dtype=dtypes.bfloat16) -> LayerConfig:
     return LayerConfig(
         shape_n=shape_n,
@@ -91,10 +102,34 @@ def test_dense_tma_keeps_three_stages_for_16_bit_activations():
 
 @pytest.mark.parametrize(
     ("shape_m", "block_m"),
-    [(32, 32), (64, 64), (128, 64)],
+    [(32, 32), (64, 64)],
 )
 def test_dense_single_m_tile_fills_more_than_half_the_sms(shape_m, block_m):
     config = Sm90H20Heuristics.get_config(_token_mxfp4_layer(6144, 12288), shape_m)
+
+    assert config["block_shape"][0] == block_m
+
+
+@pytest.mark.parametrize(
+    ("a_dtype", "shape_m", "block_m"),
+    [
+        (dtypes.int8, 64, 64),
+        (dtypes.int8, 65, 48),
+        (dtypes.int8, 96, 48),
+        (dtypes.int8, 128, 64),
+        (dtypes.float8e4m3, 64, 64),
+        (dtypes.float8e4m3, 65, 40),
+        (dtypes.float8e4m3, 80, 40),
+        (dtypes.float8e4m3, 96, 48),
+        (dtypes.float8e4m3, 112, 56),
+        (dtypes.float8e4m3, 128, 64),
+    ],
+)
+def test_dense_w8a8_single_m_tile_only_applies_when_m_fits_one_tile(a_dtype, shape_m, block_m):
+    config = Sm90H20Heuristics.get_config(
+        _token_w8a8_layer(6144, 12288, a_dtype),
+        shape_m,
+    )
 
     assert config["block_shape"][0] == block_m
 

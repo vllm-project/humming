@@ -1250,9 +1250,9 @@ def get_scaled_a8_config(
             if shape_m < 32 or (layer_config.shape_k >= 4096 and n_tiles < num_sms / 4):
                 return None
             m_tiles = max(1, math.ceil(num_sms * 2 / 3 / n_tiles))
-            # One M tile already fills over half of the SMs, so a second M tile
-            # only adds a short tail wave.
-            if n_tiles <= num_sms < n_tiles * m_tiles:
+            # When all rows fit in one tile that fills over half of the SMs,
+            # a second M tile only adds a short tail wave.
+            if shape_m <= 64 and n_tiles <= num_sms < n_tiles * m_tiles:
                 m_tiles = 1
             block_m = min(64, math.ceil(shape_m / m_tiles / alignment) * alignment)
             if m_tiles > 1 and math.ceil(shape_m / block_m) * n_tiles < num_sms * 2 / 3:
