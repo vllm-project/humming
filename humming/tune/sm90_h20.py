@@ -394,6 +394,15 @@ class Sm90H20Heuristics(DeviceHeuristics):
             block_shape_m = select_sm90_block_m(
                 layer_config, shape_m, block_shape_m, gemm_type, cls.expert_probability_cv
             )
+            is_short_k_moe = layer_config.shape_k <= 512
+            is_non_mxfp4_a16_moe = a_dtype.num_bits == 16 and layer_config.bs_dtype != dtypes.float8e8m0
+            if is_moe and (is_short_k_moe or is_non_mxfp4_a16_moe):
+                block_shape_m = min(block_shape_m, 32)
+            if gemm_type == GemmType.GROUPED_MASKED:
+                max_masked_m = round_up(max(1, math.ceil(shape_m / layer_config.num_experts)), 8)
+                if a_dtype == dtypes.int8 and max_masked_m > 32 and max_masked_m % 16 != 0:
+                    max_masked_m = round_up(max_masked_m, 16)
+                block_shape_m = min(block_shape_m, max_masked_m)
 
         warp_shape_m = block_shape_m
         num_blocks_n = layer_config.shape_n // block_shape_n
@@ -402,8 +411,24 @@ class Sm90H20Heuristics(DeviceHeuristics):
         num_sms = current_device.sm_count
         max_num_stages = 4
         use_stream_k = layer_config.shape_k > 1024 and not use_batch_invariant
+        max_small_a8_m = 24 if layer_config.is_block_weight_scale else 16
+        has_a8_stream_k_work = (
+            layer_config.shape_n // 128 * (layer_config.shape_k // 128) >= num_sms * 2 * max_num_stages
+        )
+        has_small_a8_tile = (
+            not is_moe and a_dtype.num_bits == 8 and block_shape_m <= max_small_a8_m and block_shape_n >= 128
+        )
+        can_stream_a8_k = layer_config.shape_k % 128 == 0 and use_stream_k and not use_f16_accum
+        is_small_dense_a8 = has_small_a8_tile and can_stream_a8_k and has_a8_stream_k_work
+        if is_small_dense_a8:
+            block_shape_n = 128
+            warp_shape_n = 32
+            block_shape_k = 128
+            warp_shape_k = 128
+            num_blocks_n = layer_config.shape_n // block_shape_n
+            num_ctas_per_sm = 3 if layer_config.use_fused_e8m0_scale else 2
         can_split_dense_k = not is_moe and a_dtype.num_bits == 16 and not use_f16_accum
-        can_split_dense_k &= use_stream_k
+        can_split_dense_k = (can_split_dense_k or is_small_dense_a8) and use_stream_k
         has_stream_k_parallelism = False
         while num_blocks_n * num_blocks_m * 2 < num_sms * num_ctas_per_sm:
             if warp_shape_n == 64:
@@ -415,11 +440,12 @@ class Sm90H20Heuristics(DeviceHeuristics):
                 continue
             elif num_ctas_per_sm > 1:
                 if can_split_dense_k:
-                    # Reserve three pipeline turns per CTA after widening the K tile.
-                    slice_block_k = max(block_shape_k, 2 * warp_shape_k)
+                    # Reserve pipeline turns per CTA before reducing residency.
+                    widened_k = max(block_shape_k, 2 * warp_shape_k)
+                    slice_block_k = block_shape_k if is_small_dense_a8 else widened_k
                     num_k_iters = layer_config.shape_k // slice_block_k
                     total_k_iters = num_blocks_n * num_blocks_m * num_k_iters
-                    min_slice_iters = 3 * max_num_stages
+                    min_slice_iters = max_num_stages if is_small_dense_a8 else 3 * max_num_stages
                     if total_k_iters >= num_sms * num_ctas_per_sm * min_slice_iters:
                         has_stream_k_parallelism = True
                         break
@@ -437,7 +463,9 @@ class Sm90H20Heuristics(DeviceHeuristics):
             warp_shape_k = 512 // layer_config.a_dtype.num_bits
             block_shape_k = warp_shape_k * 2
 
-        if num_warps <= 8 and block_shape_m <= 32 and not has_stream_k_parallelism:
+        keep_small_dense_a8_k = is_small_dense_a8 and num_ctas_per_sm > 1
+        can_widen_small_m_k = not has_stream_k_parallelism and not keep_small_dense_a8_k
+        if num_warps <= 8 and block_shape_m <= 32 and can_widen_small_m_k:
             if is_moe and warp_shape_n == 64:
                 warp_shape_n = warp_shape_n // 2
             else:
@@ -451,7 +479,10 @@ class Sm90H20Heuristics(DeviceHeuristics):
                 block_shape_n = 128
                 num_blocks_n = num_blocks_n * 2
 
-            if num_blocks_n * num_blocks_m >= num_sms * 4:
+            can_use_four_ctas = (
+                layer_config.b_dtype.num_bits <= 4 or block_shape_m <= 16 or gemm_type == GemmType.INDEXED
+            )
+            if can_use_four_ctas and num_blocks_n * num_blocks_m >= num_sms * 4:
                 num_ctas_per_sm = 4
 
         if warp_shape_k == block_shape_k and warp_shape_k == 512 // layer_config.a_dtype.num_bits:
@@ -489,12 +520,12 @@ class Sm90H20Heuristics(DeviceHeuristics):
             block_shape_k = block_shape_k // 2
             assert block_shape_k >= warp_shape_k
 
-        if (
+        is_long_k_group_a8 = (
             layer_config.a_dtype.num_bits == 8
             and layer_config.input_scale_group_size > 0
-            and gemm_type != GemmType.GROUPED_MASKED
-            and shape_m >= 6144
-        ):
+            and layer_config.shape_k > 512
+        )
+        if is_long_k_group_a8 and gemm_type != GemmType.GROUPED_MASKED and shape_m >= 6144:
             num_ctas_per_sm = min(num_ctas_per_sm, 2)
 
         config = {
@@ -507,19 +538,23 @@ class Sm90H20Heuristics(DeviceHeuristics):
             "num_ctas_per_sm": num_ctas_per_sm,
         }
 
-        if layer_config.shape_k <= 512 and is_moe and shape_m >= 2048:
+        has_indexed_b_tma = (
+            gemm_type == GemmType.INDEXED
+            and layer_config.a_dtype.num_bits == 8
+            and (shape_m >= 2048 or (layer_config.b_dtype.num_bits == 8 and shape_m >= 512))
+        )
+        if layer_config.shape_k <= 512 and has_indexed_b_tma and not use_batch_invariant:
             config["use_tma"] = True
-            if gemm_type == GemmType.INDEXED:
-                config["use_tma_a"] = False
-                config["use_tma_c"] = False
+            config["use_tma_a"] = False
+            config["use_tma_c"] = False
 
+        if layer_config.shape_k <= 512 and is_moe and config["num_ctas_per_sm"] > 1 and shape_m >= 24576:
             # num_sms is a launch grid factor here and may exceed the physical SM count.
-            if config["num_ctas_per_sm"] > 1 and shape_m >= 24576:
-                tiles_per_cta = 5
-                block_m, block_n, _ = config["block_shape"]
-                num_tiles = (layer_config.shape_n // block_n) * (shape_m // block_m)
-                sms_target = num_tiles / (config["num_ctas_per_sm"] * tiles_per_cta)
-                config["num_sms"] = max(config["num_sms"], 1 << round(math.log2(sms_target)))
+            tiles_per_cta = 5
+            block_m, block_n, _ = config["block_shape"]
+            num_tiles = (layer_config.shape_n // block_n) * (shape_m // block_m)
+            sms_target = num_tiles / (config["num_ctas_per_sm"] * tiles_per_cta)
+            config["num_sms"] = max(config["num_sms"], 1 << round(math.log2(sms_target)))
 
         has_tma_tile = block_shape_m >= 48
         has_tma_resources = num_ctas_per_sm <= 2 and num_warps <= 8
@@ -535,7 +570,7 @@ class Sm90H20Heuristics(DeviceHeuristics):
             if smem_size * num_ctas_per_sm < cls.max_smem_size and not config["use_stream_k"]:
                 config["num_stages"] = 5
 
-        if not is_moe and not use_batch_invariant:
+        if not is_moe and not use_batch_invariant and not is_small_dense_a8:
             config.update(cls._get_small_m_dense_override(layer_config, shape_m, block_shape_m) or {})
         elif is_moe and not use_batch_invariant:
             cls._tune_long_k_moe_residency(layer_config, shape_m, gemm_type, config)
