@@ -3,7 +3,7 @@ import math
 import pytest
 import torch
 
-from humming import ops
+from humming import dtypes, ops
 
 
 def _get_dtype_str(kind, num_bits):
@@ -242,3 +242,44 @@ def test_repack_weight_inplace_rejects_resize():
     with pytest.raises(AssertionError):
         ops.repack_weight(inputs, 4, 16, True, outputs=torch.empty_like(inputs), inplace=True)
     assert torch.all(inputs == 0)
+
+
+@pytest.mark.skipif(not torch.cuda.is_available(), reason="CUDA is required")
+@pytest.mark.parametrize("dtype", [dtypes.uint2, dtypes.uint4, dtypes.uint8])
+@pytest.mark.parametrize("is_fp_zero_point", [False, True])
+def test_quant_weight_e8m0_zero_point_accuracy(dtype, is_fp_zero_point):
+    split_groups = torch.linspace(-4.0, 4.0, 64, dtype=torch.bfloat16, device="cuda").reshape(2, 32)
+    symmetric = torch.linspace(-4.0, 4.0, 32, dtype=torch.bfloat16, device="cuda")
+    symmetric[0] = 0.0
+    symmetric[1] = -4.0
+    asymmetric = torch.linspace(-1.0, 5.0, 32, dtype=torch.bfloat16, device="cuda")
+    asymmetric[0] = 0.0
+    asymmetric[1] = -1.0
+    fractional_zp = torch.linspace(-1.3, 4.7, 32, dtype=torch.bfloat16, device="cuda")
+    fractional_zp[0] = 0.0
+    fractional_zp[1] = -1.3
+    weights = torch.vstack([split_groups, symmetric, asymmetric, fractional_zp])
+
+    quanted, scales, zero_point = ops.quant_weight(
+        weights,
+        source_dtype_str="bfloat16",
+        target_dtype_str=str(dtype),
+        group_size=32,
+        has_scale=True,
+        use_e8m0_scale=True,
+        has_zero_point=True,
+        is_fp_zero_point=is_fp_zero_point,
+    )
+
+    max_code = (1 << dtype.num_bits) - 1
+    assert torch.all(quanted >= 0) and torch.all(quanted <= max_code)
+    assert torch.all(zero_point >= 0) and torch.all(zero_point <= max_code)
+
+    scales_expanded = scales.float().repeat_interleave(32, dim=-1)
+    zp_expanded = zero_point.float().repeat_interleave(32, dim=-1)
+    dequantized = (quanted.float() - zp_expanded) * scales_expanded
+    abs_err = (dequantized - weights.float()).abs()
+    assert torch.all(abs_err <= 0.5 * scales_expanded + 1e-5)
+
+    if not is_fp_zero_point:
+        torch.testing.assert_close(dequantized[2:, 0], torch.zeros_like(dequantized[2:, 0]), rtol=0, atol=0)

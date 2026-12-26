@@ -245,17 +245,20 @@ __global__ void quant_weight(uint4 *in_ptr, uint4 *out_ptr, uint32_t *out_scale_
       }
     } else {
       scale_val = (max_val - min_val) / (get_data_type_max_num<TargetType>() * 2 + 1);
-      zero_point_float = (-min_val) / scale_val;
-      if constexpr (!kIsFpZeroPoint) {
-        zero_point = __float2int_rn(zero_point_float);
-        min_val = (float)zero_point * -scale_val;
-      }
     }
 
     if constexpr (kUseUE8M0Scale) {
       uint32_t scale_val_uint = __float_as_uint(scale_val);
       scale_val_uint = (scale_val_uint + 0x007FFFFF) & 0x7F800000;
       scale_val = __uint_as_float(scale_val_uint);
+    }
+
+    if constexpr (TargetType::kIsIntegerType && kHasZeroPoint) {
+      zero_point_float = (-min_val) / scale_val;
+      if constexpr (!kIsFpZeroPoint) {
+        zero_point = __float2int_rn(zero_point_float);
+        min_val = (float)zero_point * -scale_val;
+      }
     }
 
     if (threadIdx.x == 0) {
