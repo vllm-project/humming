@@ -2,6 +2,9 @@
 // narrow-float formats that PTX does not expose (only reachable by editing SASS
 // encoding bits).
 //
+// On Blackwell, the driver can regenerate MMA instructions from Mercury during
+// module load. Patch both representations. CVT and LDMATRIX use SASS formats.
+//
 //   E0M3 : FP4 sign-magnitude integer {0,+/-1..+/-7}   (tensor-core OMMA / cvt F2FP)
 //   E3M4 : hidden FP8 format, bias 3 / 4-mantissa / +/-30  (tensor-core QMMA / cvt F2FP)
 //
@@ -85,6 +88,7 @@ static const Mode MODES[] = {
 struct Sec {
   std::string name;
   uint64_t off, size;
+  uint32_t section_index;
 };
 
 static bool read_file(const char *p, std::vector<uint8_t> &out) {
@@ -145,7 +149,7 @@ static int check_arch(const std::vector<uint8_t> &d, const Mode &mode, std::stri
   return 0;
 }
 
-static void collect_exec_sections(const std::vector<uint8_t> &d, std::vector<Sec> &secs) {
+static void collect_exec_sections(const std::vector<uint8_t> &d, std::vector<Sec> &secs, std::vector<Sec> &capsules) {
   if (d.size() < 64) return;
   uint64_t e_shoff = rd<uint64_t>(d, 0x28);
   uint16_t e_shents = rd<uint16_t>(d, 0x3A);
@@ -162,10 +166,13 @@ static void collect_exec_sections(const std::vector<uint8_t> &d, std::vector<Sec
     uint64_t sh_flag = rd<uint64_t>(d, sh + 0x08);
     uint64_t sh_off = rd<uint64_t>(d, sh + 0x18);
     uint64_t sh_size = rd<uint64_t>(d, sh + 0x20);
-    if (sh_type == 1 && (sh_flag & 0x4)) {        // PROGBITS + EXECINSTR
-      if (stroff + sh_name >= d.size()) continue; // guard section-name string
-      const char *nm = (const char *)&d[stroff + sh_name];
-      secs.push_back({std::string(nm), sh_off, sh_size});
+    if (stroff >= d.size() || sh_name >= d.size() - stroff) continue;
+    const char *nm = (const char *)&d[stroff + sh_name];
+    if (!memchr(nm, 0, d.size() - stroff)) continue;
+    if (sh_type == 0x70000016 || strncmp(nm, ".nv.capmerc.", 12) == 0) {
+      capsules.push_back({std::string(nm), sh_off, sh_type == 0x70000016 ? sh_size : 0, i});
+    } else if (sh_type == 1 && (sh_flag & 4) && sh_off <= d.size() && sh_size <= d.size() - sh_off) {
+      secs.push_back({std::string(nm), sh_off, sh_size, i});
     }
   }
 }
@@ -275,6 +282,121 @@ static int handle(std::vector<uint8_t> &d, size_t o, const Mode &m, bool dry, st
   }
 }
 
+// SM12x MMA records have prefix 02 5a <variant> 26. The format fields
+// below are bit offsets from the beginning of the 32-byte record.
+struct MmaEncoding {
+  uint32_t opcode;
+  uint8_t variant;
+  int a_bit, b_bit;
+  Kind mode;
+};
+
+static constexpr MmaEncoding mma_encodings[] = {
+    {0x27a, 0x1a, 57, 61, K_MMA_E3M4},
+    {0x47a, 0x16, 63, 67, K_MMA_E3M4},
+    {0x47f, 0x14, 62, 65, K_MMA_E0M3},
+};
+
+struct MmaMatch {
+  const MmaEncoding &encoding;
+  int a, b;
+  size_t mercury_offset;
+};
+
+static bool patch_mercury(std::vector<uint8_t> &d, const Sec &text,
+    const std::vector<Sec> &capsules, const Mode &mode,
+    bool dry, std::string &reason) {
+  if (mode.kind != K_MMA_E3M4 && mode.kind != K_MMA_E0M3) return true;
+  if (capsules.empty()) return true; // Native-only cubin.
+  // Include both QMMA and OMMA in the comparison even for a single-mode patch.
+  std::vector<MmaMatch> instructions;
+  bool needed = false;
+  for (size_t p = text.off; p + 16 <= text.off + text.size; p += 16) {
+    const auto opcode = opcode12(d, p);
+    for (const auto &encoding : mma_encodings) {
+      if (opcode != encoding.opcode) continue;
+      int a = getbit(d, p, 78), b = getbit(d, p, 79);
+      if (encoding.mode == K_MMA_E3M4) {
+        a |= getbit(d, p, 82) * 2 + getbit(d, p, 83) * 4;
+        b |= getbit(d, p, 84) * 2 + getbit(d, p, 85) * 4;
+      }
+      instructions.push_back({encoding, a, b, 0});
+      if (encoding.mode != mode.kind) break;
+      const int source = mode.kind == K_MMA_E0M3 ? 0 : 1;
+      needed |= (mode.a && a == source) || (mode.b && b == source);
+      break;
+    }
+  }
+  if (!needed) return true;
+
+  const Sec *cap = nullptr;
+  for (const Sec &entry : capsules) {
+    if (entry.name != ".nv.capmerc" + text.name) continue;
+    if (cap) {
+      reason = "duplicate Mercury section for " + text.name;
+      return false;
+    }
+    cap = &entry;
+  }
+  reason = "missing or invalid Mercury section for " + text.name;
+  if (!cap || cap->size < 12 || cap->off > d.size() || cap->size > d.size() - cap->off)
+    return false;
+  const size_t end = cap->off + cap->size;
+  if (cap->off < text.off + text.size && text.off < end) return false;
+  const uint32_t text_index = rd<uint32_t>(d, cap->off);
+  const uint32_t magic = rd<uint32_t>(d, cap->off + 4);
+  if (text_index != text.section_index || magic != 0xc0000001) return false;
+  // The bitmap is padded to a whole number of 32-bit words.
+  const size_t bits = rd<uint32_t>(d, cap->off + 8);
+  const size_t start = cap->off + 12 + ((bits + 31) / 32) * 4;
+  if (start > end) return false;
+
+  // Scan every byte, including the interior of each candidate. A stray
+  // prefix in an operand must cause rejection if it overlaps or adds a hit.
+  // Unrelated records are opaque and may have arbitrary lengths.
+  reason = "Mercury/SASS MMA sequence mismatch in " + text.name;
+  size_t matched = 0;
+  constexpr size_t record_size = 32;
+  for (size_t p = start; end - p >= 4; ++p) {
+    if (d[p] != 2 || d[p + 1] != 0x5a || d[p + 3] != 0x26) continue;
+    for (const auto &encoding : mma_encodings) {
+      if (d[p + 2] != encoding.variant) continue;
+      if (end - p < record_size || matched == instructions.size()) return false;
+      if (matched && p - instructions[matched - 1].mercury_offset < record_size) return false;
+      auto &instruction = instructions[matched++];
+      if (instruction.encoding.opcode != encoding.opcode) return false;
+      // Byte 4 varies with predication. Byte 7 also encodes scale information.
+      const bool is_omma = encoding.mode == K_MMA_E0M3;
+      if (d[p + 5] || (d[p + 6] & 0x7f) != (is_omma ? 0 : 1) ||
+          d[p + 9] || d[p + 10] || d[p + 11]) return false;
+      auto format = [&](int bit) {
+        int value = getbit(d, p, bit);
+        if (!is_omma) value |= getbit(d, p, bit + 1) * 2 + getbit(d, p, bit + 2) * 4;
+        return value;
+      };
+      if (format(encoding.a_bit) != instruction.a || format(encoding.b_bit) != instruction.b) return false;
+      instruction.mercury_offset = p;
+      break;
+    }
+  }
+  if (matched != instructions.size()) return false;
+  if (dry) return true;
+
+  const bool is_omma = mode.kind == K_MMA_E0M3;
+  for (const auto &instruction : instructions) {
+    const auto &encoding = instruction.encoding;
+    if (encoding.mode != mode.kind) continue;
+    auto update = [&](int bit, int value) {
+      if (value != (is_omma ? 0 : 1)) return;
+      setbit(d, instruction.mercury_offset, bit, is_omma);
+      if (!is_omma) setbit(d, instruction.mercury_offset, bit + 1, 1);
+    };
+    if (mode.a) update(encoding.a_bit, instruction.a);
+    if (mode.b) update(encoding.b_bit, instruction.b);
+  }
+  return true;
+}
+
 struct PatchStats {
   int rc = 0;      // 0 ok; 2 bad mode / read error; 3 not sm_12xa; 4 I/O error
   int matched = 0; // instructions of the mode's opcode class
@@ -287,7 +409,7 @@ struct PatchStats {
 // dry) write the patched file in place. When verbose, print a per-instruction
 // report to stdout.
 static PatchStats run_patch(const std::string &path, const std::string &mode_name,
-                            bool dry, bool backup, bool verbose = false) {
+    bool dry, bool backup, bool verbose = false) {
   PatchStats st;
   const Mode *mode = nullptr;
   for (auto &M : MODES)
@@ -312,11 +434,16 @@ static PatchStats run_patch(const std::string &path, const std::string &mode_nam
     return st;
   }
 
-  std::vector<Sec> secs;
-  collect_exec_sections(d, secs);
+  std::vector<Sec> secs, capsules;
+  collect_exec_sections(d, secs, capsules);
   if (verbose)
     printf("mode=%s  file=%s  %s\n", mode->name, path.c_str(), dry ? "[dry-run]" : "[in-place]");
   for (auto &s : secs) {
+    if (!patch_mercury(d, s, capsules, *mode, dry, why)) {
+      st.rc = 5;
+      st.message = why;
+      return st;
+    }
     for (uint64_t p = s.off; p + 16 <= s.off + s.size; p += 16) {
       std::string reason;
       int r = handle(d, p, *mode, dry, reason);
@@ -424,13 +551,16 @@ extern "C" HUMMING_EXPORT int cubin_patch_buffer(uint8_t *data, size_t n, const 
   std::string why;
   if (check_arch(d, *mode_p, why)) return -3;
 
-  std::vector<Sec> secs;
-  collect_exec_sections(d, secs);
+  std::vector<Sec> secs, capsules;
+  collect_exec_sections(d, secs, capsules);
   int patched = 0;
   for (auto &s : secs) {
+    if (!patch_mercury(d, s, capsules, *mode_p, dry != 0, why)) return -5;
     for (uint64_t p = s.off; p + 16 <= s.off + s.size; p += 16) {
       std::string reason;
-      if (handle(d, p, *mode_p, dry != 0, reason) == 1) patched++;
+      int result = handle(d, p, *mode_p, dry != 0, reason);
+      if (result == -2) return -5;
+      if (result == 1) patched++;
     }
   }
   if (dry == 0 && patched > 0) memcpy(data, d.data(), n);
