@@ -282,56 +282,49 @@ static int handle(std::vector<uint8_t> &d, size_t o, const Mode &m, bool dry, st
   }
 }
 
-// Match the MMA records inside SM12x capmerc streams. Their start is halfword
-// aligned. Records are variable length (including compressed operands), so a
-// SASS PC is not a Mercury offset. Do not assume the two schedules are identical.
-// Compare the per-function multiset of opcode and source formats before commit.
-// Tags observed with ptxas 13.0 and 13.3. Unknown layouts must fail before
-// writing either representation. In particular a byte sequence inside an
-// operand or immediate is not an instruction header.
-static size_t mercury_record_size(uint8_t tag) {
-  switch (tag) {
-    case 0x01:
-    case 0x31: return 16;
-    case 0x02: return 32;
-    case 0x41:
-    case 0x42: return 4;
-    case 0x50:
-    case 0x51:
-    case 0xd0:
-    case 0xd1: return 2;
-    default: return 0;
-  }
-}
+// SM12x MMA records have prefix 02 5a <variant> 26. The format fields
+// below are bit offsets from the beginning of the 32-byte record.
+struct MmaEncoding {
+  uint32_t opcode;
+  uint8_t variant;
+  int a_bit, b_bit;
+  Kind mode;
+};
 
-static int mma_class(uint32_t opcode) {
-  if (opcode == 0x27a) return 0;
-  if (opcode == 0x47a) return 1;
-  if (opcode == 0x47f) return 2;
-  return -1;
-}
+static constexpr MmaEncoding mma_encodings[] = {
+    {0x27a, 0x1a, 57, 61, K_MMA_E3M4},
+    {0x47a, 0x16, 63, 67, K_MMA_E3M4},
+    {0x47f, 0x14, 62, 65, K_MMA_E0M3},
+};
+
+struct MmaMatch {
+  const MmaEncoding &encoding;
+  int a, b;
+  size_t mercury_offset;
+};
 
 static bool patch_mercury(std::vector<uint8_t> &d, const Sec &text,
     const std::vector<Sec> &capsules, const Mode &mode,
     bool dry, std::string &reason) {
   if (mode.kind != K_MMA_E3M4 && mode.kind != K_MMA_E0M3) return true;
   if (capsules.empty()) return true; // Native-only cubin.
-  int counts[3][8][8] = {};
+  // Include both QMMA and OMMA in the comparison even for a single-mode patch.
+  std::vector<MmaMatch> instructions;
   bool needed = false;
   for (size_t p = text.off; p + 16 <= text.off + text.size; p += 16) {
-    int kind = mma_class(opcode12(d, p));
-    if (kind < 0 || (kind == 2) != (mode.kind == K_MMA_E0M3)) continue;
-    int a = getbit(d, p, 78), b = getbit(d, p, 79);
-    if (kind != 2) {
-      a |= getbit(d, p, 82) * 2 + getbit(d, p, 83) * 4;
-      b |= getbit(d, p, 84) * 2 + getbit(d, p, 85) * 4;
-    }
-    ++counts[kind][a][b];
-    int source = kind == 2 ? 0 : 1;
-    needed |= (mode.a && a == source) || (mode.b && b == source);
-    if (kind == 2 && getbit(d, p, 83)) {
-      reason = "E0M3 OMMA requires scale_vec::4X but found 2X (bit83)";
-      return false;
+    const auto opcode = opcode12(d, p);
+    for (const auto &encoding : mma_encodings) {
+      if (opcode != encoding.opcode) continue;
+      int a = getbit(d, p, 78), b = getbit(d, p, 79);
+      if (encoding.mode == K_MMA_E3M4) {
+        a |= getbit(d, p, 82) * 2 + getbit(d, p, 83) * 4;
+        b |= getbit(d, p, 84) * 2 + getbit(d, p, 85) * 4;
+      }
+      instructions.push_back({encoding, a, b, 0});
+      if (encoding.mode != mode.kind) break;
+      const int source = mode.kind == K_MMA_E0M3 ? 0 : 1;
+      needed |= (mode.a && a == source) || (mode.b && b == source);
+      break;
     }
   }
   if (!needed) return true;
@@ -358,47 +351,49 @@ static bool patch_mercury(std::vector<uint8_t> &d, const Sec &text,
   const size_t start = cap->off + 12 + ((bits + 31) / 32) * 4;
   if (start > end) return false;
 
-  reason = "Mercury/SASS MMA format mismatch in " + text.name;
-  for (size_t next = start; next < end;) {
-    const size_t p = next;
-    const size_t length = mercury_record_size(d[p]);
-    if (!length || length > end - p) {
-      reason = "unsupported Mercury record at offset " + std::to_string(p - cap->off);
-      return false;
-    }
-    next += length;
+  // Scan every byte, including the interior of each candidate. A stray
+  // prefix in an operand must cause rejection if it overlaps or adds a hit.
+  // Unrelated records are opaque and may have arbitrary lengths.
+  reason = "Mercury/SASS MMA sequence mismatch in " + text.name;
+  size_t matched = 0;
+  constexpr size_t record_size = 32;
+  for (size_t p = start; end - p >= 4; ++p) {
     if (d[p] != 2 || d[p + 1] != 0x5a || d[p + 3] != 0x26) continue;
-    int kind = -1;
-    if (d[p + 2] == 0x1a) kind = 0;
-    if (d[p + 2] == 0x16) kind = 1;
-    if (d[p + 2] == 0x14) kind = 2;
-    if (kind < 0 || (kind == 2) != (mode.kind == K_MMA_E0M3)) continue;
-    // Byte 4 varies with predication. Byte 7 also encodes scale information.
-    if (d[p + 5] || (d[p + 6] & 0x7f) != (kind == 2 ? 0 : 1) ||
-        d[p + 9] || d[p + 10] || d[p + 11]) return false;
-    static constexpr int a_bit[] = {57, 63, 62};
-    static constexpr int b_bit[] = {61, 67, 65};
-    const int width = kind == 2 ? 1 : 3;
-    auto format = [&](int bit) {
-      int value = 0;
-      for (int i = 0; i < width; ++i)
-        value |= getbit(d, p, bit + i) << i;
-      return value;
-    };
-    int a = format(a_bit[kind]), b = format(b_bit[kind]);
-    if (--counts[kind][a][b] < 0) return false;
-    auto update = [&](int bit, int value) {
-      if (dry || value != (kind == 2 ? 0 : 1)) return;
-      setbit(d, p, bit, kind == 2 ? 1 : 0);
-      if (kind != 2) setbit(d, p, bit + 1, 1);
-    };
-    if (mode.a) update(a_bit[kind], a);
-    if (mode.b) update(b_bit[kind], b);
+    for (const auto &encoding : mma_encodings) {
+      if (d[p + 2] != encoding.variant) continue;
+      if (end - p < record_size || matched == instructions.size()) return false;
+      if (matched && p - instructions[matched - 1].mercury_offset < record_size) return false;
+      auto &instruction = instructions[matched++];
+      if (instruction.encoding.opcode != encoding.opcode) return false;
+      // Byte 4 varies with predication. Byte 7 also encodes scale information.
+      const bool is_omma = encoding.mode == K_MMA_E0M3;
+      if (d[p + 5] || (d[p + 6] & 0x7f) != (is_omma ? 0 : 1) ||
+          d[p + 9] || d[p + 10] || d[p + 11]) return false;
+      auto format = [&](int bit) {
+        int value = getbit(d, p, bit);
+        if (!is_omma) value |= getbit(d, p, bit + 1) * 2 + getbit(d, p, bit + 2) * 4;
+        return value;
+      };
+      if (format(encoding.a_bit) != instruction.a || format(encoding.b_bit) != instruction.b) return false;
+      instruction.mercury_offset = p;
+      break;
+    }
   }
-  for (const auto &group : counts)
-    for (const auto &row : group)
-      for (int count : row)
-        if (count != 0) return false;
+  if (matched != instructions.size()) return false;
+  if (dry) return true;
+
+  const bool is_omma = mode.kind == K_MMA_E0M3;
+  for (const auto &instruction : instructions) {
+    const auto &encoding = instruction.encoding;
+    if (encoding.mode != mode.kind) continue;
+    auto update = [&](int bit, int value) {
+      if (value != (is_omma ? 0 : 1)) return;
+      setbit(d, instruction.mercury_offset, bit, is_omma);
+      if (!is_omma) setbit(d, instruction.mercury_offset, bit + 1, 1);
+    };
+    if (mode.a) update(encoding.a_bit, instruction.a);
+    if (mode.b) update(encoding.b_bit, instruction.b);
+  }
   return true;
 }
 
@@ -414,7 +409,7 @@ struct PatchStats {
 // dry) write the patched file in place. When verbose, print a per-instruction
 // report to stdout.
 static PatchStats run_patch(const std::string &path, const std::string &mode_name,
-                            bool dry, bool backup, bool verbose = false) {
+    bool dry, bool backup, bool verbose = false) {
   PatchStats st;
   const Mode *mode = nullptr;
   for (auto &M : MODES)

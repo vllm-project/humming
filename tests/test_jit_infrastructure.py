@@ -1185,12 +1185,12 @@ def _mma_cubin(sass, mercury):
         data.extend(payload)
 
     section(1, b".shstrtab", 3, 0, names)
-    section(text_index, b".text.test", 1, 4, sass.to_bytes(16, "little"))
+    instructions = [sass] if isinstance(sass, int) else sass
+    section(text_index, b".text.test", 1, 4, b"".join(op.to_bytes(16, "little") for op in instructions))
     if mercury is not None:
         header = struct.pack("<IIIII", text_index, 0xC0000001, 33, 0xFFFFFFF8, 1)
-        # A decoy MMA tag inside a leaf record must be ignored.
-        leaf = bytes.fromhex("01 0b 02 5a 1a 26") + bytes(10)
-        payload = header + leaf + bytes.fromhex("42 12 ec 26") + mercury
+        # Unknown records and non-word-aligned MMA starts are allowed.
+        payload = header + bytes.fromhex("ff ff") + mercury
         section(text_index + 1, b".nv.capmerc.text.test", 0x70000016, 0, payload)
     return bytes(data)
 
@@ -1229,20 +1229,59 @@ def test_mma_patch_updates_mercury_and_sass(tmp_path, opcode, prefix, a_bit, b_b
     assert path.read_bytes() == updated
 
 
-@pytest.mark.parametrize("failure", ["index", "truncated", "format", "unknown_tag", "missing_record"])
+def test_mma_patch_mixed_stream():
+    from humming.utils.cubin import patch_cubin_bytes
+
+    qmma = 0x27A | (3 << 78)
+    omma = 0x47F | (1 << 120)
+    plain = bytes.fromhex("02 5a 1a 26 f8 00 81 22 02").ljust(32, b"\0")
+    scaled = bytes.fromhex("02 5a 14 26 f8 00 00 01 00").ljust(32, b"\0")
+    gap = bytes.fromhex("02 5a 00 26 ff ff")
+    original = _mma_cubin([qmma, omma], plain + gap + scaled)
+    updated = _mma_cubin(
+        [0x27A | (1 << 82) | (1 << 84), omma], plain[:7] + b"\x44" + plain[8:] + gap + scaled
+    )
+    assert patch_cubin_bytes(original, "mma_e3m4_ab") == (updated, 1)
+
+
+@pytest.mark.parametrize(
+    "failure",
+    [
+        "index",
+        "truncated",
+        "format",
+        "extra",
+        "missing_record",
+        "overlap",
+        "order",
+        "other_mode",
+        "fixed_bits",
+    ],
+)
 def test_mma_patch_rejects_inconsistent_mercury(tmp_path, failure):
     from humming.utils.cubin import patch_cubin, patch_cubin_bytes
 
     record = bytes.fromhex("02 5a 1a 26 f8 00 81 22 02").ljust(32, b"\0")
+    sass = [0x27A | (3 << 78)]
     if failure == "truncated":
         record = record[:-1]
     elif failure == "format":
         record = record[:7] + b"\x20" + record[8:]
-    elif failure == "unknown_tag":
-        record += b"\xff\xff"
+    elif failure == "extra":
+        record += record
     elif failure == "missing_record":
         record = b""
-    original = _mma_cubin(0x27A | (3 << 78), record)
+    elif failure == "overlap":
+        sass *= 2
+        record = record[:16] + record
+    elif failure == "order":
+        sass.append(0x27A | (1 << 79))
+        record = record[:7] + b"\x20" + record[8:] + record
+    elif failure == "other_mode":
+        sass.append(0x47F | (1 << 120))
+    elif failure == "fixed_bits":
+        record = record[:5] + b"\x01" + record[6:]
+    original = _mma_cubin(sass, record)
     if failure == "index":
         original = original.replace(struct.pack("<II", 19, 0xC0000001), struct.pack("<II", 18, 0xC0000001))
     path = tmp_path / "kernel.cubin"
