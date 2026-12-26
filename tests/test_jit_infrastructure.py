@@ -2,6 +2,7 @@ import importlib.util
 import multiprocessing
 import os
 import shutil
+import struct
 import subprocess
 import sys
 import sysconfig
@@ -1165,3 +1166,97 @@ def test_launcher_tma_cache_handles_shape_and_non_contiguous_inputs():
     assert not x_noncontig.is_contiguous()
     out_noncontig = layer(x_noncontig, tuning_config=tuning)
     torch.testing.assert_close(out_noncontig, out_first, atol=0.0, rtol=0.0)
+
+
+def _mma_cubin(sass, mercury):
+    """Minimal ELF64 with a high .text index and a two-word Mercury bitmap."""
+    names = b"\0.shstrtab\0.text.test\0.nv.capmerc.text.test\0"
+    text_index = 19
+    count = text_index + 1 + int(mercury is not None)
+    data = bytearray(64 + 64 * count)
+    struct.pack_into("<4sBB", data, 0, b"\x7fELF", 2, 1)
+    struct.pack_into("<H", data, 18, 0xBE)
+    struct.pack_into("<QIHHHHHH", data, 40, 64, 121 << 8, 64, 0, 0, 64, count, 1)
+
+    def section(index, name, kind, flags, payload):
+        struct.pack_into(
+            "<IIQQQQ", data, 64 + index * 64, names.index(name), kind, flags, 0, len(data), len(payload)
+        )
+        data.extend(payload)
+
+    section(1, b".shstrtab", 3, 0, names)
+    section(text_index, b".text.test", 1, 4, sass.to_bytes(16, "little"))
+    if mercury is not None:
+        header = struct.pack("<IIIII", text_index, 0xC0000001, 33, 0xFFFFFFF8, 1)
+        # A decoy MMA tag inside a leaf record must be ignored.
+        leaf = bytes.fromhex("01 0b 02 5a 1a 26") + bytes(10)
+        payload = header + leaf + bytes.fromhex("42 12 ec 26") + mercury
+        section(text_index + 1, b".nv.capmerc.text.test", 0x70000016, 0, payload)
+    return bytes(data)
+
+
+@pytest.mark.parametrize(
+    ("opcode", "prefix", "a_bit", "b_bit"),
+    [
+        (0x27A, "02 5a 1a 26 f8 00 81 22 02", 57, 61),
+        (0x47A, "02 5a 16 26 f8 00 01 80 08", 63, 67),
+        (0x47F, "02 5a 14 26 f8 00 00 01 00", 62, 65),
+    ],
+)
+@pytest.mark.parametrize("side", ["a", "b", "ab"])
+def test_mma_patch_updates_mercury_and_sass(tmp_path, opcode, prefix, a_bit, b_bit, side):
+    from humming.utils.cubin import patch_cubin, patch_cubin_bytes
+
+    fp4 = opcode == 0x47F
+    mode = ("mma_e0m3_" if fp4 else "mma_e3m4_") + side
+    sass = opcode | (1 << 120 if fp4 else 3 << 78)
+    record = bytes.fromhex(prefix).ljust(32, b"\0")
+    original = _mma_cubin(sass, record)
+    expected = int.from_bytes(record, "little")
+    for operand, bit, low, high in [("a", a_bit, 78, 82), ("b", b_bit, 79, 84)]:
+        if operand in side:
+            sass ^= 1 << low
+            if not fp4:
+                sass ^= 1 << high
+            expected ^= (1 if fp4 else 3) << bit
+    updated = _mma_cubin(sass, expected.to_bytes(32, "little"))
+    assert patch_cubin_bytes(original, mode, dry_run=True) == (original, 1)
+    assert patch_cubin_bytes(original, mode) == (updated, 1)
+    assert patch_cubin_bytes(updated, mode) == (updated, 0)
+    path = tmp_path / "kernel.cubin"
+    path.write_bytes(original)
+    assert patch_cubin(path, mode) == 1
+    assert path.read_bytes() == updated
+
+
+@pytest.mark.parametrize("failure", ["index", "truncated", "format", "unknown_tag", "missing_record"])
+def test_mma_patch_rejects_inconsistent_mercury(tmp_path, failure):
+    from humming.utils.cubin import patch_cubin, patch_cubin_bytes
+
+    record = bytes.fromhex("02 5a 1a 26 f8 00 81 22 02").ljust(32, b"\0")
+    if failure == "truncated":
+        record = record[:-1]
+    elif failure == "format":
+        record = record[:7] + b"\x20" + record[8:]
+    elif failure == "unknown_tag":
+        record += b"\xff\xff"
+    elif failure == "missing_record":
+        record = b""
+    original = _mma_cubin(0x27A | (3 << 78), record)
+    if failure == "index":
+        original = original.replace(struct.pack("<II", 19, 0xC0000001), struct.pack("<II", 18, 0xC0000001))
+    path = tmp_path / "kernel.cubin"
+    path.write_bytes(original)
+    with pytest.raises(RuntimeError, match="Mercury"):
+        patch_cubin(path, "mma_e3m4_ab")
+    assert path.read_bytes() == original
+    with pytest.raises(RuntimeError, match="Mercury"):
+        patch_cubin_bytes(original, "mma_e3m4_ab")
+
+
+def test_mma_patch_native_only_cubin():
+    from humming.utils.cubin import patch_cubin_bytes
+
+    original = _mma_cubin(0x27A | (3 << 78), None)
+    expected = _mma_cubin(0x27A | (1 << 82) | (1 << 84), None)
+    assert patch_cubin_bytes(original, "mma_e3m4_ab") == (expected, 1)
