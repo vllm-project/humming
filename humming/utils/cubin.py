@@ -25,7 +25,7 @@ _RC_MESSAGE = {
     2: "unknown mode or unreadable file",
     3: "unsupported cubin architecture for this patch mode",
     4: "I/O error while writing",
-    5: "unsupported instruction config (e.g. E0M3 requires scale_vec::4X)",
+    5: "unsupported instruction config (E0M3 requires scale_vec::4X) or incompatible Mercury records",
 }
 
 _cached_lib = None
