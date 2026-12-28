@@ -341,6 +341,8 @@ std::tuple<int64_t, std::string> register_kernel(const std::string &cubin_path) 
       reader.getUint32("OUTPUT_TILE_ROWS"),
       reader.getUint32("OUTPUT_TILE_COLUMNS"),
       reader.getUint32("NUM_STREAM_K_LOCKS_PER_TILE"),
+      reader.getUint32("NUM_STREAM_K_LOCKS"),
+      reader.getUint32("NUM_STREAM_K_PARTIAL_WORDS"),
       reader.getUint32("STREAM_K_MERGE_DIVISOR"),
       reader.getUint32("MULTI_CAST_SIZE_A"),
       reader.getUint32("MULTI_CAST_SIZE_B"),

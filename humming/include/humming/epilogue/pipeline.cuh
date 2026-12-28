@@ -5,6 +5,7 @@
 #include <humming/epilogue/gmem_writer.cuh>
 #include <humming/epilogue/smem_reducer.cuh>
 #include <humming/epilogue/smem_writer.cuh>
+#include <humming/scheduler.cuh>
 
 
 template <class Ctx, class MMA, class ArithClass>
@@ -22,6 +23,19 @@ private:
   static constexpr bool kHasTensorInputScale = Ctx::kIsTensorInputScale || Ctx::kIsTensorInputScale2;
   static constexpr uint32_t kOutputRows = SharedStorage::kOutputRows;
   static constexpr uint32_t kNumStreamKSyncThreads = GmemWriter::kUseWarpgroupEpilogue ? 128 : Ctx::kNumMathThreads;
+
+  // With FP32 Stream-K reduction, the lock buffer continues with a directory of
+  // kMaxStreamKSlices partial indices per lock, then two FP32 partial tiles per CTA:
+  // a CTA's Stream-K interval can only split its first and its last tile.
+  // kNumStreamKLocks is the same for every kernel of a device: kernels that share the
+  // buffer must agree on its layout, or one finds the other's partials in its locks.
+  static constexpr bool kUseFp32StreamKReduction = Ctx::kUseStreamK && Ctx::ComputeConfig::kUseFp32StreamKReduction;
+  static constexpr uint32_t kNumLocksPerTile = SharedStorage::kNumStreamKLocksPerTile;
+  static constexpr uint32_t kNumPartialsPerCta = 2;
+  static constexpr uint32_t kNumRegisterWords = sizeof(typename MMA::CRegistersArrayType) / sizeof(uint32_t);
+  static constexpr uint32_t kNumPartialWords = kNumStreamKSyncThreads * kNumRegisterWords;
+  static_assert(!kUseFp32StreamKReduction || std::is_same<typename Ctx::MmaOpClass::ValTypeC, float>::value);
+  static_assert(!kUseFp32StreamKReduction || kNumPartialWords * kNumLocksPerTile == BlockShape::M * BlockShape::N * (BlockShape::K / WarpShape::K));
 
   CUDA_INLINE uint32_t get_output_barrier_id() {
     return GmemWriter::kUseWarpgroupEpilogue ? 3 + ctx.math_thread_id() / 128 : 1;
@@ -47,6 +61,7 @@ public:
   uint32_t slice_count;
   uint32_t slice_id;
   uint32_t locks_offset;
+  uint32_t num_stored_partials = 0;
 
   CUDA_INLINE
   EpiloguePipeline(Ctx &ctx, ArithClass &arith)
@@ -74,35 +89,113 @@ public:
       sync_output_threads();
     }
     if constexpr (BlockShape::K > WarpShape::K) smem_reducer.reduce(regs_c_ptr);
-    if (slice_count > 1) acquire_gmem_barrier();
+    // The FP32 reduction leaves one writer per tile, which stores it like an unsplit tile.
+    bool should_write = true;
+    uint32_t output_slice_id = slice_id;
+    uint32_t output_slice_count = slice_count;
+    if constexpr (kUseFp32StreamKReduction) {
+      if (slice_count > 1) should_write = reduce_partials(regs_c_ptr);
+      output_slice_id = 0;
+      output_slice_count = 1;
+    }
+    if (output_slice_count > 1) acquire_gmem_barrier();
     PRAGMA_UNROLL_COUNT(1)
-    for (uint32_t first_row = 0; first_row < BlockShape::M; first_row += kOutputRows) {
-      smem_writer.write(regs_c_ptr, slice_count, first_row);
+    for (uint32_t first_row = 0; should_write && first_row < BlockShape::M; first_row += kOutputRows) {
+      smem_writer.write(regs_c_ptr, output_slice_count, first_row);
       if constexpr (Ctx::kUseTmaC) {
         if (ctx.is_math_thread()) tma_fence_async_shared();
       }
       sync_output_threads();
       if constexpr (Ctx::kOutputChunkRows) {
-        gmem_writer.write_chunk(slice_id, slice_count, first_row, MIN(kOutputRows, BlockShape::M - first_row), 0);
+        gmem_writer.write_chunk(output_slice_id, output_slice_count, first_row, MIN(kOutputRows, BlockShape::M - first_row), 0);
         // This path reuses one buffer. Wait before the next chunk overwrites it.
         if constexpr (Ctx::kUseTmaC) tma_wait_store_group<0, true>();
       } else {
-        gmem_writer.write(slice_id, slice_count, 0);
+        gmem_writer.write(output_slice_id, output_slice_count, 0);
       }
       sync_output_threads();
     }
     if constexpr (Ctx::kOutputChunkRows && Ctx::kUseTmaC && Ctx::kUseStreamK) {
-      if (slice_count > 1 && slice_id != slice_count - 1) tma_wait_store_group<0>();
+      if (output_slice_count > 1 && output_slice_id != output_slice_count - 1) tma_wait_store_group<0>();
     }
     if constexpr (GmemWriter::kUseWarpgroupEpilogue && Ctx::kUseTmaC && !Ctx::kUseWarpSpec) {
       tma_wait_store_group<0, true>();
     }
-    if (slice_count > 1) release_gmem_barrier();
+    if (output_slice_count > 1) release_gmem_barrier();
     // Independent output locks do not protect scratch, descriptors or row indices
     // shared with other warpgroups or the next tile.
     if constexpr (GmemWriter::kUseWarpgroupEpilogue &&
                   (BlockShape::K > WarpShape::K || Ctx::kIsIndexedGemm || Ctx::kSmemReuseMode != SmemReuseMode::NONE || (Ctx::kUseTmaC && !Ctx::kUseWarpSpec)))
       ctx.sync_math_threads();
+  }
+
+  CUDA_INLINE
+  bool any_output_thread(bool predicate) {
+    if constexpr (kNumStreamKSyncThreads == Ctx::kNumThreads) {
+      return __syncthreads_or(predicate);
+    } else {
+      uint32_t result;
+      asm volatile(
+          "{\n"
+          ".reg .pred p, q;\n"
+          "setp.ne.u32 q, %1, 0;\n"
+          "bar.red.or.pred p, %2, %3, q;\n"
+          "selp.u32 %0, 1, 0, p;\n"
+          "}\n"
+          : "=r"(result)
+          : "r"(uint32_t(predicate)), "r"(get_output_barrier_id()), "r"(kNumStreamKSyncThreads)
+          : "memory");
+      return result != 0;
+    }
+  }
+
+  // Store this slice's FP32 accumulators. The last slice to arrive sums all of them in K order into
+  // regs_c and returns true: it rounds and writes the tile once. The sum does not depend on arrival order.
+  CUDA_INLINE
+  bool reduce_partials(uint32_t *regs_c_ptr) {
+    const uint32_t thread_id = GmemWriter::kUseWarpgroupEpilogue ? ctx.math_thread_id() % 128 : ctx.math_thread_id();
+    const uint32_t warpgroup_id = GmemWriter::kUseWarpgroupEpilogue ? ctx.math_thread_id() / 128 : 0;
+    constexpr uint64_t num_locks = Ctx::TuningConfig::kNumStreamKLocks;
+    uint32_t *directory = reinterpret_cast<uint32_t *>(locks + num_locks) + uint64_t(locks_offset) * kMaxStreamKSlices;
+    float *partials = reinterpret_cast<float *>(locks + num_locks * (1 + kMaxStreamKSlices));
+
+    const uint32_t partial_id = (blockIdx.x * kNumPartialsPerCta + num_stored_partials) * kNumLocksPerTile + warpgroup_id;
+    num_stored_partials++;
+    float *partial = partials + uint64_t(partial_id) * kNumPartialWords + thread_id;
+    PRAGMA_UNROLL
+    for (uint32_t i = 0; i < kNumRegisterWords; i++)
+      __stcg(partial + i * kNumStreamKSyncThreads, __uint_as_float(regs_c_ptr[i]));
+    // slice_id counts down along K.
+    if (thread_id == 0) __stcg(directory + (slice_count - 1 - slice_id), partial_id);
+    sync_part_threads<kNumStreamKSyncThreads, Ctx::kNumThreads>(get_output_barrier_id());
+
+    bool is_last_slice = false;
+    if (thread_id == 0) {
+      int32_t *lock = &locks[locks_offset];
+      int32_t num_arrived;
+      asm volatile("fence.acq_rel.gpu;\n" ::: "memory");
+      asm volatile("atom.relaxed.gpu.global.add.s32 %0, [%1], 1;\n" : "=r"(num_arrived) : "l"(lock) : "memory");
+      asm volatile("fence.acq_rel.gpu;\n" ::: "memory");
+      is_last_slice = num_arrived == static_cast<int32_t>(slice_count) - 1;
+      if (is_last_slice) __stcg(lock, 0);
+    }
+    if (!any_output_thread(is_last_slice)) return false;
+
+    uint32_t partial_ids[kMaxStreamKSlices];
+    PRAGMA_UNROLL
+    for (uint32_t i = 0; i < kMaxStreamKSlices; i++)
+      partial_ids[i] = i < slice_count ? __ldcg(directory + i) : 0;
+    PRAGMA_UNROLL
+    for (uint32_t i = 0; i < kMaxStreamKSlices; i++) {
+      if (i >= slice_count) continue;
+      const float *source = partials + uint64_t(partial_ids[i]) * kNumPartialWords + thread_id;
+      PRAGMA_UNROLL
+      for (uint32_t j = 0; j < kNumRegisterWords; j++) {
+        const float value = __ldcg(source + j * kNumStreamKSyncThreads);
+        regs_c_ptr[j] = __float_as_uint(i == 0 ? value : __uint_as_float(regs_c_ptr[j]) + value);
+      }
+    }
+    return true;
   }
 
   CUDA_INLINE

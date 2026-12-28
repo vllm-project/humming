@@ -122,6 +122,8 @@ public:
     if constexpr (kIsChannelInputScale2) loader_as2.load_channel(epilogue.arith.regs_as_as_ptr());
     if constexpr (kIsChannelWeightScale) loader_bs.load_channel(epilogue.arith.regs_bs_as_ptr());
     if constexpr (kIsChannelWeightScale2) loader_bias.load(smem.bs2_c, epilogue.arith.regs_bs2_as_ptr(), 1);
-    if constexpr (kHasBias) loader_bias.load(smem.bias, epilogue.arith.regs_bias_as_ptr(), slice_id == 0);
+    // Bias counts once per tile: in the first slice, or in the only writer of an FP32 reduction, which can be any slice.
+    const bool should_load_bias = slice_id == 0 || Ctx::ComputeConfig::kUseFp32StreamKReduction;
+    if constexpr (kHasBias) loader_bias.load(smem.bias, epilogue.arith.regs_bias_as_ptr(), should_load_bias);
   }
 };

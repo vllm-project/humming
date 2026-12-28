@@ -213,6 +213,15 @@ Enables batch invariant behavior by constraining reduction and tuning choices, p
 
 Requires Stream-K to be disabled, `warp_shape_k == block_shape_k`, and the same `mma_type` to be used across batch sizes. Heuristics adjust the configuration accordingly; manual tuning must also follow these constraints, which may reduce performance.
 
+### `use_fp32_stream_k_reduction`
+
+Sums the Stream-K slices of an output tile in FP32, in K order, and rounds the result once. Defaults to `False`, where each slice is rounded to the output type before it is added to the output.
+
+- Removes the rounding error of the partial results. It is largest for small M, where Stream-K splits tiles into the most slices.
+- Makes repeated runs with the same inputs and tuning bitwise identical. With the default reduction, more than three slices are added in arrival order.
+- Needs a larger `locks` buffer for the FP32 partial tiles; see `ops.get_stream_k_locks_numel`. `HummingLayer` allocates the default size, so replace its `locks` buffer.
+- Requires FP32 accumulators. UMMA is not supported. It has no effect when Stream-K is disabled.
+
 ### `use_m_major_input_scale`
 
 Uses an M-major input scale layout. Defaults to `False`. For group scales, this places scales from different tokens for the same K group contiguously along M.
