@@ -32,6 +32,8 @@ from humming.utils.math import ceil_div
         (3, 768, 128, "static_tensor_dynamic_group", "float8e4m3", True),
         (3, 768, 128, "static_tensor_dynamic_group", "float8e8m0", False),
         (3, 768, 128, "dynamic_group_token", "float8e4m3", False),
+        (129, 5120, 16, "dynamic_group_token", "float8e4m3", False),
+        (129, 2848, 16, "dynamic_group_token", "float8e4m3", True),
         (129, 32768, 512, "dynamic_group_token", "float8e4m3", True),
         # Partial last group, e.g. a TP-split MoE intermediate (2304 / 4 = 576).
         (3, 576, 128, "dynamic_group", "float32", False),

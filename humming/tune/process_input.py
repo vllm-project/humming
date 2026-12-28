@@ -106,18 +106,14 @@ def _token_tuning_candidates(problem, device, transform_size: int):
             continue
 
         transform_lanes = transform_size // values_per_thread
+        tile_lanes = problem.tile_size // values_per_thread if problem.quant_mode.has_group_scale else 1
         row_lanes = problem.hidden_size // values_per_thread
-        thread_alignment = max(32, transform_lanes)
+        thread_alignment = max(32, tile_lanes, transform_lanes)
         threads_per_task = round_up(row_lanes, thread_alignment)
 
         if dynamic_scale_mode == "group_token":
             if values_per_thread > 32:
                 continue
-            if not is_pow_of_two(threads_per_task):
-                # Only pad warp-local group reductions, which do not use reduction scratch.
-                if problem.quant_group_size > 32 * values_per_thread:
-                    continue
-                threads_per_task = 1 << (threads_per_task - 1).bit_length()
 
         if not 32 <= threads_per_task <= 1024:
             continue
@@ -511,7 +507,7 @@ def _select_tuning_config(problem, device) -> ProcessInputTuningConfig:
         token_candidates = tuple(_token_tuning_candidates(problem, device, transform_size))
         use_token_partition = dynamic_scale_mode == "token"
         if dynamic_scale_mode == "group_token":
-            use_token_partition = bool(token_candidates) and problem.num_work_rows <= device.sm_count
+            use_token_partition = bool(token_candidates)
 
         if use_token_partition:
             assert token_candidates
