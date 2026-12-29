@@ -513,6 +513,7 @@ def test_stream_k_locks_bound(tail_blocks):
 @pytest.mark.parametrize("a_dtype", [dtypes.bfloat16, dtypes.float8e4m3], ids=["bf16", "fp8"])
 def test_fp32_stream_k_reduction(a_dtype, has_bias):
     """The FP32 reduction is closer to the exact product, repeatable, and stays in its buffer."""
+    skip_if_unsupported(a_dtype=a_dtype)
     has_fp8_inputs = a_dtype == dtypes.float8e4m3
     layer = LayerConfig(
         shape_n=1024,
