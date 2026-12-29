@@ -238,7 +238,7 @@ class DeviceHeuristics:
                 num_ctas_per_sm = 2
 
         if shape_m < compute_bound_min_shape_m:
-            b_block_bits = block_shape_n * block_shape_k * layer_config.b_dtype.num_bits
+            b_block_bits = block_shape_n * block_shape_k * layer_config.weight_storage_bits
             b_load_iters = b_block_bits / 128 / (num_warps * 32 / num_ctas_per_sm)
             if warp_shape_k % (1024 // layer_config.a_dtype.num_bits) == 0 and b_load_iters >= 4:
                 warp_shape_k = warp_shape_k // 2
@@ -256,7 +256,7 @@ class DeviceHeuristics:
         )
         # SM120 and later select MoE M tiles in their own architecture policy.
         has_enough_tiles = num_blocks_n * num_blocks_m * 2 >= num_sms * num_ctas_per_sm
-        has_heavy_weights = layer_config.shape_n >= 4096 and layer_config.b_dtype.num_bits >= 8
+        has_heavy_weights = layer_config.shape_n >= 4096 and layer_config.weight_storage_bits >= 8
         has_heavy_weights &= block_shape_m <= 32
         has_deep_pipeline = max_num_stages >= 4 and block_shape_m >= 64
         prefer_weight_reuse = has_enough_tiles and layer_config.shape_k > 4096
@@ -378,7 +378,7 @@ class DeviceHeuristics:
                 use_stream_k = False
 
         has_small_dense_tile = gemm_type == GemmType.DENSE and block_shape_m * block_shape_n < 16384
-        has_long_wide_weights = layer_config.shape_k > 4096 and layer_config.b_dtype.num_bits >= 7
+        has_long_wide_weights = layer_config.shape_k > 4096 and layer_config.weight_storage_bits >= 7
         keep_full_pipeline = has_small_dense_tile and has_long_wide_weights and max_num_stages == 3
         has_sparse_dense_grid = is_dense_a16 and num_ctas_per_sm == 1 and block_shape_m <= 64
         has_sparse_dense_grid &= num_blocks_m * num_blocks_n * 3 < num_sms * 2

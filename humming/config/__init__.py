@@ -13,6 +13,7 @@ from humming.config.enum import (
     ProcessInputLayoutType,
     ProcessInputQuantizationPhase,
     SmemReuseMode,
+    WeightEncoding,
     WeightScale2Type,
     WeightScaleType,
 )
@@ -32,6 +33,7 @@ __all__ = [
     "InputQuantizationMode",
     "WeightScaleType",
     "WeightScale2Type",
+    "WeightEncoding",
     "GemmType",
     "MmaOpClass",
 ]

@@ -96,7 +96,7 @@ inline void check_tensor_a(const Tensor &tensor, KernelData &kernel_data, int64_
 inline void check_tensor_b(Tensor &tensor, KernelData &kernel_data, int64_t dev) {
   uint32_t weight_shape_n = kernel_data.weight_shape_n;
   uint32_t weight_shape_k = kernel_data.weight_shape_k;
-  uint32_t num_bits = get_dtype_num_bits(kernel_data.b_dtype_id);
+  uint32_t num_bits = kernel_data.weight_storage_bits;
   uint32_t pack_size_k = 256 / get_dtype_num_bits(kernel_data.a_dtype_id);
   if (kernel_data.use_packed_k_layout) pack_size_k = 64;
 
@@ -400,7 +400,7 @@ inline CUtensorMap make_tma_desc_as2(std::optional<Tensor> &tensor_, KernelData 
 inline CUtensorMap make_tma_desc_b(const Tensor &tensor, KernelData &kernel_data, CUcontext context) {
   if (!kernel_data.use_tma_b) return CUtensorMap();
 
-  uint32_t num_bits = get_dtype_num_bits(kernel_data.b_dtype_id);
+  uint32_t num_bits = kernel_data.weight_storage_bits;
   uint32_t block_shape_n = kernel_data.block_shape_n;
   uint32_t block_shape_k = kernel_data.block_shape_k;
 

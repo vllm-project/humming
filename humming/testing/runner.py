@@ -239,6 +239,10 @@ class KernelTestRunner:
         allow_negative_scale = not uses_unsigned_weight_scale
         dtype = config.param_dtype
         tensors = schema.quant_tensor(weight_orig, schema, dtype, allow_negative_scale=allow_negative_scale)
+        if config.weight_encoding_spec:
+            # A random encoded weight keeps the quantized scales; the reference dequantizes its codes.
+            tensors["weight"] = config.weight_encoding_spec.random_weight(shape[:-1], shape_k, self.device)
+            schema = dataclasses.replace(schema, weight_encoding=config.weight_encoding)
         self.weight_ref = schema.dequant_tensors(tensors)
         if config.has_bias:
             bias_shape = (shape_n,) if not config.num_experts else (config.num_experts, shape_n)

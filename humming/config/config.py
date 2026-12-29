@@ -14,11 +14,13 @@ from humming.config.enum import (
     MmaType,
     ProcessInputLayoutType,
     SmemReuseMode,
+    WeightEncoding,
     WeightScale2Type,
     WeightScaleType,
 )
 from humming.config.mma import get_dtype_compatibility_error
 from humming.device import DeviceInfo, current_device
+from humming.encoding import WeightEncodingSpec, get_weight_encoding
 from humming.utils.cubin import is_cubin_patch_enabled
 from humming.utils.math import ceil_div, round_up
 
@@ -56,6 +58,8 @@ class LayerConfig(BaseHummingConfig):
     weight_scale_2_type: WeightScale2Type | None = None
     use_int_weight_scale: bool | None = None
     use_fused_e8m0_scale: bool | None = None
+    # Stored format of the weights, decoded by the kernel into b_dtype codes; see humming.encoding.
+    weight_encoding: WeightEncoding = WeightEncoding.NONE
     has_zero_point: bool = False
     is_fp_zero_point: bool = False
 
@@ -89,6 +93,7 @@ class LayerConfig(BaseHummingConfig):
         "mma_scale_group_size",
         "weight_shape_n",
         "weight_shape_k",
+        "weight_storage_bits",
     )
 
     @property
@@ -105,6 +110,16 @@ class LayerConfig(BaseHummingConfig):
         else:
             alignment = 64 if self.use_packed_k_layout else 512 // self.a_dtype.num_bits
         return round_up(self.shape_k - self.pad_shape_k, alignment)
+
+    @property
+    def weight_encoding_spec(self) -> WeightEncodingSpec | None:
+        return get_weight_encoding(self.weight_encoding)
+
+    @property
+    def weight_storage_bits(self) -> int:
+        """Stored bits per weight: those of the weight encoding, else of b_dtype."""
+        spec = self.weight_encoding_spec
+        return spec.storage_bits if spec else self.b_dtype.num_bits
 
     @property
     def is_umma_supported(self):
@@ -219,7 +234,8 @@ class LayerConfig(BaseHummingConfig):
     @property
     def use_native_dequant(self):
         assert self.sm_version is not None
-        if self.use_raw_weight or self.use_flat_weight or self.sm_version // 10 == 9:
+        has_special_layout = self.use_raw_weight or self.use_flat_weight or self.weight_encoding_spec
+        if has_special_layout or self.sm_version // 10 == 9:
             return False
 
         from humming.jit.runtime import KernelRuntime
@@ -306,6 +322,7 @@ class LayerConfig(BaseHummingConfig):
             self.weight_scale_2_type = WeightScale2Type(self.weight_scale_2_type)
         if self.weight_scale_2_type is None:
             self.weight_scale_2_type = WeightScale2Type.NONE
+        self.weight_encoding = WeightEncoding(self.weight_encoding)
         if self.weight_scale_2_type != WeightScale2Type.NONE:
             has_group_scale = self.weight_scale_type == WeightScaleType.GROUP
             has_channel_and_tensor_scale = (
@@ -452,6 +469,9 @@ class LayerConfig(BaseHummingConfig):
             assert self.a_dtype.num_bits == 8, "use_packed_k_layout requires 8-bit activation"
             assert self.b_dtype.num_bits % 2 == 0, "use_packed_k_layout requires even-bit weight"
 
+        if self.weight_encoding_spec:
+            self.weight_encoding_spec.check(self)
+
         if type(self) is LayerConfig:
             self._config_str = self.to_str()
 
@@ -485,7 +505,7 @@ class LayerConfig(BaseHummingConfig):
 
     @property
     def weight_nbytes(self):
-        nbytes1 = self.weight_shape_n * self.weight_shape_k * self.b_dtype.num_bits // 8
+        nbytes1 = self.weight_shape_n * self.weight_shape_k * self.weight_storage_bits // 8
         num_groups = self.shape_k / (self.weight_scale_group_size or self.shape_k)
         assert self.bs_dtype is not None
         nbytes2 = self.shape_n * num_groups * self.bs_dtype.num_bits // 8

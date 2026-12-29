@@ -108,7 +108,7 @@ print("\nReference Output:")
 print(inputs.matmul(weight.T))
 ```
 
-See [docs/config.md](docs/config.md) for the layer, compute, and tuning configuration reference.
+See [docs/config.md](docs/config.md) for the layer, compute, and tuning configuration reference, and [docs/weight_encoding.md](docs/weight_encoding.md) for encoded weight formats such as PRQ.
 
 
 ## Acknowledgement
