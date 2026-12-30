@@ -510,8 +510,12 @@ def test_stream_k_locks_bound(tail_blocks):
 
 
 @pytest.mark.parametrize("has_bias", [False, True], ids=["plain", "bias"])
-@pytest.mark.parametrize("a_dtype", [dtypes.bfloat16, dtypes.float8e4m3], ids=["bf16", "fp8"])
-def test_fp32_stream_k_reduction(a_dtype, has_bias):
+@pytest.mark.parametrize(
+    "a_dtype,input_group_size",
+    [(dtypes.bfloat16, 0), (dtypes.float8e4m3, 128), (dtypes.float8e4m3, 32)],
+    ids=["bf16", "fp8", "fp8-group32"],
+)
+def test_fp32_stream_k_reduction(a_dtype, input_group_size, has_bias):
     """The FP32 reduction is closer to the exact product, repeatable, and stays in its buffer."""
     skip_if_unsupported(a_dtype=a_dtype)
     has_fp8_inputs = a_dtype == dtypes.float8e4m3
@@ -523,7 +527,7 @@ def test_fp32_stream_k_reduction(a_dtype, has_bias):
         c_dtype=dtypes.bfloat16,
         bs_dtype=dtypes.float8e8m0,
         weight_scale_group_size=32,
-        input_scale_group_size=128 if has_fp8_inputs else 0,
+        input_scale_group_size=input_group_size,
         input_quant_mode="dynamic_group" if has_fp8_inputs else None,
         has_bias=has_bias,
     )
@@ -546,7 +550,11 @@ def test_fp32_stream_k_reduction(a_dtype, has_bias):
     inputs_ref = inputs.double()
     if has_fp8_inputs:
         inputs, input_scale, _ = may_process_input(layer, inputs=inputs)
-        inputs_ref = inputs.double() * input_scale.double().repeat_interleave(128, dim=1)
+        group_scale = input_scale
+        if input_scale.dtype == torch.int32:
+            # MXMMA takes four UE8M0 scales per word.
+            group_scale = input_scale.view(torch.uint8).view(torch.float8_e8m0fnu)
+        inputs_ref = inputs.double() * group_scale.double().repeat_interleave(input_group_size, dim=1)
     # The product is rounded before the bias is added, as in a tile without Stream-K.
     rounded_reference = (inputs_ref @ runner.weight_ref.double().T).to(torch.bfloat16)
     if has_bias:
