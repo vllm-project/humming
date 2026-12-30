@@ -65,7 +65,7 @@ conflicts = [
 
 [tool.setuptools_scm]
 fallback_version = "0.0.0"
-version_scheme = "post-release"
+version_scheme = "guess-next-dev"
 local_scheme = "node-and-date"
 version_file = "humming/_version.py"
 

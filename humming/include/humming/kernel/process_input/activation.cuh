@@ -106,11 +106,11 @@ class InputActivation {
 public:
   static constexpr ActivationType kType = Activation::kType;
   static constexpr bool kBinary = kType == ActivationType::BinarySplit || kType == ActivationType::BinaryInterleaved;
-  static constexpr uint32_t kInputElementsPerRow = kBinary ? kHiddenSize * 2 : kHiddenSize;
 
   template <class SourceType>
-  CUDA_INLINE static void load(float *values, const SourceType *input, uint64_t input_row, uint32_t column) {
-    const SourceType *row = input + input_row * kInputElementsPerRow;
+  CUDA_INLINE static void load(
+      float *values, const SourceType *input, uint64_t input_row, uint64_t input_row_stride, uint32_t column) {
+    const SourceType *row = input + input_row * input_row_stride;
     if constexpr (!kBinary) {
       load_values<SourceType, kValuesPerThread>(values, row + column);
       if constexpr (kType == ActivationType::Unary) {

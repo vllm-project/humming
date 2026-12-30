@@ -76,6 +76,7 @@ def _prepare_process_input_op(
     zero_invalid: bool = False,
     use_m_major_input_scale: bool = False,
     use_pdl: bool = False,
+    allocate: bool = True,
 ) -> tuple[torch.Tensor, torch.Tensor | None, torch.Tensor | None, torch.Tensor | None]:
     assert inputs.ndim == 2, "process_input requires 2D inputs"
     is_scatter_layout = layout == ProcessInputLayoutType.Scatter
@@ -132,7 +133,7 @@ def _prepare_process_input_op(
             num_output_rows = outputs.size(0)
 
     allocated_outputs = None
-    if outputs is None:
+    if allocate and outputs is None:
         allocated_outputs = torch.empty(
             (num_output_rows, config.output_row_size),
             dtype=config.output_torch_dtype,
@@ -140,7 +141,7 @@ def _prepare_process_input_op(
         )
 
     allocated_group_scales = None
-    if config.quant_mode.has_group_scale and group_scales is None:
+    if allocate and config.quant_mode.has_group_scale and group_scales is None:
         allocated_group_scales = torch.empty(
             config.get_group_scale_shape(num_output_rows),
             dtype=config.group_scale_torch_dtype,
@@ -148,7 +149,7 @@ def _prepare_process_input_op(
         )
 
     allocated_token_scales = None
-    if config.quant_mode.has_token_scale and token_scales is None:
+    if allocate and config.quant_mode.has_token_scale and token_scales is None:
         token_scale_storage = torch.empty(
             round_up(num_output_rows, 4),
             dtype=torch.float32,
@@ -227,6 +228,11 @@ def process_input(
     prepare_process_input = _prepare_process_input_op
     if torch.compiler.is_compiling() or isinstance(inputs, FakeTensor):
         prepare_process_input = torch.ops.humming.prepare_process_input
+    elif outputs is None and group_scales is None and token_scales is None:
+        configs = prepare_process_input(inputs, allocate=False, **options)[0]
+        return torch.ops.humming.launch_process_input.alloc(
+            configs, inputs, expert_tokens, scatter_idx, num_valid_tokens
+        )
 
     prepared_tensors = prepare_process_input(inputs, outputs, group_scales, token_scales, **options)
     configs, allocated_outputs, allocated_group_scales, allocated_token_scales = prepared_tensors

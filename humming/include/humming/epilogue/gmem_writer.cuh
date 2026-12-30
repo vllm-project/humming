@@ -148,14 +148,14 @@ public:
         uint32_t output_column = col_offset + first_column + column;
         if constexpr (kUseTma3d) {
           if (!kUseStreamK || slice_count == 1 || slice_id == 0)
-            tma_store_3d(ctx.smem.reduce + smem_offset, tensor_map_ptr, 0, row_offset + first_row, output_column / 64);
+            tma_store_3d(ctx.smem.reduce.data + smem_offset, tensor_map_ptr, 0, row_offset + first_row, output_column / 64);
           else
-            tma_reduce_add_3d(ctx.smem.reduce + smem_offset, tensor_map_ptr, 0, row_offset + first_row, output_column / 64);
+            tma_reduce_add_3d(ctx.smem.reduce.data + smem_offset, tensor_map_ptr, 0, row_offset + first_row, output_column / 64);
         } else {
           if (!kUseStreamK || slice_count == 1 || slice_id == 0)
-            tma_store_2d(ctx.smem.reduce + smem_offset, tensor_map_ptr, output_column, row_offset + first_row);
+            tma_store_2d(ctx.smem.reduce.data + smem_offset, tensor_map_ptr, output_column, row_offset + first_row);
           else
-            tma_reduce_add_2d(ctx.smem.reduce + smem_offset, tensor_map_ptr, output_column, row_offset + first_row);
+            tma_reduce_add_2d(ctx.smem.reduce.data + smem_offset, tensor_map_ptr, output_column, row_offset + first_row);
         }
       }
       tma_commit_store_group();
@@ -171,7 +171,7 @@ public:
       uint32_t buffer_offset = 0, uint32_t valid_rows = kRows) {
     constexpr uint32_t total_write_int4s = kRows * kColumns / 8;
     constexpr uint32_t iters = CEIL_DIV(total_write_int4s, kWriterThreads);
-    uint32_t smem_base = offsetof(SharedStorage, reduce) / 128 % 8;
+    uint32_t smem_base = offsetof(SharedStorage, reduce.data) / 128 % 8;
     uint32_t writer_thread = ctx.math_thread_id();
     if constexpr (kWriterThreads != kNumMathThreads) writer_thread %= kWriterThreads;
 
@@ -193,7 +193,7 @@ public:
         bool valid_column = (ProblemShape::N - PadShape::N) % kClusterShapeN == 0 || col_offset + gmem_col * 8 < ProblemShape::N - PadShape::N;
         if (!valid_row || !valid_column) continue;
 
-        int4 val = ctx.smem.reduce[smem_offset];
+        int4 val = ctx.smem.reduce.data[smem_offset];
         uint32_t gmem_offset = gmem_row * ((ProblemShape::N - PadShape::N) / 8) + gmem_col;
         if (!kUseStreamK || slice_count == 1 || slice_id == 0) {
           gmem_ptr[gmem_offset] = val;
@@ -217,9 +217,9 @@ public:
           uint32_t column = (col_offset + first_column) / 64;
           uint32_t row = row_offset + first_row;
           if (!kUseStreamK || slice_count == 1 || slice_id == 0)
-            tma_store_3d(ctx.smem.reduce + smem_offset, tensor_map_ptr, 0, row, column);
+            tma_store_3d(ctx.smem.reduce.data + smem_offset, tensor_map_ptr, 0, row, column);
           else
-            tma_reduce_add_3d(ctx.smem.reduce + smem_offset, tensor_map_ptr, 0, row, column);
+            tma_reduce_add_3d(ctx.smem.reduce.data + smem_offset, tensor_map_ptr, 0, row, column);
           tma_commit_store_group();
         }
       } else {
@@ -238,9 +238,9 @@ public:
   CUDA_INLINE
   void write_tma_tile(uint32_t slice_id, uint32_t slice_count, uint32_t smem_offset, uint32_t column, uint32_t row) {
     if (!kUseStreamK || slice_count == 1 || slice_id == 0)
-      tma_store_2d(ctx.smem.reduce + smem_offset, tensor_map_ptr, column, row);
+      tma_store_2d(ctx.smem.reduce.data + smem_offset, tensor_map_ptr, column, row);
     else
-      tma_reduce_add_2d(ctx.smem.reduce + smem_offset, tensor_map_ptr, column, row);
+      tma_reduce_add_2d(ctx.smem.reduce.data + smem_offset, tensor_map_ptr, column, row);
     tma_commit_store_group();
   }
 

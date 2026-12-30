@@ -20,9 +20,11 @@ class DeviceInfo:
     __slots__ = ("_index", "_value")
     _index: int
     _value: Any
-    _instances: ClassVar[dict[int, "DeviceInfo"]] = {}
+    _instances: ClassVar[dict[int | torch.device, "DeviceInfo"]] = {}
 
     def __new__(cls, index: int | torch.device | None = None) -> "DeviceInfo":
+        if (instance := cls._instances.get(index)) is not None:
+            return instance
         if isinstance(index, torch.device) and index.type != "cuda":
             raise ValueError(f"expected a CUDA device, got {index}")
         if index == -1:
@@ -33,13 +35,17 @@ class DeviceInfo:
 
         # Share one instance per device: torch.compile cannot trace the
         # extension constructor, but can read an existing instance.
-        index = get_device_index(index)
-        if index not in cls._instances:
+        device_index = get_device_index(index)
+        if device_index not in cls._instances:
             instance = super().__new__(cls)
-            instance._index = index
-            instance._value = _get_device_info_extension()._DeviceInfo(index)
+            instance._index = device_index
+            instance._value = _get_device_info_extension()._DeviceInfo(device_index)
+            cls._instances[device_index] = instance
+        instance = cls._instances[device_index]
+        # Also key explicit devices as passed, so repeat lookups skip index resolution.
+        if isinstance(index, torch.device) and index.index is not None:
             cls._instances[index] = instance
-        return cls._instances[index]
+        return instance
 
     def _get_value(self) -> Any:
         if self._value is None:

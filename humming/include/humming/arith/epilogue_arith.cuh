@@ -36,8 +36,13 @@ private:
   static constexpr bool kIsGroupOrBlockWeightScale = kIsGroupWeightScale || kIsBlockWeightScale;
   static constexpr bool kHasChannelWeightScale = Ctx::kHasChannelWeightScale;
   static constexpr bool kHasTensorWeightScale = Ctx::kHasTensorWeightScale;
-  static constexpr bool kUseNativeChannelScale = Ctx::kUseUmma && ElementA::kBits <= 8 && kHasChannelWeightScale;
   static constexpr bool kHasZeroPoint = Ctx::kHasZeroPoint;
+  // An unscaled f32 dot product can exceed FP16's range even when the scaled
+  // output is representable, so apply channel scales before narrowing.
+  static constexpr bool kApplyChannelScaleOnF32 =
+      kHasChannelWeightScale && !kIsF16Accum && std::is_same<ElementC, Float16>::value;
+  static constexpr bool kUseNativeChannelScale =
+      Ctx::kUseUmma && kHasChannelWeightScale && (ElementA::kBits <= 8 || kApplyChannelScaleOnF32);
   static constexpr bool kUseNativeDequantB =
       Ctx::kUseNativeDequant && kUseNativeWeightDequant<ElementQB, ElementB>;
   static constexpr bool kUseNativeDequantBS =
@@ -57,7 +62,7 @@ private:
 
 public:
   static constexpr bool kNeedsPackedOutputTransform =
-      (kExpOffset.x != 0 && !kHasTensorWeightScale) ||
+      (kExpOffset.x != 0 && !kHasTensorWeightScale && !kApplyChannelScaleOnF32) ||
       (kHasChannelWeightScale && !kUseNativeChannelScale) || kHasBias;
 
   CUDA_INLINE void apply_native_f32_output_scale(float &first, float &second, uint32_t row_group, uint32_t column_group) {
@@ -90,6 +95,8 @@ public:
       uint32_t packed_scale = __shfl_sync(0xffffffff, scales[column_group], channel / 2);
       float2 pair = this->num22float2(*reinterpret_cast<scalar_t2 *>(&packed_scale));
       float scale = channel % 2 == 0 ? pair.x : pair.y;
+      if constexpr (kApplyChannelScaleOnF32 && kExpOffset.x && !kHasTensorWeightScale)
+        scale *= prepare_exp_scale_factor<float, kExpOffset.x>();
       first *= scale;
       second *= scale;
     }
@@ -148,6 +155,18 @@ public:
       regs.x = regs.x * gs_f32;
       regs.y = regs.y * gs_f32;
     }
+    if constexpr (kApplyChannelScaleOnF32) {
+      may_process_on_smem_write(row, col);
+      const uint32_t *bs_regs = ElementBS::kBits == 8 ? dq_bs : bs;
+      const scalar_t2 *cs_half2 = reinterpret_cast<const scalar_t2 *>(kIsChannelWeightScale2 ? bs2 : bs_regs);
+      float2 scale = this->num22float2(cs_half2[col]);
+      if constexpr (kExpOffset.x && !kHasTensorWeightScale) {
+        scale.x *= prepare_exp_scale_factor<float, kExpOffset.x>();
+        scale.y *= prepare_exp_scale_factor<float, kExpOffset.x>();
+      }
+      regs.x = regs.x * scale.x;
+      regs.y = regs.y * scale.y;
+    }
   };
 
   CUDA_INLINE
@@ -196,7 +215,7 @@ public:
     may_process_on_smem_write(row, col);
 
     auto apply_exp_offset = [&]() {
-      if constexpr (!kHasTensorWeightScale) apply_packed_output_exp_offset(regs);
+      if constexpr (!kHasTensorWeightScale && !kApplyChannelScaleOnF32) apply_packed_output_exp_offset(regs);
     };
 
     if constexpr (!kIsF16Accum) apply_exp_offset();
@@ -214,9 +233,10 @@ public:
       regs_half2[0] = mul_f162(regs_half2[0], gs_half2[0]);
     }
 
-    if constexpr (kHasChannelWeightScale && !kUseNativeChannelScale && kHasBias && !kIsF16Accum) {
+    constexpr bool kApplyChannelScale = kHasChannelWeightScale && !kUseNativeChannelScale && !kApplyChannelScaleOnF32;
+    if constexpr (kApplyChannelScale && kHasBias && !kIsF16Accum) {
       regs_half2[0] = fma_f162(regs_half2[0], cs_half2[col], bias_half2[col]);
-    } else if constexpr (kHasChannelWeightScale && !kUseNativeChannelScale) {
+    } else if constexpr (kApplyChannelScale) {
       regs_half2[0] = mul_f162(regs_half2[0], cs_half2[col]);
     } else if constexpr (kHasBias && !kIsF16Accum) {
       regs_half2[0] = add_f162(regs_half2[0], bias_half2[col]);

@@ -14,6 +14,7 @@ from humming.config.mma import (
 )
 from humming.device import current_device
 from humming.schema.base import BaseInputSchema, BaseWeightSchema
+from humming.utils.math import ceil_div
 from humming.utils.weight import decode_e5m3_scale, dequantize_weight, quantize_weight
 
 
@@ -119,7 +120,7 @@ class HummingWeightSchema(BaseWeightSchema):
 
         if self.weight_scale_type == WeightScaleType.GROUP:
             tensor_meta["weight_scale"] = {
-                "shape": (shape_n, shape_k // group_size),
+                "shape": (shape_n, ceil_div(shape_k, group_size)),
                 "dtype": scale_torch_dtype,
                 "extra_attrs": {"input_dim": 1, "output_dim": 0, "scale_type": "group"},
             }
@@ -132,7 +133,7 @@ class HummingWeightSchema(BaseWeightSchema):
         elif self.weight_scale_type == WeightScaleType.BLOCK:
             group_size_n = self.weight_scale_group_size_n
             tensor_meta["weight_scale"] = {
-                "shape": (shape_n // group_size_n, shape_k // group_size),
+                "shape": (ceil_div(shape_n, group_size_n), ceil_div(shape_k, group_size)),
                 "dtype": torch.float32,
                 "extra_attrs": {"input_dim": 1, "output_dim": 0, "scale_type": "block"},
             }
@@ -145,7 +146,7 @@ class HummingWeightSchema(BaseWeightSchema):
 
         if self.has_zero_point and not self.is_fp_zero_point:
             tensor_meta["zero_point"] = {
-                "shape": (shape_n * num_bits // 32, shape_k // group_size),
+                "shape": (ceil_div(shape_n * num_bits, 32), ceil_div(shape_k, group_size)),
                 "dtype": torch.int32,
                 "extra_attrs": {
                     "input_dim": 1,
@@ -159,7 +160,7 @@ class HummingWeightSchema(BaseWeightSchema):
 
         if self.has_zero_point and self.is_fp_zero_point:
             tensor_meta["zero_point"] = {
-                "shape": (shape_n, shape_k // group_size),
+                "shape": (shape_n, ceil_div(shape_k, group_size)),
                 "dtype": param_dtype,
                 "extra_attrs": {"input_dim": 1, "output_dim": 0},
             }

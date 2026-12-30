@@ -4,11 +4,14 @@ import math
 import numpy as np
 
 from humming import dtypes
-from humming.config import GemmType, LayerConfig
+from humming.config import GemmType, LayerConfig, TuningConfig
+from humming.config.mma import get_register_budget_error
 from humming.device import current_device
 from humming.tune.raster import get_moe_raster_group_m
 from humming.utils.math import round_up
 from humming.utils.smem import estimate_smem_size_layer
+
+_TUNING_CONFIG_FIELDS = frozenset(TuningConfig.__dataclass_fields__)
 
 
 def _estimate_compute_bound_threshold(layer_config: LayerConfig, use_f16_accum: bool) -> float:
@@ -157,11 +160,14 @@ class DeviceHeuristics:
         while num_blocks_n * num_blocks_m < min_grid_blocks:
             prefer_m_split = shape_m > block_shape_m >= block_shape_n and num_blocks_m < num_blocks_n
             fitted_block_m = cls._fit_dense_block_m_to_grid(
-                (block_shape_m, block_shape_n),
+                (block_shape_m, block_shape_n, block_shape_k),
+                (warp_shape_m, warp_shape_n, warp_shape_k),
                 layer_config,
                 shape_m,
                 gemm_type,
                 num_ctas_per_sm,
+                use_f16_accum=use_f16_accum,
+                use_batch_invariant=use_batch_invariant,
             )
             if prefer_m_split and fitted_block_m != block_shape_m:
                 break
@@ -239,11 +245,14 @@ class DeviceHeuristics:
                 block_shape_k = block_shape_k // 2
 
         fitted_block_m = cls._fit_dense_block_m_to_grid(
-            (block_shape_m, block_shape_n),
+            (block_shape_m, block_shape_n, block_shape_k),
+            (warp_shape_m, warp_shape_n, warp_shape_k),
             layer_config,
             shape_m,
             gemm_type,
             num_ctas_per_sm,
+            use_f16_accum=use_f16_accum,
+            use_batch_invariant=use_batch_invariant,
         )
         # SM120 and later select MoE M tiles in their own architecture policy.
         has_enough_tiles = num_blocks_n * num_blocks_m * 2 >= num_sms * num_ctas_per_sm
@@ -260,28 +269,21 @@ class DeviceHeuristics:
 
         use_dense_output_grid = False
         if fitted_block_m != block_shape_m:
-            fitted_warp_shape_n = warp_shape_n
-            if layer_config.a_dtype.num_bits == 16:
-                fitted_warp_shape_n = min(warp_shape_n, 32)
-            num_warps_n = block_shape_n // fitted_warp_shape_n
-            num_warps_m = 2 if fitted_block_m > 32 and fitted_block_m % 32 == 0 else 1
-            target_k_warps = max(1, 4 // (num_warps_m * num_warps_n))
-            min_warp_shape_k = 1024 // layer_config.a_dtype.num_bits
-            if layer_config.a_dtype.num_bits == 16:
-                min_warp_shape_k = min(min_warp_shape_k, warp_shape_k)
-            fitted_warp_shape_k = min(
-                block_shape_k,
-                max(min_warp_shape_k, block_shape_k // target_k_warps),
+            # Re-check after the sm<120 MoE clamp above, which may alter fitted_block_m.
+            fitted_warp_shape = cls._fit_dense_warp_shape(
+                layer_config,
+                (fitted_block_m, block_shape_n, block_shape_k),
+                (warp_shape_m, warp_shape_n, warp_shape_k),
+                num_ctas_per_sm,
+                use_f16_accum=use_f16_accum,
+                use_batch_invariant=use_batch_invariant,
             )
-            num_warps_k = block_shape_k // fitted_warp_shape_k
-            if num_warps_m * num_warps_n * num_warps_k < 4:
+            if fitted_warp_shape is None:
                 fitted_block_m = block_shape_m
             else:
                 block_shape_m = fitted_block_m
                 num_blocks_m = cls.estimate_num_blocks_m(layer_config, shape_m, block_shape_m)
-                warp_shape_m = block_shape_m // num_warps_m
-                warp_shape_n = fitted_warp_shape_n
-                warp_shape_k = fitted_warp_shape_k
+                warp_shape_m, warp_shape_n, warp_shape_k = fitted_warp_shape
                 min_grid_blocks = math.ceil(num_sms * num_ctas_per_sm / 2)
                 has_long_a16_k = layer_config.a_dtype.num_bits == 16 and layer_config.shape_k > 4096
                 use_dense_output_grid = gemm_type == GemmType.DENSE and cls.sm_version >= 120
@@ -483,15 +485,80 @@ class DeviceHeuristics:
         return round_up(shape_m, step)
 
     @classmethod
+    def _get_register_budget_error(cls, layer_config: LayerConfig, config: dict, **overrides) -> str | None:
+        merged = config | overrides if overrides else config
+        tuning_config = TuningConfig(**{k: v for k, v in merged.items() if k in _TUNING_CONFIG_FIELDS})
+        return get_register_budget_error(
+            layer_config,
+            tuning_config,
+            use_f16_accum=merged.get("use_f16_accum", False),
+        )
+
+    @classmethod
+    def _prefers_warp_spec(
+        cls,
+        layer_config: LayerConfig,
+        use_f16_accum: bool,
+        use_batch_invariant: bool,
+    ) -> bool:
+        return False
+
+    @classmethod
+    def _fit_dense_warp_shape(
+        cls,
+        layer_config: LayerConfig,
+        block_shape: tuple[int, int, int],
+        warp_shape: tuple[int, int, int],
+        num_ctas_per_sm: int,
+        use_f16_accum: bool = False,
+        use_batch_invariant: bool = False,
+    ) -> tuple[int, int, int] | None:
+        fitted_block_m, block_shape_n, block_shape_k = block_shape
+        _, warp_shape_n, warp_shape_k = warp_shape
+        fitted_warp_shape_n = warp_shape_n
+        if layer_config.a_dtype.num_bits == 16:
+            fitted_warp_shape_n = min(warp_shape_n, 32)
+        num_warps_n = block_shape_n // fitted_warp_shape_n
+        num_warps_m = 2 if fitted_block_m > 32 and fitted_block_m % 32 == 0 else 1
+        target_k_warps = max(1, 4 // (num_warps_m * num_warps_n))
+        min_warp_shape_k = 1024 // layer_config.a_dtype.num_bits
+        if layer_config.a_dtype.num_bits == 16:
+            min_warp_shape_k = min(min_warp_shape_k, warp_shape_k)
+        fitted_warp_shape_k = min(
+            block_shape_k,
+            max(min_warp_shape_k, block_shape_k // target_k_warps),
+        )
+        num_warps = num_warps_m * num_warps_n * (block_shape_k // fitted_warp_shape_k)
+        if num_warps < 4:
+            return None
+        fitted_warp_shape = (fitted_block_m // num_warps_m, fitted_warp_shape_n, fitted_warp_shape_k)
+        use_warp_spec = (
+            cls._prefers_warp_spec(layer_config, use_f16_accum, use_batch_invariant) and num_warps % 4 == 0
+        )
+        candidate = {
+            "block_shape": block_shape,
+            "warp_shape": fitted_warp_shape,
+            "num_ctas_per_sm": num_ctas_per_sm,
+            "use_warp_spec": use_warp_spec,
+            "use_f16_accum": use_f16_accum,
+        }
+        if cls._get_register_budget_error(layer_config, candidate):
+            return None
+        return fitted_warp_shape
+
+    @classmethod
     def _fit_dense_block_m_to_grid(
         cls,
-        block_shape: tuple[int, int],
+        block_shape: tuple[int, int, int],
+        warp_shape: tuple[int, int, int],
         layer_config: LayerConfig,
         shape_m: int,
         gemm_type: GemmType,
         num_ctas_per_sm: int,
+        use_f16_accum: bool = False,
+        use_batch_invariant: bool = False,
     ) -> int:
-        block_m, block_n = block_shape
+        block_m, block_n, block_k = block_shape
         is_dense_a16 = gemm_type == GemmType.DENSE and layer_config.a_dtype.num_bits == 16
         if not is_dense_a16 or block_m <= 16 or shape_m <= block_m <= 32:
             return block_m
@@ -511,6 +578,15 @@ class DeviceHeuristics:
             for candidate in range(16, block_m, 16)
             if num_blocks_n * math.ceil(shape_m / candidate) >= target_blocks
             and math.ceil(shape_m / candidate) <= max_blocks_m
+            and cls._fit_dense_warp_shape(
+                layer_config,
+                (candidate, block_n, block_k),
+                warp_shape,
+                num_ctas_per_sm,
+                use_f16_accum=use_f16_accum,
+                use_batch_invariant=use_batch_invariant,
+            )
+            is not None
         ]
         return min(
             candidates,

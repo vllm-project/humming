@@ -487,7 +487,9 @@ class KernelTestRunner:
         return ops.launch_kernel(
             configs=kernel_config,
             outputs=outputs,
-            locks=torch.zeros((2048,), dtype=torch.int32, device=inputs.device),
+            locks=torch.zeros(
+                (ops.get_stream_k_locks_numel(inputs.device),), dtype=torch.int32, device=inputs.device
+            ),
             top_k=self.test_case.top_k,
             **launch_tensors,
             **self.kernel_tensors,

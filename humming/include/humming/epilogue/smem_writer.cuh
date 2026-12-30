@@ -117,8 +117,8 @@ public:
     if (ctx.k_warp_id() != 0) return;
 
     auto &regs = *reinterpret_cast<CRegistersArrayType *>(regs_ptr);
-    scalar_t2 *smem_half2_ptr = reinterpret_cast<scalar_t2 *>(ctx.smem.reduce);
-    uint32_t smem = offsetof(SharedStorage, reduce) / 128 % 8;
+    scalar_t2 *smem_half2_ptr = reinterpret_cast<scalar_t2 *>(ctx.smem.reduce.data);
+    uint32_t smem = offsetof(SharedStorage, reduce.data) / 128 % 8;
     using PackTypeC = std::conditional_t<
         sizeof(ValTypeC) == 2, scalar_t2,
         std::conditional_t<kIsIntAccum, int2, float2>>;
@@ -240,8 +240,8 @@ public:
     uint32_t n_partition = ctx.math_group;
     uint32_t column = n_partition * 128 + warp * 32 + (lane / 8) * 8;
     uint32_t row_in_matrix = Ctx::kUmmaCtaGroupSize == 2 ? lane % 8 : (lane % 8) / 2 + (lane % 2) * 4;
-    uint32_t smem_base = offsetof(SharedStorage, reduce) / 128 % 8;
-    uint32_t output_base = cast_smem_ptr_to_uint(ctx.smem.reduce);
+    uint32_t smem_base = offsetof(SharedStorage, reduce.data) / 128 % 8;
+    uint32_t output_base = cast_smem_ptr_to_uint(ctx.smem.reduce.data);
     uint32_t chunk_step = 0;
 
     PRAGMA_UNROLL
@@ -338,7 +338,7 @@ private:
     uint32_t n_partition = ctx.math_group;
     uint32_t warp = ctx.math_thread_id() / 32;
     uint32_t lane = ctx.lane_id();
-    uint32_t smem_base = offsetof(SharedStorage, reduce) / 128 % 8;
+    uint32_t smem_base = offsetof(SharedStorage, reduce.data) / 128 % 8;
 
     __syncwarp();
     for (uint32_t row = lane / 4; row < rows; row += 8) {
@@ -348,7 +348,7 @@ private:
         uint32_t column = n_partition * 128 + warp * 32 + pair * 8;
         uint32_t swizzled_chunk = (column % 64 / 8) ^ ((row + smem_base) % 8);
         uint32_t offset = buffer_offset + (row + storage_rows * (column / 64)) * 8 + swizzled_chunk;
-        uint32_t *pairs = reinterpret_cast<uint32_t *>(&ctx.smem.reduce[offset]);
+        uint32_t *pairs = reinterpret_cast<uint32_t *>(&ctx.smem.reduce.data[offset]);
         uint32_t value = pairs[lane % 4];
         arith.may_apply_on_smem_write(value, (first_row + row) / 8, pair);
         pairs[lane % 4] = value;

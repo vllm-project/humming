@@ -99,11 +99,12 @@ extern "C" __constant__ uint32_t SMEM_SIZE = sizeof(SharedStorageType);
 extern "C" __constant__ uint32_t OUTPUT_TILE_ROWS = SharedStorageType::kOutputTileRows;
 extern "C" __constant__ uint32_t OUTPUT_TILE_COLUMNS = SharedStorageType::kOutputTileColumns;
 extern "C" __constant__ uint32_t NUM_STREAM_K_LOCKS_PER_TILE = SharedStorageType::kNumStreamKLocksPerTile;
+extern "C" __constant__ uint32_t STREAM_K_MERGE_DIVISOR = stream_k_merge_divisor(LayerConfig::kSmVersion, TuningConfig::kUseTmaC);
 extern "C" __constant__ uint32_t SMEM_SIZE_A = 
     SharedStorageType::kNumStages * SharedStorageType::kStageSizeA * sizeof(int4);
 extern "C" __constant__ uint32_t SMEM_SIZE_B = 
     SharedStorageType::kNumStages * SharedStorageType::kStageSizeB * sizeof(int4);
-extern "C" __constant__ uint32_t SMEM_SIZE_REDUCE = sizeof(SharedStorageType::reduce);
+extern "C" __constant__ uint32_t SMEM_SIZE_REDUCE = sizeof(SharedStorageType::ReduceStorage::data);
 
 extern "C" __constant__ uint32_t PROBLEM_SHAPE_N = {{problem_shape[1]}};
 extern "C" __constant__ uint32_t PROBLEM_SHAPE_K = {{problem_shape[2]}};

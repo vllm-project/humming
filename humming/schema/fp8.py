@@ -5,8 +5,9 @@ import torch
 
 from humming import dtypes
 from humming.config import InputQuantizationMode, WeightScaleType
-from humming.schema.base import BaseInputSchema, BaseWeightSchema
+from humming.schema.base import BaseInputSchema, BaseWeightSchema, expand_block_scale_rows
 from humming.schema.humming import HummingInputSchema, HummingWeightSchema
+from humming.utils.math import ceil_div
 
 
 @dataclasses.dataclass(kw_only=True)
@@ -38,7 +39,10 @@ class Fp8WeightSchema(BaseWeightSchema):
 
         if self.weight_block_size is not None:
             scale_block_shape_n, scale_block_shape_k = self.weight_block_size
-            scale_shape = (shape_n // scale_block_shape_n, shape_k // scale_block_shape_k)
+            scale_shape = (
+                ceil_div(shape_n, scale_block_shape_n),
+                ceil_div(shape_k, scale_block_shape_k),
+            )
             tensor_meta[self.weight_scale_key] = {
                 "shape": scale_shape,
                 "dtype": torch.float32,
@@ -108,11 +112,8 @@ class Fp8WeightSchema(BaseWeightSchema):
         if self.weight_block_size is None:
             schema = self.to_humming_schema(param_dtype)
         else:
-            shape_n = sum(shape_n_stacks)
-            scale_block_shape_n = self.weight_block_size[0]
-            weight_scale = weight_scale.repeat_interleave(scale_block_shape_n, -2)
-            weight_scale = weight_scale[..., :shape_n, :]
-            weight_scale = weight_scale.to(param_dtype).contiguous()
+            weight_scale = expand_block_scale_rows(weight_scale, self.weight_block_size[0], shape_n_stacks)
+            weight_scale = weight_scale.to(param_dtype)
 
         output_tensors = {"weight": weight, "weight_scale": weight_scale}
 

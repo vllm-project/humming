@@ -8,6 +8,7 @@ from humming.config import ComputeConfig, GemmType, LayerConfig
 from humming.config.mma import get_default_mma_type
 from humming.device import current_device
 from humming.kernel.humming import HummingKernel
+from humming.layer import HummingLayer
 from humming.testing import (
     KernelTestCase,
     KernelTestRunner,
@@ -849,3 +850,36 @@ def test_indexed_pdl_waits_for_routing_metadata(use_warp_spec):
         graph.replay()
     torch.cuda.synchronize()
     runner._assert_close(outputs, reference, use_stream_k=tuning.get("use_stream_k", False))
+
+
+@pytest.mark.parametrize("shape_n", [128, 500])
+def test_layer_unaligned_outputs_and_empty_batch(shape_n):
+    torch.manual_seed(2026)
+    num_experts = 4
+    layer = HummingLayer(
+        shape_n=shape_n,
+        shape_k=256,
+        num_experts=num_experts,
+        weight_config={"quant_method": "humming", "dtype": "uint4", "group_size": 128},
+        pad_n_to_multiple=256,
+        torch_dtype=torch.bfloat16,
+    ).cuda()
+    weight = torch.randn(num_experts, shape_n, 256, device="cuda", dtype=torch.bfloat16) / 16
+    layer.load_from_unquantized(weight)
+    reference_weight = layer.weight_schema.dequant_tensors(dict(layer.state_dict())).float()
+    layer.transform()
+
+    # Expert 2 has no tokens.
+    token_counts = torch.tensor([3, 64, 0, 33], device="cuda")
+    inputs = torch.randn(100, 256, device="cuda", dtype=torch.bfloat16)
+    expert_ids = torch.arange(num_experts, device="cuda").repeat_interleave(token_counts)
+    expected = torch.einsum("mk,mnk->mn", inputs.float(), reference_weight[expert_ids])
+    expert_layout = torch.nn.functional.pad(token_counts.cumsum(0), (1, 0))
+    compute_config = {"gemm_type": "grouped_contiguous"}
+    outputs = layer(inputs, expert_layout=expert_layout, compute_config=compute_config)
+    torch.testing.assert_close(outputs.float(), expected, rtol=0.02, atol=0.1)
+
+    empty_outputs = layer(
+        inputs[:0], expert_layout=torch.zeros_like(expert_layout), compute_config=compute_config
+    )
+    assert empty_outputs.shape == (0, shape_n)
