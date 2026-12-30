@@ -106,7 +106,7 @@ class BitnetWeightSchema(BaseWeightSchema):
             1 / weight_scale,
             shape_n_stacks=shape_n_stacks,
             shape_k_stacks=shape_k_stacks,
-            num_experts=num_experts,
+            num_experts=num_experts or None,
             force_repeat=True,
         ).to(param_dtype)
 
