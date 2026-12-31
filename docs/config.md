@@ -167,6 +167,16 @@ Fuses E8M0 group scales into FP4-to-FP8/INT8 weight conversion and extracts a se
 
 Usually selected automatically for supported 8-bit activation and E2M1 weight paths. It changes how scales are preprocessed and consumed, and must match the transformed weight parameters.
 
+#### `weight_scale_code_bits`
+
+Stores E8M0 group scales as `2`- or `4`-bit codes relative to a base kept in the secondary scale, cutting scale memory by about 3x or 2x. Defaults to `0`, which keeps the E8M0 scales.
+
+- Preprocessing picks a `tensor` base when every scale of the tensor fits the code range, otherwise a `channel` base. Scales further than `2**bits - 1` binades (or the fused E8M0 range) below their base are raised, and their weights are requantized.
+- 4-bit codes are lossless for typical MXFP4 checkpoints; 2-bit codes may raise a small fraction of scales.
+- Requires E8M0 group scales, a non-block-scaled MMA, a non-FP16 output and an arch other than SM100/SM110. Preprocessing leaves it unset when that does not hold or the checkpoint already provides a secondary scale.
+
+The codes are a stored weight format; changing this option requires transforming the weights again.
+
 #### `use_packed_k_layout`
 
 Uses a packed-K weight layout that organizes K data for WGMMA.
@@ -397,6 +407,12 @@ Defaults to `1`. Try `2`, `4`, or `8` to improve cache locality when adjacent M 
 Loads weights with the L2 `evict_first` cache policy, through both TMA and `cp.async`. Defaults to `False`.
 
 Try `True` when weight is read once, e.g. `grid_m=1`, so streamed weights do not evict reused activations from L2. Keep `False` when several M tiles reuse the same weights.
+
+#### `expand_weight_scale_codes`
+
+For layers with `weight_scale_code_bits`, the warp-specialized load threads expand the codes of each stage into E8M0 bytes, instead of every math thread decoding them when it reads scales. Defaults to `False`; the heuristics enable it for warp-specialized tiles with `block_m <= 48` and at least four stages.
+
+Requires warp specialization and loads the weight scales without TMA. Expansion takes the latency of the code loads in the load threads, which pays off when small-M tiles leave them idle and costs throughput on large-M tiles.
 
 #### `multi_cast_size_a`, `multi_cast_size_b`
 

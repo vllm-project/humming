@@ -33,6 +33,7 @@ def _layer_config(
     a_dtype=dtypes.float8e4m3,
     as_dtype=None,
     input_scale_group_size: int = INPUT_GROUP_SIZE,
+    weight_scale_code_bits: int = 0,
 ) -> LayerConfig:
     return LayerConfig(
         shape_n=shape_n,
@@ -47,6 +48,7 @@ def _layer_config(
         weight_scale_group_size=WEIGHT_GROUP_SIZE,
         sm_version=90,
         use_fused_e8m0_scale=use_fused_e8m0_scale,
+        weight_scale_code_bits=weight_scale_code_bits,
     )
 
 
@@ -63,6 +65,7 @@ def _case(
     a_dtype=dtypes.float8e4m3,
     as_dtype=None,
     input_scale_group_size: int = INPUT_GROUP_SIZE,
+    weight_scale_code_bits: int = 0,
 ) -> KernelTestCase:
     is_dense = gemm_type == GemmType.DENSE
     return KernelTestCase(
@@ -75,6 +78,7 @@ def _case(
             a_dtype=a_dtype,
             as_dtype=as_dtype,
             input_scale_group_size=input_scale_group_size,
+            weight_scale_code_bits=weight_scale_code_bits,
         ),
         compute_config=ComputeConfig(gemm_type=gemm_type, use_m_major_input_scale=use_m_major_input_scale),
         top_k=1 if is_dense else top_k,
@@ -113,6 +117,18 @@ MXFP4_CASES = (
         ),
     ),
     (False, _case("mxfp4-grouped-fp8-dense-nonfused", use_fused_e8m0_scale=False)),
+    (
+        False,
+        _case(
+            "mxfp4-a16-indexed-codes4",
+            gemm_type=GemmType.INDEXED,
+            a_dtype=dtypes.bfloat16,
+            input_scale_group_size=0,
+            weight_scale_code_bits=4,
+        ),
+    ),
+    (True, _case("mxfp4-grouped-fp8-dense-codes4", weight_scale_code_bits=4)),
+    (True, _case("mxfp4-grouped-fp8-indexed-codes4", gemm_type=GemmType.INDEXED, weight_scale_code_bits=4)),
     (True, _case("mxfp4-grouped-fp8-indexed-auto", gemm_type=GemmType.INDEXED)),
     (
         True,
@@ -162,7 +178,7 @@ def test_mxfp4(expected_fused, test_case):
     config = test_case.layer_config
     assert config.use_fused_e8m0_scale is expected_fused
     assert config.is_group_weight_scale
-    assert config.is_tensor_weight_scale_2 is expected_fused
+    assert config.is_tensor_weight_scale_2 is (expected_fused or config.weight_scale_code_bits > 0)
     if test_case.uses_m_major_input_scale:
         assert config.use_packed_k_layout
 
@@ -172,6 +188,11 @@ def test_mxfp4(expected_fused, test_case):
         assert all(
             result.tuning_values.get("use_packed_k_layout", config.use_packed_k_layout) for result in results
         )
+    if config.weight_scale_code_bits and config.a_dtype == dtypes.float8e4m3:
+        # Small-M heuristics expand the codes in the load threads, larger ones in the math threads.
+        heuristic_results = [result for result in results if result.tuning_source == "heuristic"]
+        expanded = {result.tuning_config.expand_weight_scale_codes for result in heuristic_results}
+        assert not heuristic_results or expanded == {False, True}
     assert_kernel_test_shape_coverage(results)
 
 
@@ -279,19 +300,21 @@ def test_undocumented_weight_schema_compatibility(sm_version, a_dtype, monkeypat
 
 
 E2M1_VALUES = torch.tensor([0, 0.5, 1, 1.5, 2, 3, 4, 6, -0.0, -0.5, -1, -1.5, -2, -3, -4, -6])
-# (case, expected weight_scale_2 type)
-E8M0_RANGE_CASES = [
-    ("in_range", "TENSOR"),
-    ("fused_shards", "CHANNEL"),
-    ("n_padded", "TENSOR"),
-    ("zero_block", "TENSOR"),
-]
+# case: expected weight_scale_2 type of fused FP8 scales, 4-bit codes and 2-bit codes
+# (None: the codes cannot represent the scale range exactly).
+E8M0_RANGE_CASES = {
+    "in_range": ("TENSOR", "TENSOR", None),
+    "fused_shards": ("CHANNEL", "CHANNEL", "CHANNEL"),
+    "n_padded": ("TENSOR", "TENSOR", "TENSOR"),
+    "k_padded": ("TENSOR", "TENSOR", "TENSOR"),
+    "zero_block": ("TENSOR", "TENSOR", "TENSOR"),
+}
 
 
 def _e8m0_range_weights(case: str):
     """E2M1 codes and E8M0 scale codes that stress the fused E8M0 range."""
     shape_n = 128 if case == "n_padded" else 512
-    shape_k = 1024
+    shape_k = 1056 if case == "k_padded" else 1024
     generator = torch.Generator().manual_seed(0)
     codes = torch.randint(1, 16, (shape_n, shape_k), generator=generator)
     codes[codes == 8] = 1
@@ -308,12 +331,21 @@ def _e8m0_range_weights(case: str):
     return codes, scales
 
 
-@pytest.mark.parametrize(("case", "expected_scale_2"), E8M0_RANGE_CASES)
-def test_mxfp4_fused_e8m0_scale_range(case, expected_scale_2):
+@pytest.mark.parametrize("weight_scale_code_bits", [0, 2, 4])
+@pytest.mark.parametrize("a_dtype", ["float8e4m3", "bfloat16"])
+@pytest.mark.parametrize("case", list(E8M0_RANGE_CASES))
+def test_mxfp4_e8m0_scale_range(case, a_dtype, weight_scale_code_bits):
     """Fused E8M0 scaling keeps only 11 binades below the largest scale of a
-    tensor (or row). Neither a fused shard with larger scales nor N padding
-    may push the other rows' blocks out of that range."""
-    skip_if_unsupported(a_dtype=dtypes.float8e4m3, mma_type="wgmma")
+    tensor (or row), and scale codes 2^bits - 1. Neither a fused shard with
+    larger scales nor N or K padding may push the other rows' blocks out of
+    that range."""
+    is_fp8 = a_dtype == "float8e4m3"
+    fused_scale_2, code4_scale_2, code2_scale_2 = E8M0_RANGE_CASES[case]
+    expected_scale_2 = {0: fused_scale_2 if is_fp8 else "NONE", 2: code2_scale_2, 4: code4_scale_2}
+    expected_scale_2 = expected_scale_2[weight_scale_code_bits]
+    if expected_scale_2 is None:
+        pytest.skip("the scale range does not fit the codes")
+    skip_if_unsupported(a_dtype=dtypes.DataType.from_str(a_dtype), mma_type="wgmma" if is_fp8 else "mma")
     from humming.config import InputQuantizationMode, WeightScale2Type
     from humming.forward import humming_forward
     from humming.transform import prepare_and_transform_humming_tensors
@@ -326,11 +358,13 @@ def test_mxfp4_fused_e8m0_scale_range(case, expected_scale_2):
         bs_dtype=dtypes.float8e8m0,
         weight_scale_group_size=WEIGHT_GROUP_SIZE,
     )
-    input_schema = HummingInputSchema(
-        a_dtype=dtypes.float8e4m3,
-        input_scale_dtype=dtypes.float32,
-        input_quant_mode=InputQuantizationMode.DynamicToken,
-    )
+    input_schema = None
+    if is_fp8:
+        input_schema = HummingInputSchema(
+            a_dtype=dtypes.float8e4m3,
+            input_scale_dtype=dtypes.float32,
+            input_quant_mode=InputQuantizationMode.DynamicToken,
+        )
     config, tensors = prepare_and_transform_humming_tensors(
         tensors={
             "weight": packed.view(torch.int32).cuda(),
@@ -344,18 +378,23 @@ def test_mxfp4_fused_e8m0_scale_range(case, expected_scale_2):
         pad_k_to_multiple=128,
         torch_dtype=torch.bfloat16,
         device=torch.device("cuda"),
+        weight_scale_code_bits=weight_scale_code_bits,
     )
+    assert config.weight_scale_code_bits == weight_scale_code_bits
     assert config.weight_scale_2_type == WeightScale2Type[expected_scale_2]
 
     identity = torch.eye(shape_k, dtype=torch.bfloat16, device="cuda")
-    outputs = humming_forward(
-        config,
-        inputs=identity,
-        weight=tensors["weight"],
-        weight_scale=tensors.get("weight_scale"),
-        weight_scale_2=tensors.get("weight_scale_2"),
-        compute_config={"gemm_type": "dense"},
-    )
     group_scales = torch.exp2(scales.float() - 127).repeat_interleave(WEIGHT_GROUP_SIZE, dim=1)
     expected = E2M1_VALUES[codes] * group_scales
-    torch.testing.assert_close(outputs[:, :shape_n].float().T.cpu(), expected, rtol=0, atol=0)
+    # Few rows take the small-M kernels, which may expand the scale codes in the load threads.
+    for rows in (shape_k, 16):
+        outputs = humming_forward(
+            config,
+            inputs=identity[:rows],
+            weight=tensors["weight"],
+            weight_scale=tensors.get("weight_scale"),
+            weight_scale_2=tensors.get("weight_scale_2"),
+            locks=torch.zeros(1024, dtype=torch.int32, device="cuda"),
+            compute_config={"gemm_type": "dense"},
+        )
+        torch.testing.assert_close(outputs[:, :shape_n].float().T.cpu(), expected[:, :rows], rtol=0, atol=0)

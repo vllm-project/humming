@@ -56,6 +56,8 @@ class LayerConfig(BaseHummingConfig):
     weight_scale_2_type: WeightScale2Type | None = None
     use_int_weight_scale: bool | None = None
     use_fused_e8m0_scale: bool | None = None
+    # Store E8M0 group scales as codes of this many bits on a per-tensor or per-channel base.
+    weight_scale_code_bits: int = 0
     has_zero_point: bool = False
     is_fp_zero_point: bool = False
 
@@ -89,6 +91,7 @@ class LayerConfig(BaseHummingConfig):
         "mma_scale_group_size",
         "weight_shape_n",
         "weight_shape_k",
+        "weight_scale_code_offset",
     )
 
     @property
@@ -105,6 +108,29 @@ class LayerConfig(BaseHummingConfig):
         else:
             alignment = 64 if self.use_packed_k_layout else 512 // self.a_dtype.num_bits
         return round_up(self.shape_k - self.pad_shape_k, alignment)
+
+    @property
+    def supports_weight_scale_codes(self):
+        """Whether E8M0 group scales can be stored as codes on a secondary-scale base."""
+        has_e8m0_group_scale = self.is_group_weight_scale and self.bs_dtype == dtypes.float8e8m0
+        # FP16 outputs repack E8M0 scales, block-scaled MMA reads them natively,
+        # and the UMMA pipeline (SM100/SM110) is not validated with codes yet.
+        is_umma_arch = self.sm_version // 10 in (10, 11)
+        return (
+            has_e8m0_group_scale
+            and not self.use_block_scaled_mma
+            and not is_umma_arch
+            and self.c_dtype != dtypes.float16
+        )
+
+    @property
+    def weight_scale_code_offset(self):
+        """Kernel scale byte encoded by code 0."""
+        if not self.weight_scale_code_bits:
+            return 0
+        if self.use_fused_e8m0_scale:
+            return 1 if self.a_dtype == dtypes.float8e4m3 else 0
+        return 127
 
     @property
     def is_umma_supported(self):
@@ -306,6 +332,11 @@ class LayerConfig(BaseHummingConfig):
             self.weight_scale_2_type = WeightScale2Type(self.weight_scale_2_type)
         if self.weight_scale_2_type is None:
             self.weight_scale_2_type = WeightScale2Type.NONE
+        if self.weight_scale_code_bits:
+            # The base of the codes becomes the secondary scale, per-tensor unless channel is requested.
+            assert self.weight_scale_code_bits in (2, 4), "weight_scale_code_bits must be 2 or 4"
+            if self.weight_scale_2_type == WeightScale2Type.NONE:
+                self.weight_scale_2_type = WeightScale2Type.TENSOR
         if self.weight_scale_2_type != WeightScale2Type.NONE:
             has_group_scale = self.weight_scale_type == WeightScaleType.GROUP
             has_channel_and_tensor_scale = (
@@ -452,6 +483,9 @@ class LayerConfig(BaseHummingConfig):
             assert self.a_dtype.num_bits == 8, "use_packed_k_layout requires 8-bit activation"
             assert self.b_dtype.num_bits % 2 == 0, "use_packed_k_layout requires even-bit weight"
 
+        if self.weight_scale_code_bits:
+            assert self.supports_weight_scale_codes, "this layer cannot store weight scales as codes"
+
         if type(self) is LayerConfig:
             self._config_str = self.to_str()
 
@@ -592,6 +626,8 @@ class TuningConfig(BaseHummingConfig):
     use_pdl: bool = False
     raster_group_m: int = 1
     evict_weights_first: bool = False
+    # Warp-specialized load threads expand scale codes into E8M0 bytes per stage.
+    expand_weight_scale_codes: bool = False
 
     _cpp_extra_names: ClassVar[tuple[str, ...]] = (
         "mma_type_id",

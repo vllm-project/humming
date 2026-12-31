@@ -168,7 +168,11 @@ public:
 
   static constexpr uint32_t kSmemStrideA = BlockShape::K * ElementA::kBits / 32 / 4;
   static constexpr uint32_t kSmemStrideB = BlockShape::N * kPartMmaShapeK * ElementQB::kBits / 32 / 4;
-  static constexpr uint32_t kSmemStrideBS = BlockShape::N * ElementBS::kBits / 32 / 4;
+  // Load threads may expand scale codes into E8M0 bytes when staging them.
+  static constexpr uint32_t kStagedWeightScaleCodeBits = TuningConfig::kExpandWeightScaleCodes ? 0 : LayerConfig::kWeightScaleCodeBits;
+  static constexpr uint32_t kWeightScaleBits = kStagedWeightScaleCodeBits ? kStagedWeightScaleCodeBits : ElementBS::kBits;
+  static_assert(!LayerConfig::kWeightScaleCodeBits || BlockShape::N * LayerConfig::kWeightScaleCodeBits % 128 == 0, "weight scale codes must fill 16-byte rows");
+  static constexpr uint32_t kSmemStrideBS = BlockShape::N * kWeightScaleBits / 32 / 4;
   static constexpr uint32_t kSmemStrideBZP = BlockShape::N * kNumZPBits / 32 / 4;
   static constexpr uint32_t kSmemStrideBias = BlockShape::N * 16 / 32 / 4;
 
