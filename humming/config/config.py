@@ -65,6 +65,9 @@ class LayerConfig(BaseHummingConfig):
     # packed-K layout (wgmma + 8-bit activation + even-bit weight only)
     use_packed_k_layout: bool | None = None
 
+    # flat weight layout (opt-in for symmetric SM8x W2A8 to share weights with flat W2A4)
+    use_flat_weight: bool | None = None
+
     _cpp_extra_names: ClassVar[tuple[str, ...]] = (
         "is_channel_weight_scale",
         "is_block_weight_scale",
@@ -82,7 +85,6 @@ class LayerConfig(BaseHummingConfig):
         "is_token_input_scale_2",
         "is_tensor_input_scale_2",
         "use_raw_weight",
-        "use_flat_weight",
         "use_ldmatrix_dequant",
         "use_native_dequant",
         "use_block_scaled_mma",
@@ -156,8 +158,9 @@ class LayerConfig(BaseHummingConfig):
     def use_ldmatrix_dequant(self):
         has_int4_weight = self.a_dtype == dtypes.int8 and self.b_dtype in (dtypes.int4, dtypes.uint4)
         has_int2_weight = self.a_dtype == dtypes.int4 and self.b_dtype in (dtypes.int2, dtypes.uint2)
-        has_supported_device = self.sm_version >= 75 and not current_device.is_ppu
-        if not has_supported_device or self.has_zero_point or not (has_int4_weight or has_int2_weight):
+        if self.has_zero_point or not (has_int4_weight or has_int2_weight):
+            return False
+        if self.sm_version < 75 or current_device.is_ppu:
             return False
         if is_cubin_patch_enabled():
             return True
@@ -188,13 +191,6 @@ class LayerConfig(BaseHummingConfig):
     def supports_umma_split_async_loads(self) -> bool:
         has_supported_zero_point = not self.has_zero_point or self.is_group_weight_scale
         return self.is_umma_supported and has_supported_zero_point
-
-    @property
-    def use_flat_weight(self):
-        if self.use_ldmatrix_dequant:
-            return True
-        has_same_width = self.a_dtype.num_bits == self.b_dtype.num_bits
-        return has_same_width and not self.is_umma_supported and not current_device.is_ppu
 
     @property
     def use_block_scaled_mma(self):
@@ -428,6 +424,29 @@ class LayerConfig(BaseHummingConfig):
             if not is_channel_scale_2:
                 self.weight_scale_2_type = WeightScale2Type.TENSOR
             self._update_weight_scale_flags()
+
+        assert self.sm_version is not None
+        has_same_width = self.a_dtype.num_bits == self.b_dtype.num_bits
+        requires_flat_weight = self.use_ldmatrix_dequant or (
+            has_same_width and not self.is_umma_supported and not current_device.is_ppu
+        )
+        if self.use_flat_weight is None:
+            self.use_flat_weight = requires_flat_weight
+        elif self.use_flat_weight:
+            # SM75 also uses flat W2A4 and supports m8n8k16, but is excluded until hardware-verified.
+            can_use_flat_w2a8 = (
+                self.a_dtype == dtypes.int8
+                and self.b_dtype in (dtypes.int2, dtypes.uint2)
+                and not self.has_zero_point
+                and 80 <= self.sm_version < 90
+                and not current_device.is_ppu
+            )
+            assert requires_flat_weight or can_use_flat_w2a8, (
+                "use_flat_weight=True is only supported for same-width, ldmatrix-dequant, "
+                "or symmetric SM80-SM89 non-PPU W2A8 configurations"
+            )
+        else:
+            assert not requires_flat_weight, "this configuration requires use_flat_weight=True"
 
         if self.use_packed_k_layout is None:
             has_packed_k_operands = self.a_dtype.num_bits == 8 and self.b_dtype.num_bits % 2 == 0

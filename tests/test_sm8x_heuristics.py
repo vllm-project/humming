@@ -1,4 +1,5 @@
 import dataclasses
+import json
 
 import pytest
 
@@ -23,28 +24,34 @@ def _mock_rtx3080_device(monkeypatch):
     }
     monkeypatch.setattr(DeviceInfo, "sm_count", property(lambda self: 68))
     monkeypatch.setattr(DeviceInfo, "sm_version", property(lambda self: 86))
+    monkeypatch.setattr(DeviceInfo, "is_ppu", property(lambda self: False))
     monkeypatch.setattr(DeviceInfo, "memory_bandwidth_gbps", property(lambda self: 760.0))
     monkeypatch.setattr(DeviceInfo, "tensorcore_tops", property(lambda self: tensorcore_tops))
 
 
 @pytest.mark.parametrize(
-    "heuristics_cls,a_dtype,b_dtype",
+    "heuristics_cls,a_dtype,b_dtype,use_flat_weight",
     [
-        (heuristics_cls, a_dtype, b_dtype)
+        (heuristics_cls, a_dtype, b_dtype, None)
         for heuristics_cls in (Sm86Heuristics, Sm89Heuristics)
         for a_dtype in (dtypes.float16, dtypes.bfloat16)
         for b_dtype in (dtypes.int8, dtypes.float8e4m3, dtypes.int4)
     ]
     + [
-        (Sm89Heuristics, dtypes.float8e4m3, dtypes.float8e5m2),
-        (Sm89Heuristics, dtypes.float8e5m2, dtypes.float8e4m3),
-        (Sm89Heuristics, dtypes.float8e5m2, dtypes.uint5),
+        (Sm80Heuristics, dtypes.int8, dtypes.uint2, True),
+        (Sm86Heuristics, dtypes.int8, dtypes.uint2, True),
+        (Sm89Heuristics, dtypes.int8, dtypes.uint2, True),
+        (Sm89Heuristics, dtypes.float8e4m3, dtypes.float8e5m2, None),
+        (Sm89Heuristics, dtypes.float8e5m2, dtypes.float8e4m3, None),
+        (Sm89Heuristics, dtypes.float8e5m2, dtypes.uint5, None),
     ],
 )
 @pytest.mark.parametrize("weight_scale_group_size", [0, 32, 128])
 @pytest.mark.parametrize("has_bias", [False, True])
 @pytest.mark.parametrize("shape_m", [1, 1024, 16384])
-def test_config_fits_in_smem(heuristics_cls, a_dtype, b_dtype, weight_scale_group_size, has_bias, shape_m):
+def test_config_fits_in_smem(
+    heuristics_cls, a_dtype, b_dtype, use_flat_weight, weight_scale_group_size, has_bias, shape_m
+):
     param_dtype = a_dtype if a_dtype.num_bits == 16 else dtypes.bfloat16
     layer_config = LayerConfig(
         sm_version=heuristics_cls.sm_version,
@@ -56,6 +63,7 @@ def test_config_fits_in_smem(heuristics_cls, a_dtype, b_dtype, weight_scale_grou
         bs_dtype=param_dtype,
         weight_scale_group_size=weight_scale_group_size,
         has_bias=has_bias,
+        use_flat_weight=use_flat_weight,
     )
 
     config = heuristics_cls.get_config(layer_config, shape_m=shape_m, gemm_type=GemmType.DENSE)
@@ -234,3 +242,160 @@ def test_sm8x_dense_evicts_weights_when_one_m_block(
 
     assert config["evict_weights_first"] == should_evict
     assert (shape_m <= config["block_shape"][0]) == should_evict
+
+
+@pytest.mark.parametrize("sm_version", [75, 80, 86, 87, 89, 90, 100, 120])
+@pytest.mark.parametrize("has_zero_point", [False, True])
+@pytest.mark.parametrize("weight_scale_group_size", [0, 32, 64, 128])
+@pytest.mark.parametrize("disable_patch", [False, True])
+@pytest.mark.parametrize("is_ppu", [False, True])
+def test_w2a8_flat_weight_config_matrix(
+    monkeypatch,
+    sm_version,
+    has_zero_point,
+    weight_scale_group_size,
+    disable_patch,
+    is_ppu,
+):
+    monkeypatch.setattr(DeviceInfo, "is_ppu", property(lambda self: is_ppu))
+    monkeypatch.setattr("humming.config.config._cuda_compiler_version", lambda _: (12, 8))
+    monkeypatch.setenv("HUMMING_DISABLE_PATCH_CUBIN", "1" if disable_patch else "0")
+
+    base_kwargs = dict(
+        sm_version=sm_version,
+        shape_n=1024,
+        shape_k=1152,
+        pad_shape_k=64,
+        a_dtype=dtypes.int8,
+        b_dtype=dtypes.uint2,
+        c_dtype=dtypes.bfloat16,
+        bs_dtype=dtypes.bfloat16,
+        weight_scale_group_size=weight_scale_group_size,
+        has_zero_point=has_zero_point,
+    )
+
+    # Default (use_flat_weight=None) preserves the packed W2A8 layout everywhere.
+    default_config = LayerConfig(**base_kwargs)
+    assert default_config.use_ldmatrix_dequant is False
+    assert default_config.use_flat_weight is False
+    assert LayerConfig(**base_kwargs, use_flat_weight=False).use_flat_weight is False
+
+    can_opt_in = (80 <= sm_version < 90) and not is_ppu and not has_zero_point
+    if not can_opt_in:
+        with pytest.raises(AssertionError, match="use_flat_weight=True"):
+            LayerConfig(**base_kwargs, use_flat_weight=True)
+        return
+
+    config = LayerConfig(**base_kwargs, use_flat_weight=True)
+    assert config.use_ldmatrix_dequant is False
+    assert config.use_flat_weight is True
+    assert config.use_raw_weight is False
+    assert config.use_native_dequant is False
+    assert config.weight_shape_n == 1024
+    assert config.weight_shape_k == 1088
+
+    if not disable_patch and weight_scale_group_size in (0, 64, 128):
+        w2a4_config = LayerConfig(
+            sm_version=sm_version,
+            shape_n=1024,
+            shape_k=1152,
+            pad_shape_k=64,
+            a_dtype=dtypes.int4,
+            b_dtype=dtypes.uint2,
+            c_dtype=dtypes.bfloat16,
+            bs_dtype=dtypes.bfloat16,
+            weight_scale_group_size=weight_scale_group_size,
+            has_zero_point=False,
+        )
+        assert w2a4_config.use_ldmatrix_dequant is True
+        assert w2a4_config.use_flat_weight is True
+        assert w2a4_config.weight_shape_n == config.weight_shape_n
+        assert w2a4_config.weight_shape_k == config.weight_shape_k
+        assert w2a4_config.should_apply_bs_on_c == config.should_apply_bs_on_c
+        assert w2a4_config.use_int_weight_scale == config.use_int_weight_scale
+
+
+def test_w2a8_int2_normalizes_to_uint2_flat_config(monkeypatch):
+    monkeypatch.setattr(DeviceInfo, "is_ppu", property(lambda self: False))
+    monkeypatch.setenv("HUMMING_DISABLE_PATCH_CUBIN", "0")
+    kwargs = dict(
+        sm_version=80,
+        shape_n=1024,
+        shape_k=1024,
+        a_dtype=dtypes.int8,
+        b_dtype=dtypes.int2,
+        c_dtype=dtypes.bfloat16,
+        bs_dtype=dtypes.bfloat16,
+        weight_scale_group_size=128,
+    )
+    default_config = LayerConfig(**kwargs)
+    assert default_config.b_dtype == dtypes.uint2
+    assert default_config.use_flat_weight is False
+
+    flat_config = LayerConfig(**kwargs, use_flat_weight=True)
+    assert flat_config.b_dtype == dtypes.uint2
+    assert flat_config.use_ldmatrix_dequant is False
+    assert flat_config.use_flat_weight is True
+
+
+def test_use_flat_weight_validation_and_serialization(monkeypatch):
+    monkeypatch.setattr(DeviceInfo, "is_ppu", property(lambda self: False))
+    monkeypatch.setenv("HUMMING_DISABLE_PATCH_CUBIN", "0")
+
+    for a_dtype, b_dtype in (
+        (dtypes.int4, dtypes.uint2),
+        (dtypes.int8, dtypes.uint4),
+        (dtypes.int8, dtypes.int8),
+    ):
+        with pytest.raises(AssertionError, match="requires use_flat_weight=True"):
+            LayerConfig(
+                sm_version=80,
+                shape_n=1024,
+                shape_k=1024,
+                a_dtype=a_dtype,
+                b_dtype=b_dtype,
+                c_dtype=dtypes.bfloat16,
+                bs_dtype=dtypes.bfloat16,
+                use_flat_weight=False,
+            )
+
+    with pytest.raises(AssertionError, match="use_flat_weight=True"):
+        LayerConfig(
+            sm_version=80,
+            shape_n=1024,
+            shape_k=1024,
+            a_dtype=dtypes.bfloat16,
+            b_dtype=dtypes.uint4,
+            c_dtype=dtypes.bfloat16,
+            bs_dtype=dtypes.bfloat16,
+            use_flat_weight=True,
+        )
+
+    w2a8_packed = LayerConfig(
+        sm_version=80,
+        shape_n=1024,
+        shape_k=1024,
+        a_dtype=dtypes.int8,
+        b_dtype=dtypes.uint2,
+        c_dtype=dtypes.bfloat16,
+        bs_dtype=dtypes.bfloat16,
+        weight_scale_group_size=128,
+    )
+    w2a8_flat = LayerConfig(
+        sm_version=80,
+        shape_n=1024,
+        shape_k=1024,
+        a_dtype=dtypes.int8,
+        b_dtype=dtypes.uint2,
+        c_dtype=dtypes.bfloat16,
+        bs_dtype=dtypes.bfloat16,
+        weight_scale_group_size=128,
+        use_flat_weight=True,
+    )
+    assert w2a8_packed.to_str() != w2a8_flat.to_str()
+    assert LayerConfig(**json.loads(w2a8_packed.to_str())) == w2a8_packed
+    assert LayerConfig(**json.loads(w2a8_flat.to_str())) == w2a8_flat
+    assert w2a8_flat.to_cpp_str().count("kUseFlatWeight") == 1
+    assert "kUseFlatWeight = true;" in w2a8_flat.to_cpp_str()
+    assert w2a8_flat.to_macro_cpp_str().count("HUMMING_USE_FLAT_WEIGHT") == 1
+    assert w2a8_flat.to_extern_cpp_str().count("USE_FLAT_WEIGHT") == 1

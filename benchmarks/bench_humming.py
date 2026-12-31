@@ -37,6 +37,7 @@ def bench_humming(
     expert_max_tokens: int | None = None,
     shape_m_list: list[int] | None = None,
     gemm_type: GemmType = GemmType.DENSE,
+    use_flat_weight: bool | None = None,
 ) -> list[dict[str, int | float]]:
     torch_dtype = dtypes.torch_dtype_map[dtypes.DataType.from_str(c_dtype)]
     layer = HummingLayer(
@@ -52,6 +53,7 @@ def bench_humming(
         },
         input_config={"dtype": a_dtype, "group_size": input_scale_group_size},
         torch_dtype=torch_dtype,
+        use_flat_weight=use_flat_weight,
     ).to("cuda:0")
 
     for tensor in layer.parameters():
@@ -207,6 +209,7 @@ def main():
     parser.add_argument("--use_fp_zero_point", default=False, action="store_true")
     parser.add_argument("--use_f16_accum", default=False, action="store_true")
     parser.add_argument("--use_m_major_input_scale", default=False, action="store_true")
+    parser.add_argument("--use_flat_weight", default=None, action="store_true")
     parser.add_argument("--num_experts", type=int, default=0)
     parser.add_argument("--top_k", type=int, default=0)
     parser.add_argument("--is_moe_down", default=False, action="store_true")
@@ -242,6 +245,7 @@ def main():
         balanced=args.balanced,
         expert_max_tokens=args.expert_max_tokens,
         gemm_type=args.gemm_type,
+        use_flat_weight=args.use_flat_weight,
     )
 
     save_benchmark_result(benchmark_result, args)
