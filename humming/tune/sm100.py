@@ -783,8 +783,12 @@ class Sm100UmmaHeuristics(DeviceHeuristics):
         is_grouped = gemm_type in (GemmType.GROUPED_CONTIGUOUS, GemmType.GROUPED_MASKED)
         has_native_low_bit_weights = layer_config.use_raw_weight and layer_config.a_dtype.num_bits <= 8
         if is_grouped and has_native_low_bit_weights:
-            k_iters = layer_config.shape_k // config["block_shape"][2]
-            if k_iters <= config["num_stages"] + 1:
+            _, block_n, block_k = config["block_shape"]
+            k_iters = layer_config.shape_k // block_k
+            num_stages = config["num_stages"]
+            if k_iters <= num_stages + 1 or (
+                layer_config.sm_version in (100, 103) and (block_n >= 256 or k_iters <= 2 * num_stages)
+            ):
                 return config | {"use_tma_c": False}
 
         is_grouped_a16 = gemm_type == GemmType.GROUPED_CONTIGUOUS and layer_config.a_dtype.num_bits == 16
@@ -863,8 +867,8 @@ class Sm100UmmaHeuristics(DeviceHeuristics):
                     )
                     max_block_m = min(256, 512 // (output_groups * num_ctas) - 2 * operand_columns)
                     min_stages = min(3, max(2, k_iters))
-                    is_native_a8 = layer_config.use_raw_weight and layer_config.a_dtype.num_bits == 8
-                    if is_native_a8 and num_ctas == 1:
+                    is_native_low_bit = layer_config.use_raw_weight and layer_config.a_dtype.num_bits <= 8
+                    if is_native_low_bit and num_ctas == 1:
                         min_stages = min(4, max(2, k_iters))
                     max_stages = min(5 if layer_config.use_raw_weight else 4, max(2, k_iters))
                     can_cooperate = layer_config.use_raw_weight and num_ctas == 1
@@ -945,8 +949,8 @@ class Sm100UmmaHeuristics(DeviceHeuristics):
         minimum_m_tiles = ((counts + 255) // 256).sum(axis=1).mean()
         minimum_output_tiles = minimum_m_tiles * math.ceil(layer_config.shape_n / 256)
         use_output_chunks = gemm_type == GemmType.INDEXED or minimum_output_tiles >= 4 * num_sms
-        has_mxfp8_mxfp4_scales = (
-            layer_config.a_dtype == dtypes.float8e4m3
+        has_mx_fp4_scales = (
+            layer_config.a_dtype in (dtypes.float8e4m3, dtypes.float4e2m1)
             and layer_config.b_dtype == dtypes.float4e2m1
             and layer_config.as_dtype == layer_config.bs_dtype == dtypes.float8e8m0
             and layer_config.input_scale_group_size == layer_config.weight_scale_group_size == 32
@@ -957,7 +961,7 @@ class Sm100UmmaHeuristics(DeviceHeuristics):
             layer_config.sm_version == 103
             and gemm_type == GemmType.INDEXED
             and layer_config.use_raw_weight
-            and has_mxfp8_mxfp4_scales
+            and has_mx_fp4_scales
         )
         has_narrow_cooperative_tiles = layer_config.shape_n % 256 == 0 and layer_config.shape_n % 512 != 0
         scale_group_size = layer_config.input_scale_group_size
@@ -1072,9 +1076,91 @@ class Sm100UmmaHeuristics(DeviceHeuristics):
                 best = (single_cta[0], cooperative_config)
         if best is None:
             raise ValueError("no resource-feasible UMMA MoE tile for this layer")
-        return cls._select_grouped_epilogue(
-            layer_config, shape_m, best[1], gemm_type, use_m_major_input_scale
+        selected = cls._refine_sm100_moe_config(
+            layer_config, counts, best[1], gemm_type, use_m_major_input_scale
         )
+        return cls._select_grouped_epilogue(
+            layer_config, shape_m, selected, gemm_type, use_m_major_input_scale
+        )
+
+    @classmethod
+    def _refine_sm100_moe_config(
+        cls,
+        layer_config: LayerConfig,
+        counts: np.ndarray,
+        config: dict,
+        gemm_type: GemmType,
+        use_m_major_input_scale: bool = False,
+    ) -> dict:
+        if (
+            layer_config.sm_version not in (100, 103)
+            or not layer_config.use_raw_weight
+            or layer_config.a_dtype.num_bits > 8
+        ):
+            return config
+
+        block_m, block_n, block_k = config["block_shape"]
+        active_experts = np.count_nonzero(counts, axis=1)
+        m_tiles = ((counts + block_m - 1) // block_m).sum(axis=1)
+        tiles_per_active_expert = float((m_tiles / np.maximum(active_experts, 1)).mean())
+
+        # When each active expert occupies ~1 M-tile, its weights are read once without
+        # cross-tile reuse; evicting weights first keeps activations and metadata in L2.
+        active_weight_bytes = (
+            layer_config.weight_nbytes * float(active_experts.mean()) / layer_config.num_experts
+        )
+        l2_bytes = current_device.l2_cache_size
+        single_tile_per_expert = tiles_per_active_expert <= 1.2
+        under_weight_wall = active_weight_bytes <= 6.0 * l2_bytes
+        if single_tile_per_expert and active_weight_bytes > 0.5 * l2_bytes and under_weight_wall:
+            config = config | {"evict_weights_first": True}
+
+        # For memory-bound single-tile-per-expert MoE with long K, doubling block_k halves
+        # K-loop barrier frequency and doubles TMA transfer granularity when a deep pipeline
+        # still fits in SMEM/TMEM. Keep TMA-A required for 8-bit activations to avoid extra
+        # cp.async gather pressure on INDEXED routes.
+        stage_k = 1024 // layer_config.a_dtype.num_bits
+        wide_k = 2 * stage_k
+        is_fp4_a = layer_config.a_dtype.num_bits == 4
+        min_wide_stages = 4 if is_fp4_a else 5
+        mean_tiles = float(m_tiles.mean()) * (layer_config.shape_n // block_n)
+        allow_wide_k = (
+            single_tile_per_expert
+            and under_weight_wall
+            and mean_tiles > 2 * current_device.sm_count
+            and block_k == stage_k
+            and block_n == 128
+            and config["num_ctas_per_sm"] == 2
+            and not config["use_stream_k"]
+            and layer_config.shape_k >= 2048
+            and layer_config.shape_k % wide_k == 0
+            and (is_fp4_a or config["use_tma_a"])
+        )
+        if allow_wide_k:
+            k_iters_wide = layer_config.shape_k // wide_k
+            output_chunk_rows = 32 if block_m > 32 else 0
+            wide_shape = (block_m, block_n, wide_k)
+            for stages in range(min(6, k_iters_wide), min_wide_stages - 1, -1):
+                if cls._fits_resources(
+                    layer_config,
+                    wide_shape,
+                    stages,
+                    1,
+                    gemm_type,
+                    cta_group_size=1,
+                    output_chunk_rows=output_chunk_rows,
+                    use_m_major_input_scale=use_m_major_input_scale,
+                ):
+                    config = config | {
+                        "block_shape": wide_shape,
+                        "warp_shape": (block_m, 32, wide_k),
+                        "num_stages": stages,
+                        "num_ctas_per_sm": 1,
+                        "umma_cta_group_size": 1,
+                        "output_chunk_rows": output_chunk_rows,
+                    }
+                    break
+        return config
 
 
 class Sm100Heuristics(Sm100MmaHeuristics):
