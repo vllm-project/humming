@@ -19,6 +19,7 @@ def _mock_sm120_device(monkeypatch):
         "int4": 1676.0,
         "float8e4m3": 838.0,
         "float8e5m2": 838.0,
+        "float8e3m4": 838.0,
         "float4e2m1": 1676.0,
     }
     monkeypatch.setattr(DeviceInfo, "sm_count", property(lambda self: 170))
@@ -38,6 +39,16 @@ def _mock_sm121_device(monkeypatch):
 
 BLOCK_SCALE_TOKEN_INPUT = dict(
     input_scale_group_size=0, weight_scale_type="block", weight_scale_group_size_n=128
+)
+FUSED_E8M0_MOE = dict(
+    shape_n=1024,
+    shape_k=1024,
+    num_experts=8,
+    a_dtype=dtypes.int8,
+    b_dtype=dtypes.float4e2m1,
+    bs_dtype=dtypes.float8e8m0,
+    input_scale_group_size=0,
+    weight_scale_group_size=32,
 )
 
 
@@ -133,3 +144,41 @@ def test_sm100_mma_long_k_warp_refit_respects_register_budget(monkeypatch):
     assert (
         get_register_budget_error(layer_config, create_tuning_config(cfg | {"mma_type": MmaType.MMA})) is None
     )
+
+
+@pytest.mark.parametrize(
+    ("sm_version", "gemm_type", "shape_m", "extra", "num_stages"),
+    [
+        (120, GemmType.DENSE, 2048, {}, 3),
+        (120, GemmType.DENSE, 2048, dict(a_dtype=dtypes.float8e5m2, b_dtype=dtypes.float8e5m2), 3),
+        (120, GemmType.DENSE, 2048, dict(b_dtype=dtypes.float8e5m2), 3),
+        (120, GemmType.DENSE, 2048, BLOCK_SCALE_TOKEN_INPUT, 3),
+        # Not verified, or not always faster: these keep the stage count of the tile that is replaced.
+        (120, GemmType.DENSE, 2048, dict(a_dtype=dtypes.float8e3m4), 2),
+        (120, GemmType.DENSE, 700, dict(b_dtype=dtypes.uint2, shape_n=3968, shape_k=4352), 2),
+        (120, GemmType.INDEXED, 512, FUSED_E8M0_MOE, 2),
+        (121, GemmType.DENSE, 2048, {}, 2),
+    ],
+    ids=["e4m3", "e5m2", "mixed_fp8", "block_token", "e3m4_inputs", "uint2_weights", "fused_moe", "sm121"],
+)
+def test_sm12x_scaled_a8_tile_stages(monkeypatch, sm_version, gemm_type, shape_m, extra, num_stages):
+    heuristics = Sm120Heuristics
+    if sm_version == 121:
+        _mock_sm121_device(monkeypatch)
+        heuristics = Sm121Heuristics
+    layer_kwargs = dict(
+        sm_version=sm_version,
+        shape_n=8192,
+        shape_k=4096,
+        a_dtype=dtypes.float8e4m3,
+        b_dtype=dtypes.float8e4m3,
+        c_dtype=dtypes.bfloat16,
+        bs_dtype=dtypes.float32,
+        as_dtype=dtypes.float32,
+        input_scale_group_size=128,
+        weight_scale_group_size=128,
+    )
+    config = heuristics.get_config(
+        LayerConfig(**(layer_kwargs | extra)), shape_m=shape_m, gemm_type=gemm_type
+    )
+    assert (config["block_shape"][0], config["warp_shape"][0], config["num_stages"]) == (64, 32, num_stages)
