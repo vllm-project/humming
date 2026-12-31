@@ -11,7 +11,7 @@ from humming.config import GemmType, LayerConfig
 from humming.device import current_device
 from humming.forward import humming_forward, may_process_input, may_quant_input
 from humming.schema import BaseInputSchema, BaseWeightSchema, HummingInputSchema, HummingWeightSchema
-from humming.schema.quark import QuarkWeightSchema, parse_quark_tensor_config
+from humming.schema.quark import parse_quark_tensor_config
 from humming.transform import (
     check_and_pad_tensors,
     prepare_fp16_e8m0_scale,
@@ -426,11 +426,9 @@ class HummingLayer(torch.nn.Module):
 
     def load_from_tensors(self, tensors: dict[str, torch.Tensor], prefix: str = ""):
         tensors = self.filter_tensors(tensors, prefix)
-        if isinstance(self.weight_schema, QuarkWeightSchema):
-            tensors = {
-                name: self.weight_schema.process_loaded_weight(tensor, name)
-                for name, tensor in tensors.items()
-            }
+        tensors = {
+            name: self.weight_schema.process_loaded_weight(tensor, name) for name, tensor in tensors.items()
+        }
         self.load_state_dict(tensors, strict=False)
 
     def load_from_safetensors(self, name: str, prefix: str = ""):

@@ -11,6 +11,7 @@ from humming.schema.humming import HummingWeightSchema
 @dataclasses.dataclass(kw_only=True)
 class BitnetWeightSchema(BaseWeightSchema):
     quant_method: str = "bitnet"
+    linear_class: str = "bitlinear"
 
     def get_tensors_attrs(
         self,
@@ -102,11 +103,13 @@ class BitnetWeightSchema(BaseWeightSchema):
         weight = weight.squeeze(0) if num_experts is None else weight
 
         weight_scale = tensors["weight_scale"]
+        if self.linear_class != "autobitlinear":
+            weight_scale = 1 / weight_scale
         weight_scale = self._may_process_global_scale(
-            1 / weight_scale,
+            weight_scale,
             shape_n_stacks=shape_n_stacks,
             shape_k_stacks=shape_k_stacks,
-            num_experts=num_experts,
+            num_experts=num_experts or None,
             force_repeat=True,
         ).to(param_dtype)
 
