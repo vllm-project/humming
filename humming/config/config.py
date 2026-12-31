@@ -523,6 +523,7 @@ class ComputeConfig(BaseHummingConfig):
     use_f16_accum: bool = False
     use_batch_invariant: bool = False
     use_m_major_input_scale: bool = False
+    use_fp32_stream_k_reduction: bool = False
     gemm_type: GemmType | None = None
 
     _cpp_extra_names: ClassVar[tuple[str, ...]] = (

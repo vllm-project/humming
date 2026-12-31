@@ -8,7 +8,7 @@ from humming import dtypes, ops
 from humming.config import ComputeConfig, GemmType, LayerConfig, MmaType, WeightScale2Type
 from humming.config.mma import get_default_mma_type
 from humming.device import current_device
-from humming.forward import humming_forward
+from humming.forward import humming_forward, may_process_input
 from humming.kernel.humming import HummingKernel
 from humming.testing import (
     KernelTestCase,
@@ -507,3 +507,147 @@ def test_stream_k_locks_bound(tail_blocks):
     assert (locks[required:] == sentinel).all()
     reference = runner._matmul_reference(inputs.float(), runner.weight_ref, runner.bias_ref).to(outputs.dtype)
     torch.testing.assert_close(outputs, reference, rtol=2e-2, atol=2e-2)
+
+
+@pytest.mark.parametrize("has_bias", [False, True], ids=["plain", "bias"])
+@pytest.mark.parametrize(
+    "a_dtype,input_group_size",
+    [(dtypes.bfloat16, 0), (dtypes.float8e4m3, 128), (dtypes.float8e4m3, 32)],
+    ids=["bf16", "fp8", "fp8-group32"],
+)
+def test_fp32_stream_k_reduction(a_dtype, input_group_size, has_bias):
+    """The FP32 reduction is closer to the exact product, repeatable, and stays in its buffer."""
+    skip_if_unsupported(a_dtype=a_dtype)
+    has_fp8_inputs = a_dtype == dtypes.float8e4m3
+    layer = LayerConfig(
+        shape_n=1024,
+        shape_k=4096,
+        a_dtype=a_dtype,
+        b_dtype=dtypes.float4e2m1,
+        c_dtype=dtypes.bfloat16,
+        bs_dtype=dtypes.float8e8m0,
+        weight_scale_group_size=32,
+        input_scale_group_size=input_group_size,
+        input_quant_mode="dynamic_group" if has_fp8_inputs else None,
+        has_bias=has_bias,
+    )
+    tuning = get_heuristics_config(layer, shape_m=16)
+    if tuning["mma_type"] == "umma" or not tuning["use_stream_k"]:
+        pytest.skip("needs Stream-K without UMMA")
+
+    test_case = KernelTestCase(
+        name="fp32-stream-k",
+        layer_config=layer,
+        compute_config=ComputeConfig(gemm_type=GemmType.DENSE),
+        seed=2026,
+        weight_std_scale=4096**-0.5,
+    )
+    runner = KernelTestRunner(test_case)
+    device = torch.device("cuda", torch.cuda.current_device())
+    generator = torch.Generator(device=device).manual_seed(2026)
+    inputs = torch.randn(16, layer.shape_k, device=device, dtype=torch.bfloat16, generator=generator)
+    input_scale = None
+    inputs_ref = inputs.double()
+    if has_fp8_inputs:
+        inputs, input_scale, _ = may_process_input(layer, inputs=inputs)
+        group_scale = input_scale
+        if input_scale.dtype == torch.int32:
+            # MXMMA takes four UE8M0 scales per word.
+            group_scale = input_scale.view(torch.uint8).view(torch.float8_e8m0fnu)
+        inputs_ref = inputs.double() * group_scale.double().repeat_interleave(input_group_size, dim=1)
+    # The product is rounded before the bias is added, as in a tile without Stream-K.
+    rounded_reference = (inputs_ref @ runner.weight_ref.double().T).to(torch.bfloat16)
+    if has_bias:
+        rounded_reference += runner.bias_ref.to(torch.bfloat16)
+
+    block_m, block_n, block_k = tuning["block_shape"]
+    num_partial_words = block_m * block_n * (block_k // tuning["warp_shape"][2])
+    num_partial_words_per_sm = tuning.get("num_ctas_per_sm", 1) * num_partial_words
+    numel = ops.get_stream_k_locks_numel(device, num_partial_words_per_sm)
+
+    def launch(use_fp32_stream_k_reduction, locks):
+        compute = ComputeConfig(
+            gemm_type=GemmType.DENSE, use_fp32_stream_k_reduction=use_fp32_stream_k_reduction
+        )
+        kernel = HummingKernel.prepare_kernels(layer.to_str(), compute.to_str(), tuning, device=device)
+        outputs = torch.empty(16, layer.shape_n, device=device, dtype=torch.bfloat16)
+        return ops.launch_kernel(
+            configs=kernel,
+            inputs=inputs,
+            input_scale=input_scale,
+            outputs=outputs,
+            locks=locks,
+            **runner.kernel_tensors,
+        )
+
+    num_locks = ops.get_stream_k_locks_numel(device)
+    with pytest.raises(RuntimeError, match="locks requires at least"):
+        launch(True, torch.zeros(num_locks, device=device, dtype=torch.int32))
+
+    sentinel = 7
+    locks = torch.full((numel + 64,), sentinel, device=device, dtype=torch.int32)
+    locks[:numel] = 0
+    default_outputs = launch(False, locks[:num_locks])
+    outputs = launch(True, locks[:numel])
+    torch.cuda.synchronize()
+    assert (locks[numel:] == sentinel).all()
+
+    def get_rounded_fraction(values):
+        return (values == rounded_reference).double().mean().item()
+
+    assert get_rounded_fraction(outputs) >= get_rounded_fraction(default_outputs)
+    assert get_rounded_fraction(outputs) > 0.9
+    for _ in range(100):
+        assert torch.equal(launch(True, locks[:numel]), outputs)
+
+
+def test_fp32_stream_k_kernels_share_a_buffer():
+    """Kernels with different tiles run in turn on one buffer: none may leave data in another's locks."""
+    layer = LayerConfig(
+        shape_n=1024,
+        shape_k=4096,
+        a_dtype=dtypes.bfloat16,
+        b_dtype=dtypes.float4e2m1,
+        c_dtype=dtypes.bfloat16,
+        bs_dtype=dtypes.float8e8m0,
+        weight_scale_group_size=32,
+    )
+    compute = ComputeConfig(gemm_type=GemmType.DENSE, use_fp32_stream_k_reduction=True)
+    device = torch.device("cuda", torch.cuda.current_device())
+    kernels = []
+    num_partial_words_per_sm = 0
+    for shape_m in (8, 16, 64):
+        for num_ctas_per_sm in (1, 2):
+            tuning = get_heuristics_config(layer, shape_m=shape_m) | {"num_ctas_per_sm": num_ctas_per_sm}
+            if tuning["mma_type"] == "umma" or not tuning["use_stream_k"]:
+                continue
+            block_m, block_n, block_k = tuning["block_shape"]
+            num_partial_words = block_m * block_n * (block_k // tuning["warp_shape"][2])
+            num_partial_words_per_sm = max(num_partial_words_per_sm, num_ctas_per_sm * num_partial_words)
+            kernel = HummingKernel.prepare_kernels(layer.to_str(), compute.to_str(), tuning, device=device)
+            kernels.append((shape_m, kernel))
+    if len(kernels) < 2:
+        pytest.skip("needs two Stream-K kernels without UMMA")
+
+    test_case = KernelTestCase(
+        name="fp32-stream-k-shared", layer_config=layer, compute_config=compute, seed=2026
+    )
+    runner = KernelTestRunner(test_case)
+    numel = ops.get_stream_k_locks_numel(device, num_partial_words_per_sm)
+
+    def launch(shape_m, kernel, locks):
+        inputs = torch.ones(shape_m, layer.shape_k, device=device, dtype=torch.bfloat16)
+        inputs *= torch.arange(1, shape_m + 1, device=device)[:, None]
+        outputs = torch.empty(shape_m, layer.shape_n, device=device, dtype=torch.bfloat16)
+        return ops.launch_kernel(
+            configs=kernel, inputs=inputs, outputs=outputs, locks=locks, **runner.kernel_tensors
+        )
+
+    expected = [
+        launch(shape_m, kernel, torch.zeros(numel, device=device, dtype=torch.int32))
+        for shape_m, kernel in kernels
+    ]
+    shared = torch.zeros(numel, device=device, dtype=torch.int32)
+    for _ in range(3):
+        for (shape_m, kernel), outputs in zip(kernels, expected, strict=True):
+            assert torch.equal(launch(shape_m, kernel, shared), outputs)

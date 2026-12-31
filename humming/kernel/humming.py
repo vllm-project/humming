@@ -80,6 +80,7 @@ class TuningConfig {
 public:
 {{tuning_config}}
   static constexpr bool kUseNativeLdmatrixDequant = {{ 'true' if use_native_ldmatrix_dequant else 'false' }};
+  static constexpr uint32_t kNumStreamKLocks = {{num_stream_k_locks}};
 };
 
 using SharedStorageType = SharedStorage<
@@ -99,6 +100,8 @@ extern "C" __constant__ uint32_t SMEM_SIZE = sizeof(SharedStorageType);
 extern "C" __constant__ uint32_t OUTPUT_TILE_ROWS = SharedStorageType::kOutputTileRows;
 extern "C" __constant__ uint32_t OUTPUT_TILE_COLUMNS = SharedStorageType::kOutputTileColumns;
 extern "C" __constant__ uint32_t NUM_STREAM_K_LOCKS_PER_TILE = SharedStorageType::kNumStreamKLocksPerTile;
+extern "C" __constant__ uint32_t NUM_STREAM_K_LOCKS = {{num_stream_k_locks}};
+extern "C" __constant__ uint32_t NUM_STREAM_K_PARTIAL_WORDS = {{num_stream_k_partial_words}};
 extern "C" __constant__ uint32_t STREAM_K_MERGE_DIVISOR = stream_k_merge_divisor(LayerConfig::kSmVersion, TuningConfig::kUseTmaC);
 extern "C" __constant__ uint32_t SMEM_SIZE_A = 
     SharedStorageType::kNumStages * SharedStorageType::kStageSizeA * sizeof(int4);
@@ -162,6 +165,8 @@ class HummingKernel(KernelRuntime, LayerConfig, ComputeConfig, TuningConfig):
         KernelRuntime.__post_init__(self)
 
     def init_kernel(self) -> None:
+        from humming import ops
+
         self.check_shape()
         self.select_mma_dtypes()
         self.check_dtype()
@@ -176,6 +181,8 @@ class HummingKernel(KernelRuntime, LayerConfig, ComputeConfig, TuningConfig):
             use_native_ldmatrix_dequant=self.use_native_ldmatrix_dequant,
             mma_op_class=self.mma_op_class.to_cpp_str(),
             mma_b_dtype=self.mma_b_dtype.to_cpp_str(),
+            num_stream_k_locks=ops.get_stream_k_locks_numel(),
+            num_stream_k_partial_words=self.num_stream_k_partial_words,
             problem_shape=self.problem_shape,
             pad_shape=self.pad_shape,
             block_shape=self.block_shape,
@@ -217,6 +224,14 @@ class HummingKernel(KernelRuntime, LayerConfig, ComputeConfig, TuningConfig):
         self.kernel_id, self.kernel_name = ops.register_kernel(kernel_filename)
         with self._cache_lock:
             self._id2kernel[self.kernel_id] = self
+
+    @property
+    def num_stream_k_partial_words(self) -> int:
+        """FP32 words of one partial output tile, or 0 without the FP32 Stream-K reduction."""
+        if not self.use_stream_k or not self.use_fp32_stream_k_reduction:
+            return 0
+        num_warps_k = self.block_shape[2] // self.warp_shape[2]
+        return self.block_shape[0] * self.block_shape[1] * num_warps_k
 
     @property
     def estimated_smem_size(self) -> int:
@@ -508,6 +523,10 @@ class HummingKernel(KernelRuntime, LayerConfig, ComputeConfig, TuningConfig):
             assert self.is_group_input_scale, "wgmma_use_late_as requires per-group input scales"
         if self.wgmma_split_issue_wait:
             assert self.mma_type == MmaType.WGMMA, "wgmma_split_issue_wait requires WGMMA"
+        if self.use_fp32_stream_k_reduction:
+            has_fp32_accumulator = self.a_dtype.is_floating_point_type and not self.use_f16_accum
+            assert has_fp32_accumulator, "FP32 Stream-K reduction requires FP32 accumulators"
+            assert self.mma_type != MmaType.UMMA, "FP32 Stream-K reduction does not support UMMA"
         register_error = get_register_budget_error(
             self, self, self.use_f16_accum, current_device.max_registers_per_sm
         )
@@ -725,7 +744,9 @@ class HummingKernel(KernelRuntime, LayerConfig, ComputeConfig, TuningConfig):
             layer_config_obj.check_device(device_index)
             layer_obj["sm_version"] = layer_config_obj.sm_version
             if not tuning_obj:
-                tuning_obj = get_heuristics_config(layer_config_obj, **compute_obj, device=device_index)
+                # The tile choice does not depend on how the Stream-K slices are summed.
+                tuner_args = {k: v for k, v in compute_obj.items() if k != "use_fp32_stream_k_reduction"}
+                tuning_obj = get_heuristics_config(layer_config_obj, **tuner_args, device=device_index)
         return layer_obj, compute_obj, tuning_obj
 
     @classmethod

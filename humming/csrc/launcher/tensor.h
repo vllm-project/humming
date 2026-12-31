@@ -277,7 +277,12 @@ inline void check_tensor_locks(std::optional<Tensor> &tensor, KernelData &kernel
   const uint64_t num_cta_groups = num_ctas / cluster_size;
   const uint64_t max_tail_groups = num_cta_groups > 0 ? std::min<uint64_t>(num_cta_groups / divisor, num_cta_groups - 1) : 0;
   const uint64_t max_stream_k_tiles = (num_cta_groups + max_tail_groups) * cluster_size;
-  const uint64_t required_locks = max_stream_k_tiles * kernel_data.num_stream_k_locks_per_tile;
+  uint64_t required_locks = max_stream_k_tiles * kernel_data.num_stream_k_locks_per_tile;
+  if (kernel_data.num_stream_k_partial_words > 0) {
+    // See EpiloguePipeline: a directory of 10 slices per lock and two FP32 partial tiles per CTA.
+    ASSERT_CHECK(required_locks <= kernel_data.num_stream_k_locks, "more Stream-K tiles than locks");
+    required_locks = uint64_t(kernel_data.num_stream_k_locks) * 11 + uint64_t(num_ctas) * 2 * kernel_data.num_stream_k_partial_words;
+  }
   ASSERT_CHECK(uint64_t(tensor->numel()) >= required_locks, "locks requires at least ", required_locks, " int32 elements, got ", tensor->numel());
 };
 

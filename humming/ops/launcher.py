@@ -4,16 +4,26 @@ from humming.device import DeviceInfo
 from humming.ops.utils import _prepare_output_arg, init_humming_launcher
 
 
-def get_stream_k_locks_numel(device: torch.device | int | None = None) -> int:
+def get_stream_k_locks_numel(
+    device: torch.device | int | None = None, num_partial_words_per_sm: int = 0
+) -> int:
     """Return an int32 lock count that covers every Stream-K kernel on `device`.
 
     Kernels reset their locks before exiting, so kernels that run in order on
     one stream can share a zeroed buffer of this size.
+
+    Kernels with `use_fp32_stream_k_reduction` also keep their FP32 partial tiles
+    in this buffer. For them, pass the largest
+    `num_ctas_per_sm * block_m * block_n * (block_k / warp_k)` of the tuning configs.
     """
     info = DeviceInfo(device)
     # Stream-K CTAs are all resident and hold at most one lock per warp, and a
     # merged tail adds less than one more wave.
-    return 2 * info.sm_count * (info.max_threads_per_sm // 32)
+    num_locks = 2 * info.sm_count * (info.max_threads_per_sm // 32)
+    if num_partial_words_per_sm == 0:
+        return num_locks
+    # A directory of 10 slices per lock and two partial tiles per CTA.
+    return num_locks * 11 + 2 * info.sm_count * num_partial_words_per_sm
 
 
 def register_kernel(cubin_path: str) -> tuple[int, str]:

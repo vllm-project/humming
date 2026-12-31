@@ -9,6 +9,9 @@ __host__ __device__ constexpr uint32_t stream_k_merge_divisor(uint32_t sm_versio
   return 10;
 }
 
+// Upper bound on the CTAs whose Stream-K intervals share one output tile.
+constexpr uint32_t kMaxStreamKSlices = 10;
+
 template <class Ctx>
 class Scheduler {
 private:
@@ -123,8 +126,7 @@ public:
 
       // A tile can start in the last iteration of a CTA's work interval.
       // Include that partial first slice when bounding the total slice count.
-      constexpr uint32_t kMaxSlices = 10;
-      constexpr uint32_t kMinSliceIters = MAX(MIN(kStreamKBlocks, 2u), CEIL_DIV(kStreamKBlocks - 1, kMaxSlices - 1));
+      constexpr uint32_t kMinSliceIters = MAX(MIN(kStreamKBlocks, 2u), CEIL_DIV(kStreamKBlocks - 1, kMaxStreamKSlices - 1));
       streamk_mnk_total_iters = MAX(streamk_mnk_total_iters, kMinSliceIters);
 
       if constexpr (kStreamKBlockAlignment > 1) {
