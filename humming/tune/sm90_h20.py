@@ -529,6 +529,19 @@ class Sm90H20Heuristics(DeviceHeuristics):
             config["use_tma"] = True
             config["use_warp_spec"] = True
             config["num_stages"] = 3
+            if layer_config.a_dtype.num_bits == 8:
+                block_shape = config["block_shape"]
+                smem_size = estimate_smem_size_layer(
+                    layer_config,
+                    block_shape,
+                    gemm_type,
+                    4,
+                    warp_shape=config["warp_shape"],
+                    use_tma=True,
+                    use_warp_spec=True,
+                )
+                if smem_size * num_ctas_per_sm < cls.max_smem_size:
+                    config["num_stages"] = 4
         elif config["num_stages"] == 4 and block_shape_m <= 32:
             block_shape = (block_shape_m, block_shape_n, block_shape_k)
             smem_size = estimate_smem_size_layer(layer_config, block_shape, gemm_type, 5)
